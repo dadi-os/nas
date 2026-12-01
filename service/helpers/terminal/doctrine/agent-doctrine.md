@@ -11,7 +11,7 @@ How AI coding assistants should work on my projects.
 
 ## While writing code
 
-- Follow coding-doctrine, structure-doctrine, and system-doctrine.
+- Follow coding-doctrine, structure-doctrine, and system-doctrine as the default. An explicit instruction about how to write the code (a course's rules, a research or throwaway script, a repo's own style) overrides them.
 - Never add fallback systems. If you catch yourself adding `?? 'default'`, `catch {}`, or env defaults — stop and require the real value.
 - Pages and route files are construction sites. Do not create container wrappers.
 - Minimize compartmentalization. Ask: "does this need to be its own file?" Complex reusable units get a folder with `index` as the public API.
