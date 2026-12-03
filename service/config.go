@@ -393,20 +393,25 @@ func (s stateConfig) pullUpdates(scope string) (rebootRequired bool, err error) 
 			}
 		}
 		if scope == "os" || scope == "all" {
-			out, runErr := exec.Command("bootc", "upgrade").CombinedOutput()
+			// dadi-os stage skips images that failed their boot check and records the staged one for
+			// dadi-os-health.service to check (and roll back) after the reboot.
+			out, runErr := exec.Command("dadi-os", "stage").CombinedOutput()
 			if runErr != nil {
-				return false, fmt.Errorf("bootc upgrade: %w (%s)", runErr, strings.TrimSpace(string(out)))
+				return false, fmt.Errorf("dadi-os stage: %w (%s)", runErr, strings.TrimSpace(string(out)))
 			}
-			combined := string(out)
-			rebootRequired = strings.Contains(combined, "Queued for next boot") ||
-				strings.Contains(combined, "staged") ||
-				strings.Contains(combined, "Changes queued")
-			statusOut, statusErr := exec.Command("bootc", "status", "--json").CombinedOutput()
-			if statusErr == nil && strings.Contains(string(statusOut), `"staged"`) &&
-				!strings.Contains(string(statusOut), `"staged": null`) &&
-				!strings.Contains(string(statusOut), `"staged":null`) {
-				rebootRequired = true
+			statusOut, statusErr := exec.Command("bootc", "status", "--json").Output()
+			if statusErr != nil {
+				return false, fmt.Errorf("bootc status: %w", statusErr)
 			}
+			var st struct {
+				Status struct {
+					Staged json.RawMessage `json:"staged"`
+				} `json:"status"`
+			}
+			if err := json.Unmarshal(statusOut, &st); err != nil {
+				return false, fmt.Errorf("bootc status: %w", err)
+			}
+			rebootRequired = len(st.Status.Staged) > 0 && string(st.Status.Staged) != "null"
 		}
 		return rebootRequired, nil
 	default:

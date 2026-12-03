@@ -43,6 +43,17 @@ jobs:
       - name: dadi CLI works against a stub Nas
         run: bash os/test/dadi-cli.sh
 
+      - name: OS updates are pinned, gated and health-checked
+        run: |
+          set -euo pipefail
+          grep -qE '^ARG TAILSCALE_VERSION=[0-9]+\.[0-9]+\.[0-9]+$' os/Containerfile
+          grep -qE '^FROM headscale/headscale:[0-9]+\.[0-9]+\.[0-9]+ AS headscale$' os/Containerfile
+          grep -q 'systemctl mask bootc-fetch-apply-updates.timer bootc-fetch-apply-updates.service' os/Containerfile
+          grep -q 'systemctl enable dadi-os-update.timer' os/Containerfile
+          grep -q 'systemctl enable dadi-os-health.service' os/Containerfile
+          bash -n os/usr/bin/dadi-os
+          bash -n os/test/mesh-smoke.sh
+
       - name: Core services sit in the protected slice
         run: |
           set -euo pipefail
@@ -149,12 +160,46 @@ jobs:
           file: ./os/Containerfile
           platforms: linux/amd64
           push: true
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/nas:latest
-            ghcr.io/${{ github.repository_owner }}/nas:${{ github.sha }}
+          # The box upgrades from :latest, which nas-smoke moves only after the mesh smoke test passes.
+          tags: ghcr.io/${{ github.repository_owner }}/nas:${{ github.sha }}
+
+  nas-smoke:
+    needs: nas-image
+    if: needs.nas-image.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/nas:${{ github.sha }}
+      # The Tailscale the dadi apps embed: thaali/net/build-tailscale.sh TS_VER and Khisso (1.82.0 on 2026-12-03).
+      CLIENT_TAILSCALE_VERSION: 1.82.0
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Mesh smoke test (image Headscale + tailscaled against the app client)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/client"
+          curl -fsSL "https://pkgs.tailscale.com/stable/tailscale_${CLIENT_TAILSCALE_VERSION}_amd64.tgz" \
+            | tar -xz --strip-components=1 -C "$RUNNER_TEMP/client"
+          docker run --rm --entrypoint bash \
+            -v "$PWD/os/test:/test:ro" -v "$RUNNER_TEMP/client:/client:ro" \
+            "$IMAGE" /test/mesh-smoke.sh /client
+
+      - name: Promote to latest
+        run: docker buildx imagetools create -t "ghcr.io/${{ github.repository_owner }}/nas:latest" "$IMAGE"
 
   nas-iso:
-    needs: nas-image
+    needs: [nas-image, nas-smoke]
     if: needs.nas-image.outputs.run == 'true'
     # ubuntu-latest became 26.04 on 2026-11-21 and osbuild in bootc-image-builder cannot mount /dev there; 24.04 built the last good ISO.
     runs-on: ubuntu-24.04

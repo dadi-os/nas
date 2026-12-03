@@ -103,8 +103,9 @@ Edit sibling directories (`../yaad`, …). Bind mounts + watchers pick up change
 | Workflow | When | What |
 | --- | --- | --- |
 | `ci.yml` → `ci` | PR + push to `main` | Build `service` Dockerfile `--target test`; `go test` / `go vet`; reject unqualified `Image=` in quadlets |
-| `ci.yml` → `nas-image` | `main` (or dispatch) after `ci`, when `os/**`, `service/**` or the workflow changed | Build/push `ghcr.io/dadi-os/nas:latest` + sha tag |
-| `ci.yml` → `nas-iso` | after `nas-image` pushed | Build the LUKS installer ISO; publish `dadiOS-<sha>` and `dadiOS-latest` releases |
+| `ci.yml` → `nas-image` | `main` (or dispatch) after `ci`, when `os/**`, `service/**` or the workflow changed | Build/push `ghcr.io/dadi-os/nas:<sha>` |
+| `ci.yml` → `nas-smoke` | after `nas-image` pushed | `os/test/mesh-smoke.sh` inside the image against the app's Tailscale (`CLIENT_TAILSCALE_VERSION`); on pass, point `:latest` (what the box upgrades from) at the sha |
+| `ci.yml` → `nas-iso` | after `nas-smoke` | Build the LUKS installer ISO; publish `dadiOS-<sha>` and `dadiOS-latest` releases |
 
 Concurrency cancels superseded runs on the same ref.
 
@@ -321,7 +322,7 @@ curl -sG 'http://nas.dadi/logs' \
 
 | Runtime | `modules` | `os` / `all` |
 | --- | --- | --- |
-| podman | `podman auto-update` | `bootc upgrade`, then reboot when a deployment is staged |
+| podman | `podman auto-update` | `dadi-os stage`, then reboot when a deployment is staged (see OS updates) |
 | compose | `compose pull` + `up -d` | `400 invalid_request` |
 
 The run happens in the background: `202` returns the run immediately (`{ "state": "running", "scope", "started_at", "reboot_required": false }`), so callers aren't cut off when `podman auto-update` restarts Hath. A second request while one is running gets `409 busy`. When the run stages a new bootc deployment, Nas runs `systemctl reboot` itself.
@@ -406,9 +407,19 @@ CD builds an Anaconda ISO whenever `os/**` or `service/**` changes and publishes
 
 `os/test/dadi-cli.sh` runs it against a stub of those endpoints in CI.
 
-Day-2: `sudo bootc upgrade && sudo reboot` for nas/infra; module images via `podman-auto-update`. Rollback: `sudo bootc rollback && sudo reboot`. If a firmware/Secure Boot change forces the LUKS passphrase again, write the ISO passphrase to `/var/lib/dadi/luks-enroll.key` with `printf '%s'` (no newline), `chmod 400`, and `systemctl start dadi-tpm-enroll` (the unit wipes the old TPM slot, reseals PCR 7, and shreds the key).
+Day-2: `sudo dadi-os upgrade` for nas/infra (stages and reboots; see OS updates); module images via `podman-auto-update`. Rollback: `sudo dadi-os rollback && sudo systemctl reboot`, never a bare `bootc rollback` or `rpm-ostree rollback`. If a firmware/Secure Boot change forces the LUKS passphrase again, write the ISO passphrase to `/var/lib/dadi/luks-enroll.key` with `printf '%s'` (no newline), `chmod 400`, and `systemctl start dadi-tpm-enroll` (the unit wipes the old TPM slot, reseals PCR 7, and shreds the key).
 
 Dev Compose data is disposable: `docker compose down -v` and start fresh.
+
+### OS updates
+
+The box takes OS images only from `:latest`, which CI moves after `nas-smoke` passes. `dadi-os-update.timer` runs `dadi-os upgrade` at 02:30, after the 02:00 module update: it stages the new image with `bootc upgrade`, records it in `/var/lib/dadi/os-update/pending.json` and reboots. Fedora's `bootc-fetch-apply-updates.timer` is masked; it applied any `:latest` at a random hour. `POST /pull_updates` with `os` stages through `dadi-os stage` too.
+
+After that boot, `dadi-os-health.service` checks for up to 15 minutes: `headscale`, `tailscaled`, `caddy` and `nas` active; Headscale `/health`; every module healthy in Nas `GET /status`; tailscaled `Running`; and a TSMP ping (WireGuard data path) to at least one mesh device that is online. When no device is online it logs `mesh_unverified` and passes. A failure logs `os_update_unhealthy` with the failed checks, adds the digest to `/var/lib/dadi/os-update/rejected` (never staged again), runs `dadi-os rollback` and reboots. Read the outcome with `journalctl -u dadi-os-health -u dadi-os-update`.
+
+Each ostree deployment has its own `/etc`, and a rollback boots the old one's copy. `dadi-os rollback` first copies the locally changed operator state (`ostree admin config-diff`) into the rollback deployment: `containers/systemd/` (Hath image pins), `passwd`/`shadow`/`group`/`gshadow`/`subuid`/`subgid` (SSH users), `ssh/`, `wireguard/` (relay) and `localtime`. `/var` is shared, so rollback does not undo data migrations: Postgres schemas and Headscale's database stay as the newer image left them.
+
+Tailscale and Headscale are pinned as a pair in `os/Containerfile`. Tailscale 1.106 (capver 152) uses hybrid post-quantum WireGuard handshakes with any peer whose control-reported `Cap` is at least 152. Headscale before 0.29.8 reports each peer with the viewer's capver, so a 1.106 box cannot reach the 1.82 apps (incident 2026-12-03). Moving Tailscale past 1.104 needs Headscale 0.29.8 or later, and `nas-smoke` must pass.
 
 ### Host firewall (nftables)
 

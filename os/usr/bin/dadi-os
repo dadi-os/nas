@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# OS updates for the box: stage the next image, check the box after it boots, roll back what fails.
+# Usage: dadi-os stage      stage ghcr.io/dadi-os/nas:latest when it is new and not rejected (Nas pull_updates os)
+#        dadi-os upgrade    stage, then reboot into it (dadi-os-update.timer, 02:30)
+#        dadi-os check      after boot, health-check a freshly staged image; roll back and reboot on failure
+#                           (dadi-os-health.service)
+#        dadi-os rollback   carry operator /etc state into the previous deployment and make it the next boot
+#
+# State in /var/lib/dadi/os-update (survives rollback): pending.json is the image staged and not yet checked,
+# rejected lists image digests that failed their check and are never staged again.
+set -euo pipefail
+
+state=/var/lib/dadi/os-update
+pending="$state/pending.json"
+rejected="$state/rejected"
+check_minutes=15
+
+# Operator state kept in /etc (relative paths, prefix match). ostree gives each deployment its own /etc, so a
+# rollback boots the old deployment's copy unless these are carried over first.
+operator_etc=(
+  containers/systemd/ # image pins such as hath.container.d/10-pin.conf
+  passwd shadow group gshadow subuid subgid # SSH users from `dadi users set`
+  ssh/ # sshd_config edits and drop-ins, host keys
+  wireguard/ # dadi-relay link
+  localtime # timedatectl set-timezone
+)
+
+log() {
+  local level="$1" code="$2" msg="$3"
+  shift 3
+  jq -nc --arg level "$level" --arg code "$code" --arg msg "$msg" --args \
+    '{time: (now | todate), level: $level, service: "nas", code: $code, msg: $msg} + ($ARGS.positional | map(split("=") | {(.[0]): (.[1:] | join("="))}) | add // {})' \
+    "$@"
+}
+
+status() { bootc status --json; }
+booted_digest() { status | jq -r '.status.booted.image.imageDigest'; }
+
+stage() {
+  mkdir -p "$state"
+  if [ -f "$pending" ]; then
+    log warn os_update_pending "a staged image has not passed its boot check; not staging another" "$(jq -r '"to=" + .to' "$pending")"
+    return 0
+  fi
+  bootc upgrade --check --quiet >/dev/null
+  local available
+  available="$(status | jq -r '.status.booted.cachedUpdate.imageDigest // empty')"
+  if [ -z "$available" ] || [ "$available" = "$(booted_digest)" ]; then
+    log info os_update_none "no new OS image"
+    return 0
+  fi
+  if [ -f "$rejected" ] && grep -qxF "$available" "$rejected"; then
+    log warn os_update_rejected "available OS image failed its boot check before; not staging it" "digest=$available"
+    return 0
+  fi
+  bootc upgrade --quiet
+  local staged
+  staged="$(status | jq -r '.status.staged.image.imageDigest // empty')"
+  [ -n "$staged" ] || {
+    log error os_update_failed "bootc upgrade staged nothing" "available=$available"
+    return 1
+  }
+  jq -n --arg from "$(booted_digest)" --arg to "$staged" '{from: $from, to: $to, staged_at: (now | todate)}' >"$pending"
+  log info os_update_staged "OS image staged for next boot" "from=$(booted_digest)" "to=$staged"
+}
+
+# failed_checks prints one line per failing check; empty output means healthy.
+failed_checks() {
+  local u
+  for u in headscale tailscaled caddy nas; do
+    systemctl is-active --quiet "$u" || echo "unit_inactive:$u"
+  done
+  curl -fsS -m 5 -o /dev/null http://127.0.0.1:8080/health || echo "headscale_health"
+  local services
+  if services="$(curl -fsS -m 10 http://127.0.0.1:8092/status | jq -r '.services[] | select(.healthy | not) | .name')"; then
+    for u in $services; do echo "module_unhealthy:$u"; done
+  else
+    echo "nas_status"
+  fi
+  local ts
+  ts="$(tailscale status --json)" || { echo "tailscale_status"; return; }
+  [ "$(jq -r .BackendState <<<"$ts")" = Running ] || { echo "tailscale_not_running"; return; }
+  # The WireGuard data path: a TSMP pong from any device whose control session is up. With none online the
+  # mesh cannot be judged here; mesh_unverified is logged and the CI mesh smoke test is the gate.
+  local peers ip
+  peers="$(jq -r '.Peer // {} | .[] | select(.Online) | .TailscaleIPs[0]' <<<"$ts")"
+  [ -n "$peers" ] || return 0
+  for ip in $peers; do
+    tailscale ping --tsmp -c 1 --timeout 5s "$ip" >/dev/null 2>&1 && return 0
+  done
+  echo "mesh_data_path"
+}
+
+carry_etc() {
+  local dest
+  dest="$(status | jq -r '.status.rollback.ostree | "/ostree/deploy/\(.stateroot)/deploy/\(.checksum).\(.deploySerial)/etc"')"
+  [ -d "$dest" ] || {
+    log error os_rollback_failed "rollback deployment /etc not found" "path=$dest"
+    return 1
+  }
+  local kind path p
+  while read -r kind path; do
+    for p in "${operator_etc[@]}"; do
+      [[ "$path" == "$p"* ]] || continue
+      case "$kind" in
+      A | M) (cd /etc && cp -a --parents "$path" "$dest/") ;;
+      D) rm -rf "${dest:?}/$path" ;;
+      esac
+      break
+    done
+  done < <(ostree admin config-diff)
+  log info os_rollback_etc_carried "operator /etc state copied into the rollback deployment" "dest=$dest"
+}
+
+rollback() {
+  carry_etc
+  bootc rollback
+  log warn os_rolled_back "previous OS deployment is the next boot" "to=$(status | jq -r '.status.rollback.image.imageDigest')"
+}
+
+check() {
+  [ -f "$pending" ] || return 0
+  local to
+  to="$(jq -r .to "$pending")"
+  if [ "$(booted_digest)" != "$to" ]; then
+    log warn os_update_not_booted "the staged image is not the booted one; dropping its check" "staged=$to" "booted=$(booted_digest)"
+    rm -f "$pending"
+    return 0
+  fi
+  local deadline=$((SECONDS + check_minutes * 60)) failed
+  while :; do
+    failed="$(failed_checks)"
+    if [ -z "$failed" ]; then
+      if ! tailscale status --json | jq -e '.Peer // {} | any(.Online)' >/dev/null; then
+        log warn mesh_unverified "no mesh device online; WireGuard data path not checked" "digest=$to"
+      fi
+      rm -f "$pending"
+      log info os_update_healthy "booted OS image passed its check" "digest=$to"
+      return 0
+    fi
+    [ "$SECONDS" -lt "$deadline" ] || break
+    sleep 30
+  done
+  log error os_update_unhealthy "booted OS image failed its check; rolling back" "digest=$to" "failed=$(paste -sd, <<<"$failed")"
+  echo "$to" >>"$rejected"
+  rollback
+  rm -f "$pending"
+  systemctl reboot
+}
+
+case "${1:-}" in
+stage) stage ;;
+upgrade)
+  stage
+  if [ -f "$pending" ] && [ -n "$(status | jq -r '.status.staged // empty')" ]; then
+    systemctl reboot
+  fi
+  ;;
+check) check ;;
+rollback) rollback ;;
+*)
+  echo "usage: dadi-os stage|upgrade|check|rollback" >&2
+  exit 1
+  ;;
+esac

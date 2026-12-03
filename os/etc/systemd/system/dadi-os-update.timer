@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly dadiOS update (after podman-auto-update at 02:00)
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=0
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,11 @@
+[Unit]
+Description=Check a freshly updated dadiOS image and roll back when it is unhealthy
+Wants=network-online.target
+After=network-online.target headscale.service tailscaled.service dadi-tailscale.service caddy.service nas.service hath.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/dadi-os check
+
+[Install]
+WantedBy=multi-user.target
