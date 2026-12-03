@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # OS updates for the box: stage the next image, check the box after it boots, roll back what fails.
-# Usage: dadi-os stage      stage ghcr.io/dadi-os/nas:latest when it is new and not rejected (Nas pull_updates os)
+# Usage: dadi-os stage      stage ghcr.io/dadi-os/nas:latest unless it was rejected, pulling its pinned images (Nas pull_updates os)
 #        dadi-os upgrade    stage, then reboot into it (dadi-os-update.timer, 02:00)
 #        dadi-os check      after boot, health-check a freshly staged image; roll back and reboot on failure
 #                           (dadi-os-health.service)
@@ -41,24 +41,20 @@ stage() {
     log warn os_update_pending "a staged image has not passed its boot check; not staging another" "$(jq -r '"to=" + .to' "$pending")"
     return 0
   fi
-  bootc upgrade --check --quiet >/dev/null
-  local available
-  available="$(status | jq -r '.status.booted.cachedUpdate.imageDigest // empty')"
-  if [ -z "$available" ] || [ "$available" = "$(booted_digest)" ]; then
-    log info os_update_none "no new OS image"
-    return 0
-  fi
-  if [ -f "$rejected" ] && grep -qxF "$available" "$rejected"; then
-    log warn os_update_rejected "available OS image failed its boot check before; not staging it" "digest=$available"
-    return 0
-  fi
+  # Digests are compared only as bootc status reports them (the form `bootc upgrade --check` prints differs, and
+  # status's cachedUpdate is not refreshed by --check), so the image is staged first and judged after.
   bootc upgrade --quiet
   local staged
   staged="$(status | jq -r '.status.staged.image.imageDigest // empty')"
-  [ -n "$staged" ] || {
-    log error os_update_failed "bootc upgrade staged nothing" "available=$available"
-    return 1
-  }
+  if [ -z "$staged" ]; then
+    log info os_update_none "no new OS image"
+    return 0
+  fi
+  if [ -f "$rejected" ] && grep -qxF "$staged" "$rejected"; then
+    log warn os_update_rejected "this OS image failed its boot check before; dropping it" "digest=$staged"
+    rpm-ostree cleanup --pending
+    return 0
+  fi
   # Pull every image the staged quadlets pin while the registry is reachable, so the boot never waits on it.
   local quadlets image
   quadlets="$(status | jq -r '.status.staged.ostree | "/ostree/deploy/\(.stateroot)/deploy/\(.checksum).\(.deploySerial)/usr/etc/containers/systemd"')"
