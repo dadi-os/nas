@@ -4,13 +4,12 @@ Requires=dadi-seed.service
 BindsTo=hath-postgres.service
 
 [Container]
-Image=ghcr.io/dadi-os/hath:latest
+Image=ghcr.io/dadi-os/hath:0827ece5ce584a24f3e05aebdafeec4f615b7ca7
 ContainerName=hath-migrate
 Network=dadi.network
 Environment=DATABASE_URL=postgres://hath:hath@hath-postgres:5432/hath
 EnvironmentFile=/var/lib/dadi/timezone.env
 Exec=node dist/db/migrate.js
-AutoUpdate=registry
 
 [Service]
 Type=oneshot

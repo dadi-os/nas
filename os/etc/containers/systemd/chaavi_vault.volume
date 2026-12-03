@@ -1,4 +1,4 @@
-# Vaultwarden encrypted vault data. Named volume so podman-auto-update
+# Vaultwarden encrypted vault data. Named volume so image changes and
 # restarts keep the vault intact.
 [Volume]
 VolumeName=chaavi_vault

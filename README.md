@@ -2,7 +2,7 @@
 
 Nas is the OS and infrastructure layer for dadi. It owns topology — which services exist, how they are networked and named, how they start, and how logs are collected and queried. It is the composition layer: the only place the full system is written down.
 
-**One exported image:** `ghcr.io/dadi-os/nas` (bootc). Infra (Headscale, host Tailscale, Caddy, Loki, Alloy, control plane) is baked into that image and updates with `bootc upgrade` + reboot. The box has no desktop: a tty1 console and the `dadi` CLI for first setup. The dadi apps are for other devices only. App modules (`dwar`, `yaad`, `hath`, `ghar`, `chaavi`) stay as containers and update via `podman-auto-update` with no reboot.
+**One exported image:** `ghcr.io/dadi-os/nas` (bootc). Infra (Headscale, host Tailscale, Caddy, Loki, Alloy, control plane) is baked into that image and updates with `bootc upgrade` + reboot. The box has no desktop: a tty1 console and the `dadi` CLI for first setup. The dadi apps are for other devices only. App modules (`dwar`, `yaad`, `hath`, `ghar`, `chaavi`) stay as containers, pinned by sha tag in the quadlets, so a module release is a commit here that rides the next OS image (see OS updates).
 
 ## Dependencies
 
@@ -325,7 +325,7 @@ curl -sG 'http://nas.dadi/logs' \
 | podman | `podman auto-update` | `dadi-os stage`, then reboot when a deployment is staged (see OS updates) |
 | compose | `compose pull` + `up -d` | `400 invalid_request` |
 
-The run happens in the background: `202` returns the run immediately (`{ "state": "running", "scope", "started_at", "reboot_required": false }`), so callers aren't cut off when `podman auto-update` restarts Hath. A second request while one is running gets `409 busy`. When the run stages a new bootc deployment, Nas runs `systemctl reboot` itself.
+Module images are pinned by sha tag, so `podman auto-update` finds nothing to update and `modules` changes nothing on the appliance. The run happens in the background: `202` returns the run immediately (`{ "state": "running", "scope", "started_at", "reboot_required": false }`), so callers aren't cut off when `podman auto-update` restarts Hath. A second request while one is running gets `409 busy`. When the run stages a new bootc deployment, Nas runs `systemctl reboot` itself.
 
 `GET /pull_updates` returns the latest run: `state` is `idle`, `running`, `succeeded`, `rebooting`, or `failed`, plus `scope`, `started_at`, `finished_at`, `reboot_required`, and `error`. It lives in Nas memory and resets to `idle` when Nas restarts.
 
@@ -346,7 +346,7 @@ The run happens in the background: `202` returns the run immediately (`{ "state"
 | `dadi-terminals.slice` | host slice | the transient scope holding the tmux server (started by the first `new-session`) and every terminal's shell and build; `MemoryHigh=20%`, `MemoryMax=25%` |
 | `zram0` | host swap | `zram-generator`, size = RAM, zstd; there is no disk swap |
 | `getty@tty1` | host console | autologin `dadi`; the default target is `multi-user`, so no display server runs on the box |
-| `dwar` / `yaad` / `hath` / `ghar` / `chaavi` (+ postgres / migrate) | podman quadlets | `AutoUpdate=registry`; `127.0.0.1:8081–8085` (`ghar` uses `Network=host`, binds loopback; Chaavi, `/v1` and the Bitwarden vault together, on `8085`) |
+| `dwar` / `yaad` / `hath` / `ghar` / `chaavi` (+ postgres / migrate) | podman quadlets | pinned images (see Pinned inputs); `127.0.0.1:8081–8085` (`ghar` uses `Network=host`, binds loopback; Chaavi, `/v1` and the Bitwarden vault together, on `8085`) |
 
 Postgres quadlets set `RunInit=true` so the `pg_isready` health check is reaped by init. PostgreSQL 18 is otherwise PID 1 and crash-recovers when that child dies. `yaad`, `hath`, and `ghar`, and their migrate units, `BindsTo` their postgres unit and are `WantedBy` it, so a postgres restart stops them and starts them again. Those postgres units allow 300s to start and 180s to stop. Dev Compose sets `init: true` on the same three databases.
 
@@ -407,19 +407,36 @@ CD builds an Anaconda ISO whenever `os/**` or `service/**` changes and publishes
 
 `os/test/dadi-cli.sh` runs it against a stub of those endpoints in CI.
 
-Day-2: `sudo dadi-os upgrade` for nas/infra (stages and reboots; see OS updates); module images via `podman-auto-update`. Rollback: `sudo dadi-os rollback && sudo systemctl reboot`, never a bare `bootc rollback` or `rpm-ostree rollback`. If a firmware/Secure Boot change forces the LUKS passphrase again, write the ISO passphrase to `/var/lib/dadi/luks-enroll.key` with `printf '%s'` (no newline), `chmod 400`, and `systemctl start dadi-tpm-enroll` (the unit wipes the old TPM slot, reseals PCR 7, and shreds the key).
+Day-2: `sudo dadi-os upgrade` for nas/infra (stages and reboots; see OS updates); module images by bumping their sha tag in `os/etc/containers/systemd/` (the Hath drop-ins in `/etc/containers/systemd/hath*.container.d/10-pin.conf` on the box still override its quadlet). Rollback: `sudo dadi-os rollback && sudo systemctl reboot`, never a bare `bootc rollback` or `rpm-ostree rollback`. If a firmware/Secure Boot change forces the LUKS passphrase again, write the ISO passphrase to `/var/lib/dadi/luks-enroll.key` with `printf '%s'` (no newline), `chmod 400`, and `systemctl start dadi-tpm-enroll` (the unit wipes the old TPM slot, reseals PCR 7, and shreds the key).
 
 Dev Compose data is disposable: `docker compose down -v` and start fresh.
 
 ### OS updates
 
-The box takes OS images only from `:latest`, which CI moves after `nas-smoke` passes. `dadi-os-update.timer` runs `dadi-os upgrade` at 02:30, after the 02:00 module update: it stages the new image with `bootc upgrade`, records it in `/var/lib/dadi/os-update/pending.json` and reboots. Fedora's `bootc-fetch-apply-updates.timer` is masked; it applied any `:latest` at a random hour. `POST /pull_updates` with `os` stages through `dadi-os stage` too.
+The box takes OS images only from `:latest`, which CI moves after `nas-smoke` passes. `dadi-os-update.timer` runs `dadi-os upgrade` at 02:00: it stages the new image with `bootc upgrade`, records it in `/var/lib/dadi/os-update/pending.json` and reboots. Fedora's `bootc-fetch-apply-updates.timer` is masked; it applied any `:latest` at a random hour. `POST /pull_updates` with `os` stages through `dadi-os stage` too.
 
 After that boot, `dadi-os-health.service` checks for up to 15 minutes: `headscale`, `tailscaled`, `caddy` and `nas` active; Headscale `/health`; every module healthy in Nas `GET /status`; tailscaled `Running`; and a TSMP ping (WireGuard data path) to at least one mesh device that is online. When no device is online it logs `mesh_unverified` and passes. A failure logs `os_update_unhealthy` with the failed checks, adds the digest to `/var/lib/dadi/os-update/rejected` (never staged again), runs `dadi-os rollback` and reboots. Read the outcome with `journalctl -u dadi-os-health -u dadi-os-update`.
 
-Each ostree deployment has its own `/etc`, and a rollback boots the old one's copy. `dadi-os rollback` first copies the locally changed operator state (`ostree admin config-diff`) into the rollback deployment: `containers/systemd/` (Hath image pins), `passwd`/`shadow`/`group`/`gshadow`/`subuid`/`subgid` (SSH users), `ssh/`, `wireguard/` (relay) and `localtime`. `/var` is shared, so rollback does not undo data migrations: Postgres schemas and Headscale's database stay as the newer image left them.
+Each ostree deployment has its own `/etc`, and a rollback boots the old one's copy. `dadi-os rollback` first copies the locally changed operator state (`ostree admin config-diff`) into the rollback deployment: `passwd`/`shadow`/`group`/`gshadow`/`subuid`/`subgid` (SSH users), `ssh/`, `wireguard/` (relay) and `localtime`; and the whole `containers/systemd/` tree, so a rollback never moves a module or Postgres image back against data already migrated forward. A module release that fails the boot check therefore stays in place after the OS rolls back; fix it forward with a new pin. `/var` is shared, so rollback does not undo data migrations: Postgres schemas and Headscale's database stay as the newer image left them.
 
 Tailscale and Headscale are pinned as a pair in `os/Containerfile`. Tailscale 1.106 (capver 152) uses hybrid post-quantum WireGuard handshakes with any peer whose control-reported `Cap` is at least 152. Headscale before 0.29.8 reports each peer with the viewer's capver, so a 1.106 box cannot reach the 1.82 apps (incident 2026-12-03). Moving Tailscale past 1.104 needs Headscale 0.29.8 or later, and `nas-smoke` must pass.
+
+### Pinned inputs
+
+What the mesh and data depend on is pinned and changes only by a commit here; the Fedora base, kernel and other rpms float so security fixes arrive, gated by `nas-smoke`, the boot check and rollback. CI refuses an unpinned quadlet image or `AutoUpdate=`.
+
+| Input | Where | State | Why |
+| --- | --- | --- | --- |
+| Tailscale rpm | `os/Containerfile` `TAILSCALE_VERSION` | pinned 1.104.7 | mesh data path; paired with Headscale |
+| Headscale | `os/Containerfile` `FROM headscale/headscale` | pinned 0.26.1 | control plane, its SQLite schema in `/var` |
+| Caddy, Loki, Alloy | `os/Containerfile` `FROM` | pinned 2.9.1, 3.4.2, v1.7.1 | public Headscale path, logs |
+| Module images | quadlets `Image=` | pinned by sha tag | data migrations in `/var` |
+| Postgres, pgvector | quadlets `Image=` | pinned version@digest (18.6; pgvector 0.8.6) | database files in `/var` |
+| Dev Compose images | `docker-compose.yml` | pinned to the same versions | parity with the box |
+| Fedora bootc base, kernel, other rpms | `os/Containerfile` | floating | security fixes; gated as above |
+| Go builder | `os/Containerfile` `golang:1.23-bookworm` | floating patch | builds Nas only; `go.mod` fixes the language version |
+| DERP map | Headscale `derp.urls` | floating (fetched every 24h) | Tailscale's public relays; no self-hosted DERP |
+| Relay VM packages | `relay/vm-setup.sh` | floating (Ubuntu apt) | one-time setup of a separate VM |
 
 ### Host firewall (nftables)
 

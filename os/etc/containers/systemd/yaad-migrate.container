@@ -4,13 +4,12 @@ Requires=dadi-seed.service
 BindsTo=yaad-postgres.service
 
 [Container]
-Image=ghcr.io/dadi-os/yaad:latest
+Image=ghcr.io/dadi-os/yaad:77e668af52712d636059beae16332b58c0651e7e
 ContainerName=yaad-migrate
 Network=dadi.network
 Environment=DATABASE_URL=postgres://yaad:yaad@yaad-postgres:5432/yaad
 EnvironmentFile=/var/lib/dadi/timezone.env
 Exec=node dist/db/migrate.js
-AutoUpdate=registry
 
 [Service]
 Type=oneshot

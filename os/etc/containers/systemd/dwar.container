@@ -3,7 +3,7 @@ After=dadi-seed.service
 Requires=dadi-seed.service
 
 [Container]
-Image=ghcr.io/dadi-os/dwar:latest
+Image=ghcr.io/dadi-os/dwar:5845b36e95b0d5cb91b206edae6abbec40d528f3
 ContainerName=dwar
 Network=dadi.network
 PublishPort=127.0.0.1:8081:8080
@@ -12,7 +12,6 @@ AddHost=yaad.dadi:host-gateway
 AddHost=hath.dadi:host-gateway
 AddHost=nas.dadi:host-gateway
 EnvironmentFile=/var/lib/dadi/modules/dwar/.env
-AutoUpdate=registry
 HealthCmd=python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health')"
 HealthInterval=30s
 HealthTimeout=5s

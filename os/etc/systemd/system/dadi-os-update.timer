@@ -1,8 +1,8 @@
 [Unit]
-Description=Nightly dadiOS update (after podman-auto-update at 02:00)
+Description=Nightly dadiOS update
 
 [Timer]
-OnCalendar=*-*-* 02:30:00
+OnCalendar=*-*-* 02:00:00
 RandomizedDelaySec=0
 Persistent=false
 

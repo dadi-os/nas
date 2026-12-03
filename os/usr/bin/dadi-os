@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # OS updates for the box: stage the next image, check the box after it boots, roll back what fails.
 # Usage: dadi-os stage      stage ghcr.io/dadi-os/nas:latest when it is new and not rejected (Nas pull_updates os)
-#        dadi-os upgrade    stage, then reboot into it (dadi-os-update.timer, 02:30)
+#        dadi-os upgrade    stage, then reboot into it (dadi-os-update.timer, 02:00)
 #        dadi-os check      after boot, health-check a freshly staged image; roll back and reboot on failure
 #                           (dadi-os-health.service)
 #        dadi-os rollback   carry operator /etc state into the previous deployment and make it the next boot
@@ -18,7 +18,6 @@ check_minutes=15
 # Operator state kept in /etc (relative paths, prefix match). ostree gives each deployment its own /etc, so a
 # rollback boots the old deployment's copy unless these are carried over first.
 operator_etc=(
-  containers/systemd/ # image pins such as hath.container.d/10-pin.conf
   passwd shadow group gshadow subuid subgid # SSH users from `dadi users set`
   ssh/ # sshd_config edits and drop-ins, host keys
   wireguard/ # dadi-relay link
@@ -60,6 +59,16 @@ stage() {
     log error os_update_failed "bootc upgrade staged nothing" "available=$available"
     return 1
   }
+  # Pull every image the staged quadlets pin while the registry is reachable, so the boot never waits on it.
+  local quadlets image
+  quadlets="$(status | jq -r '.status.staged.ostree | "/ostree/deploy/\(.stateroot)/deploy/\(.checksum).\(.deploySerial)/usr/etc/containers/systemd"')"
+  for image in $(sed -n 's/^Image=//p' "$quadlets"/*.container | sort -u); do
+    podman pull --quiet "$image" >/dev/null || {
+      log error os_update_failed "could not pull a pinned image of the staged OS; not rebooting into it" "image=$image"
+      rpm-ostree cleanup --pending
+      return 1
+    }
+  done
   jq -n --arg from "$(booted_digest)" --arg to "$staged" '{from: $from, to: $to, staged_at: (now | todate)}' >"$pending"
   log info os_update_staged "OS image staged for next boot" "from=$(booted_digest)" "to=$staged"
 }
@@ -109,6 +118,10 @@ carry_etc() {
       break
     done
   done < <(ostree admin config-diff)
+  # The quadlet tree goes over whole, image defaults and drop-in pins alike: an OS rollback never moves a module or
+  # Postgres image back, since their data in /var has already been migrated forward.
+  rm -rf "${dest:?}/containers/systemd"
+  cp -a /etc/containers/systemd "$dest/containers/"
   log info os_rollback_etc_carried "operator /etc state copied into the rollback deployment" "dest=$dest"
 }
 

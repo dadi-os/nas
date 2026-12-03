@@ -3,7 +3,7 @@ After=dadi-seed.service
 Requires=dadi-seed.service
 
 [Container]
-Image=docker.io/library/postgres:18
+Image=docker.io/library/postgres:18.6@sha256:86c951e05bf56c93d95d397747fb8820ac76cc3bedb78f43abd83eedbe3666ae
 ContainerName=ghar-postgres
 Network=dadi.network
 # Host-networked Ghar cannot resolve container DNS; publish Postgres on loopback.

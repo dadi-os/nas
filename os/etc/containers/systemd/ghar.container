@@ -5,7 +5,7 @@ BindsTo=ghar-postgres.service
 Wants=ghar-migrate.service
 
 [Container]
-Image=ghcr.io/dadi-os/ghar:latest
+Image=ghcr.io/dadi-os/ghar:32276c582b2c94714bbbdb8a07d5da964657c58c
 ContainerName=ghar
 # Matter needs mDNS and IPv6 multicast on the real LAN — bridge networking
 # cannot provide that. Host network + loopback HTTP bind is the boundary.
@@ -15,10 +15,9 @@ Environment=PORT=8084
 Environment=DATABASE_URL=postgres://ghar:ghar@127.0.0.1:5435/ghar
 Environment=MATTER_STORAGE_PATH=/var/lib/ghar/matter
 Environment=DWAR_URL=http://127.0.0.1:8081
-# Fabric credentials and commissioned peers. Survives AutoUpdate=registry
-# image pulls; losing this volume forces physical factory-reset of every node.
+# Fabric credentials and commissioned peers. Survives image changes;
+# losing this volume forces physical factory-reset of every node.
 Volume=ghar_matter.volume:/var/lib/ghar/matter
-AutoUpdate=registry
 HealthCmd=node -e "fetch('http://127.0.0.1:8084/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 HealthInterval=30s
 HealthTimeout=5s

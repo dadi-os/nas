@@ -28,6 +28,19 @@ jobs:
             exit 1
           fi
 
+      - name: Quadlet images are pinned
+        run: |
+          set -euo pipefail
+          # dadi modules by sha tag; third-party images by version and digest. Changed only by a commit here.
+          bad="$(grep -R --include='*.container' -h '^Image=' os/etc/containers/systemd \
+            | grep -vE '^Image=ghcr\.io/dadi-os/[a-z]+:[0-9a-f]{40}$' \
+            | grep -vE '^Image=[^:@]+:[^:@]*[0-9][^:@]*@sha256:[0-9a-f]{64}$' || true)"
+          if [ -n "$bad" ] || grep -Rq '^AutoUpdate=' os/etc/containers/systemd; then
+            echo "Pin every quadlet image (module sha tag, or version@digest) and drop AutoUpdate=:"
+            echo "$bad"
+            exit 1
+          fi
+
       - name: The box boots to a tty1 console as dadi
         run: |
           set -euo pipefail
