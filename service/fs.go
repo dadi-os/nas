@@ -612,6 +612,9 @@ func (f *fsHost) handleGrep(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := cmd.Wait(); err != nil && !truncated {
 		if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 1 {
+			if clientGone(r) {
+				return
+			}
 			writeError(w, r, http.StatusInternalServerError, CodeInternal, "rg: "+err.Error())
 			return
 		}

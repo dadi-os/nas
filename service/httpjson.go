@@ -34,6 +34,10 @@ func writeError(w http.ResponseWriter, r *http.Request, status int, code, messag
 	})
 }
 
+// clientGone reports whether the caller hung up. A failure after that is the caller's doing, not
+// the server's, so a handler returns without logging an error or writing a response.
+func clientGone(r *http.Request) bool { return r.Context().Err() != nil }
+
 // apiError is a failure that carries its HTTP status and stable error code, for helpers
 // shared by several handlers.
 type apiError struct {

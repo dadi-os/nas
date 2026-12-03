@@ -93,7 +93,9 @@ type Kit interface {
 	Room() (bool, error)
 }
 
-// frontPager is implemented by a kit whose resource shows one page at a time.
+// frontPager is implemented by a kit whose resource shows one page at a time and is read live,
+// over a connection that can stall. The runner calls such a kit's State and FrontURL without
+// holding its lock, so they may use only the task's notes and the kit's own state.
 type frontPager interface {
 	// FrontURL is the address of the page the resource shows, or "" when none is in front.
 	FrontURL(t *Task) string
@@ -124,6 +126,9 @@ type Task struct {
 	CreatedAt    time.Time         `json:"created_at"`
 	LastActivity time.Time         `json:"last_activity"`
 	memoMu       sync.Mutex
+	// wakeMu serializes Steer on t, so two steers to a sleeping task wake it once and the second
+	// finds it working and queues; it is never held by the loop itself.
+	wakeMu sync.Mutex
 	// loopDone is closed when the helper loop started with the task's last move to working
 	// ends; resuming is set while a hand back waits for that loop to end; pausedFrom is the
 	// status the task had when Ankur took it (working, idle or asking). All three are guarded
@@ -529,6 +534,8 @@ func (r *Runner) Steer(kind, id, agent, message string) (View, error) {
 	if !ok {
 		return View{}, Error{http.StatusNotFound, "not_found", fmt.Sprintf("task/%s/%s does not exist or was forgotten after 24 idle hours", kind, id)}
 	}
+	t.wakeMu.Lock()
+	defer t.wakeMu.Unlock()
 	r.mu.Lock()
 	stopped, asleep := t.Status == StatusStopped, t.Status == StatusAsleep
 	done := t.loopDone
@@ -909,7 +916,9 @@ func (r *Runner) wake(kit Kit, t *Task) error {
 		return fmt.Errorf("wake task/%s/%s: %w", t.Kind, t.ID, err)
 	}
 	r.mu.Lock()
-	t.Status = StatusIdle
+	if t.Status == StatusAsleep || t.Status == StatusStopped {
+		t.Status = StatusIdle
+	}
 	r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "wake"})
 	r.mu.Unlock()
 	return nil
@@ -1010,10 +1019,16 @@ func (r *Runner) List() []View {
 		tasks = append(tasks, t)
 	}
 	r.mu.Unlock()
-	out := make([]View, 0, len(tasks))
-	for _, t := range tasks {
-		out = append(out, r.view(r.kits[t.Kind], t))
+	out := make([]View, len(tasks))
+	var wg sync.WaitGroup
+	for i, t := range tasks {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out[i] = r.view(r.kits[t.Kind], t)
+		}()
 	}
+	wg.Wait()
 	sort.Slice(out, func(i, j int) bool { return out[i].LastActivity.After(out[j].LastActivity) })
 	return out
 }
@@ -1033,22 +1048,28 @@ func (r *Runner) Get(kind, id string) (View, error) {
 	return r.view(kit, t), nil
 }
 
-// view is t as GET /tasks shows it.
+// view is t as GET /tasks shows it. A live read of a stalled resource waits out its timeout, so
+// it runs after the runner's lock is released: one wedged browser must not hold up every other
+// call on the runner.
 func (r *Runner) view(kit Kit, t *Task) View {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	state, active := "", ""
-	if t.Status != StatusAsleep {
+	pager, live := kit.(frontPager)
+	awake := t.Status != StatusAsleep
+	state := ""
+	if awake && !live {
 		state = kit.State(t)
-		if f, ok := kit.(frontPager); ok {
-			active = f.FrontURL(t)
-		}
 	}
-	return View{
+	v := View{
 		Task: "task/" + t.Kind + "/" + t.ID, Kind: t.Kind, ID: t.ID, Owner: t.Owner, SteeredBy: t.SteeredBy,
-		Purpose: clip(t.Purpose, purposeChars), Status: t.Status, Resource: t.Resource, State: state, ActiveURL: active,
+		Purpose: clip(t.Purpose, purposeChars), Status: t.Status, Resource: t.Resource, State: state,
 		CreatedAt: t.CreatedAt, LastActivity: t.LastActivity, LastReport: t.LastReport,
 	}
+	r.mu.Unlock()
+	if awake && live {
+		v.State = kit.State(t)
+		v.ActiveURL = pager.FrontURL(t)
+	}
+	return v
 }
 
 // path is where t is saved.

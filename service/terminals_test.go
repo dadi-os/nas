@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -642,5 +643,32 @@ func TestDeleteWithTreeKillsBackgroundJobsThatSurviveAClosedSession(t *testing.T
 	}
 	if alive(tree) {
 		t.Fatal("tree=true left the job running")
+	}
+}
+
+func TestWriteTmuxErrorMapsAGonePaneTo404AndOthersTo500(t *testing.T) {
+	gone := fmt.Errorf("tmux capture-pane -p -t t9: exit status 1 (can't find pane: t9)")
+	other := fmt.Errorf("tmux capture-pane -p -t t9: exit status 1 (server exited unexpectedly)")
+	for _, tc := range []struct {
+		err    error
+		status int
+	}{{gone, http.StatusNotFound}, {other, http.StatusInternalServerError}} {
+		rec := httptest.NewRecorder()
+		writeTmuxError(rec, httptest.NewRequest(http.MethodGet, "/terminals/t9/capture", nil), "t9", tc.err)
+		if rec.Code != tc.status {
+			t.Errorf("%v: status %d, want %d", tc.err, rec.Code, tc.status)
+		}
+	}
+}
+
+func TestClientGoneIsTrueOnlyOnceTheRequestContextEnds(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	r := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
+	if clientGone(r) {
+		t.Fatal("clientGone before cancel")
+	}
+	cancel()
+	if !clientGone(r) {
+		t.Fatal("clientGone false after cancel")
 	}
 }

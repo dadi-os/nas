@@ -193,6 +193,9 @@ func (b *browserHost) chromiumArgs(profile string, port int) []string {
 		// process software-render every frame, a constant CPU burn per browser.
 		"--disable-gpu",
 		"--disable-software-rasterizer",
+		// One page's heap must not grow until it throttles every browser in the pool: a page
+		// past the cap crashes its own tab, which the agent sees and recovers from.
+		"--js-flags=--max-old-space-size=1024",
 	}
 	if b.host.runtime == "compose" {
 		args = append(args, "--no-sandbox", "--disable-dev-shm-usage")
@@ -784,6 +787,9 @@ func (b *browserHost) handleStream(w http.ResponseWriter, r *http.Request) {
 	if _, err := frames.Peek(1); err != nil {
 		stop()
 		waitErr := cmd.Wait()
+		if clientGone(r) {
+			return
+		}
 		msg := fmt.Sprintf("stream: ffmpeg exited before the first frame (%v): %s", waitErr, strings.TrimSpace(stderr.String()))
 		writeError(w, r, http.StatusInternalServerError, CodeInternal, msg)
 		return

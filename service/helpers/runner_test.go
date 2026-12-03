@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -31,6 +32,8 @@ type fakeKit struct {
 	room    func() bool
 	gate    chan struct{}
 	started chan struct{}
+	// wakeGate, when set, holds every Wake until it is closed.
+	wakeGate chan struct{}
 }
 
 func (k *fakeKit) Kind() string    { return "terminal" }
@@ -41,6 +44,9 @@ func (k *fakeKit) Tools() []ToolSpec {
 func (k *fakeKit) IdleSleep() time.Duration { return time.Minute }
 func (k *fakeKit) State(t *Task) string     { return "cwd /home" }
 func (k *fakeKit) Wake(t *Task) error {
+	if k.wakeGate != nil {
+		<-k.wakeGate
+	}
 	k.mu.Lock()
 	k.wakes++
 	k.mu.Unlock()
@@ -1302,5 +1308,120 @@ func TestReportSavedBeforeHostsExistedReloadsWithAnEmptyHostList(t *testing.T) {
 	}
 	if !strings.Contains(string(served), `"hosts":[]`) {
 		t.Fatalf("report served as %s", served)
+	}
+}
+
+// stalledKit is a fakeKit whose live page read blocks until release is closed, like a browser
+// whose Chromium has stopped answering.
+type stalledKit struct {
+	*fakeKit
+	stalled atomic.Bool
+	release chan struct{}
+}
+
+func (k *stalledKit) FrontURL(t *Task) string {
+	if k.stalled.Load() {
+		<-k.release
+	}
+	return ""
+}
+
+func TestAStalledLiveReadDoesNotHoldTheRunnerLock(t *testing.T) {
+	kit := &stalledKit{fakeKit: &fakeKit{}, release: make(chan struct{})}
+	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "ok"})}}}
+	r, reports, _ := newTestRunner(t, kit, dwar)
+	if _, err := r.Start("terminal", "agent-a", "look", ""); err != nil {
+		t.Fatal(err)
+	}
+	waitReport(t, reports)
+	kit.stalled.Store(true)
+	listed := make(chan struct{})
+	go func() { r.List(); close(listed) }()
+	locked := make(chan struct{})
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		r.mu.Lock()
+		r.mu.Unlock()
+		close(locked)
+	}()
+	select {
+	case <-locked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the runner's lock stayed held while a live read was stalled")
+	}
+	select {
+	case <-listed:
+		t.Fatal("List returned before the stalled read was released")
+	default:
+	}
+	close(kit.release)
+	<-listed
+}
+
+func TestConcurrentSteersOnASleepingTaskWakeItOnceAndRunOneLoop(t *testing.T) {
+	kit := &fakeKit{}
+	dwar := &fakeDwar{script: [][]Block{
+		{use("u1", "finish", map[string]any{"answer": "first"})},
+		{use("u2", "run", map[string]any{"cmd": "a"}), use("u3", "run", map[string]any{"cmd": "b"})},
+		{use("u4", "finish", map[string]any{"answer": "second"})},
+	}}
+	r, reports, _ := newTestRunner(t, kit, dwar)
+	view, err := r.Start("terminal", "agent-a", "go", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitReport(t, reports)
+	r.mu.Lock()
+	task := r.tasks["terminal/"+view.ID]
+	r.mu.Unlock()
+	if err := r.sleep(kit, task, "test"); err != nil {
+		t.Fatal(err)
+	}
+	kit.wakeGate = make(chan struct{})
+	var wg sync.WaitGroup
+	for _, m := range []string{"one", "two"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := r.Steer("terminal", view.ID, "agent-a", m); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	time.Sleep(100 * time.Millisecond)
+	close(kit.wakeGate)
+	wg.Wait()
+	waitReport(t, reports)
+	dwar.mu.Lock()
+	defer dwar.mu.Unlock()
+	for i, req := range dwar.requests {
+		for j, m := range req.Messages {
+			var ids []string
+			for _, b := range m.Content {
+				if b["type"] == "tool_use" {
+					ids = append(ids, b["id"].(string))
+				}
+			}
+			if len(ids) == 0 {
+				continue
+			}
+			if j+1 >= len(req.Messages) {
+				continue
+			}
+			answered := 0
+			for _, b := range req.Messages[j+1].Content {
+				if b["type"] == "tool_result" {
+					answered++
+				}
+			}
+			if answered != len(ids) {
+				t.Fatalf("request %d: assistant message %d calls %v but the next message answers %d", i, j, ids, answered)
+			}
+		}
+	}
+	kit.mu.Lock()
+	defer kit.mu.Unlock()
+	if kit.wakes != 2 {
+		t.Fatalf("wakes %d, want 2 (the start and one wake for both steers)", kit.wakes)
 	}
 }

@@ -97,8 +97,10 @@ func TestFoldersPersistAndAreListed(t *testing.T) {
 }
 
 func TestMemoryCheck(t *testing.T) {
-	write := func(dir, max, current string) {
-		for name, v := range map[string]string{"memory.max": max, "memory.current": current} {
+	var writeHigh func(dir, max, high, current string)
+	write := func(dir, max, current string) { writeHigh(dir, max, "max", current) }
+	writeHigh = func(dir, max, high, current string) {
+		for name, v := range map[string]string{"memory.max": max, "memory.high": high, "memory.current": current} {
 			if err := os.WriteFile(filepath.Join(dir, name), []byte(v+"\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -120,6 +122,10 @@ func TestMemoryCheck(t *testing.T) {
 	if m, err = readCgroup(dir); err != nil || !m.hasRoom(browserReserve) {
 		t.Fatalf("unlimited: %+v %v", m, err)
 	}
+	writeHigh(dir, "4294967296", "3243167744", "3000000000")
+	if m, err = readCgroup(dir); err != nil || m.Max != 3243167744 || m.hasRoom(browserReserve) {
+		t.Fatalf("the throttle limit below the kill limit must bound room: %+v %v", m, err)
+	}
 	write(dir, "garbage", "1")
 	if _, err := readCgroup(dir); err == nil {
 		t.Fatal("parsed a garbage limit")
@@ -135,6 +141,7 @@ func TestKitFailsAtStartupWithoutACgroup(t *testing.T) {
 	}
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "memory.max"), []byte("max\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "memory.high"), []byte("max\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "memory.current"), []byte("1\n"), 0o644)
 	k, err := New(nil, "http://chaavi", "http://dwar", t.TempDir(), t.TempDir(), dir, testSites(t))
 	if err != nil {
@@ -152,6 +159,7 @@ func TestKitFailsAtStartupWithoutACgroup(t *testing.T) {
 func TestSleepingTaskStateNamesAnUnreadableTabsNote(t *testing.T) {
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "memory.max"), []byte("max\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "memory.high"), []byte("max\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "memory.current"), []byte("1\n"), 0o644)
 	k, err := New(nil, "http://chaavi", "http://dwar", t.TempDir(), t.TempDir(), dir, testSites(t))
 	if err != nil {
@@ -273,7 +281,7 @@ func TestToolsAreTheSpecifiedOnes(t *testing.T) {
 	if !reflect.DeepEqual(names, want) {
 		t.Fatalf("tools %v, want %v", names, want)
 	}
-	if k.Kind() != "browser" || k.IdleSleep() != 15*time.Minute || !strings.Contains(k.Charter(), "sign_in") {
+	if k.Kind() != "browser" || k.IdleSleep() != 3*time.Minute || !strings.Contains(k.Charter(), "sign_in") {
 		t.Fatal("kit identity")
 	}
 }

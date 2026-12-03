@@ -51,6 +51,7 @@ func newTestKit(t *testing.T) (*Kit, *chromiumHost, string) {
 	chromiumBin(t)
 	cg := t.TempDir()
 	_ = os.WriteFile(filepath.Join(cg, "memory.max"), []byte("max\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(cg, "memory.high"), []byte("max\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(cg, "memory.current"), []byte("1\n"), 0o644)
 	host := &chromiumHost{t: t}
 	dir := t.TempDir()

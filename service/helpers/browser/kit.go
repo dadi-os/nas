@@ -36,9 +36,9 @@ var charter string
 
 const (
 	// idleSleep is how long a browser task may sit idle before its Chromium is stopped.
-	idleSleep = 15 * time.Minute
-	// stateTimeout bounds reading the open tabs for a task listing, which the runner does while
-	// holding its lock.
+	idleSleep = 3 * time.Minute
+	// stateTimeout bounds reading the open tabs for a task listing, which the runner does for
+	// each browser concurrently and outside its lock.
 	stateTimeout = 3 * time.Second
 	// callTimeout bounds one tool call; downloadCallTimeout bounds the download tool, which waits for a file.
 	callTimeout         = 90 * time.Second
@@ -133,7 +133,7 @@ func (k *Kit) Kind() string { return "browser" }
 // Charter is charter.md.
 func (k *Kit) Charter() string { return charter }
 
-// IdleSleep is 15 minutes.
+// IdleSleep is 3 minutes.
 func (k *Kit) IdleSleep() time.Duration { return idleSleep }
 
 // Room reports whether the browser cgroup has memory for one more browser.

@@ -78,6 +78,16 @@ func (t *terminalHost) tmuxOutput(args ...string) (string, error) {
 	return string(out), nil
 }
 
+// writeTmuxError answers a failed tmux call on session id: a pane or session that is gone
+// (the shell ended, or the task slept, between the check and the call) is 404, anything else 500.
+func writeTmuxError(w http.ResponseWriter, r *http.Request, id string, err error) {
+	if msg := err.Error(); strings.Contains(msg, "can't find pane") || strings.Contains(msg, "can't find session") {
+		writeError(w, r, http.StatusNotFound, CodeNotFound, fmt.Sprintf("terminal %s is not running", id))
+		return
+	}
+	writeError(w, r, http.StatusInternalServerError, CodeInternal, err.Error())
+}
+
 // hasSession reports whether tmux session id exists.
 func (t *terminalHost) hasSession(id string) bool {
 	err := t.tmuxCmd("has-session", "-t", id).Run()
@@ -387,7 +397,7 @@ func (t *terminalHost) handleExec(w http.ResponseWriter, r *http.Request) {
 	var resp execResponse
 	code, output, capOut, ok, err := t.awaitMarker(id, execLine, markerPrefix, time.Now().Add(time.Duration(timeout)*time.Second))
 	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, CodeInternal, err.Error())
+		writeTmuxError(w, r, id, err)
 		return
 	}
 	if ok {
@@ -674,7 +684,7 @@ func (t *terminalHost) handleCapture(w http.ResponseWriter, r *http.Request) {
 	}
 	out, err := t.tmuxOutput("capture-pane", "-p", "-t", id, "-S", fmt.Sprintf("-%d", lines))
 	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, CodeInternal, err.Error())
+		writeTmuxError(w, r, id, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, captureResponse{Output: out})
