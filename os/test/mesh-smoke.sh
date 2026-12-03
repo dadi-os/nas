@@ -70,11 +70,12 @@ echo "mesh-smoke: headscale $(hs version | head -n1), box tailscale $(box versio
 # Clients gate per-peer protocol features (hybrid WireGuard handshakes from capver 152) on the Cap control reports.
 caps() { echo "box sees peer Cap $(box debug netmap | jq -c '[.Peers[].Cap]'), client sees peer Cap $(client debug netmap | jq -c '[.Peers[].Cap]')"; }
 
-# tsmp FROM_FN TO_IP: a TSMP pong within 60s means the WireGuard data path works in that direction.
+# tsmp FROM_FN TO_IP: a TSMP pong within about 100s means the WireGuard data path works in that direction.
 tsmp() {
   local from="$1" to="$2"
   for _ in $(seq 1 20); do
     "$from" ping --tsmp -c 1 --timeout 3s "$to" >/dev/null 2>&1 && return 0
+    sleep 2 # "no matching peer" returns at once until the netmap carries the peer
   done
   return 1
 }
