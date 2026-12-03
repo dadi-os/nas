@@ -311,6 +311,13 @@ func NewRunner(dir, dwarURL string, work Workspace, kits []Kit, publish func(Rep
 			t.LastReport.Hosts = []string{}
 		}
 		r.tasks[t.Kind+"/"+t.ID] = &t
+		if kept, dropped := repairHistory(t.History); dropped > 0 {
+			slog.Error("helper history cut back to its last sound message", "code", "history_repaired", "task", t.Kind+"/"+t.ID, "dropped", dropped, "kept", len(kept))
+			t.History = kept
+			if err := r.save(&t); err != nil {
+				return nil, fmt.Errorf("save repaired task %s: %w", entry.Name(), err)
+			}
+		}
 	}
 	return r, nil
 }
@@ -1287,9 +1294,14 @@ func (r *Runner) run(kit Kit, t *Task) {
 	stalled := 0
 	for {
 		r.mu.Lock()
+		broken := historyBreak(t.History)
 		req := chatRequest{System: kit.Charter(), Messages: r.messages(t), Tools: append(kit.Tools(), askSpec, finishSpec), ToolChoice: "auto"}
 		caller := "nas/helper/" + t.Kind + "/" + t.SteeredBy
 		r.mu.Unlock()
+		if broken >= 0 {
+			r.finish(t, "failed", fmt.Sprintf("history_invalid: message %d breaks the pairing of tool calls and results, so the model would refuse it", broken), nil, "")
+			return
+		}
 		began := time.Now()
 		resp, err := r.dwar.complete(caller, req)
 		if err != nil {

@@ -1,10 +1,12 @@
 package browser
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"github.com/dadi-os/nas/service/helpers/vault"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -595,5 +597,23 @@ func TestSelectSpellingsCoverMonthsAndYears(t *testing.T) {
 	}
 	if got := selectSpellings("2029"); !reflect.DeepEqual(got, []string{"2029", "29"}) {
 		t.Errorf("year: %v", got)
+	}
+}
+
+func TestFailedTabReadsAreLoggedOncePerMinute(t *testing.T) {
+	var logged bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	s := &session{}
+	task := &helpers.Task{ID: "1"}
+	for range 50 {
+		s.logTabsUnread(task, errors.New("Target.getTargets: context deadline exceeded"))
+	}
+	if n := strings.Count(logged.String(), "front tab not read"); n != 1 {
+		t.Fatalf("logged %d lines for 50 failures in a row, want 1", n)
+	}
+	if got := s.tabsErrSkipped.Load(); got != 49 {
+		t.Fatalf("skipped %d, want 49", got)
 	}
 }

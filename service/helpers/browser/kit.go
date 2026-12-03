@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dadi-os/nas/service/helpers"
@@ -99,11 +100,15 @@ type Kit struct {
 
 // session is one task's running browser.
 type session struct {
-	mu     sync.Mutex
-	id     int
-	b      *Browser
-	agent  string
-	folder string
+	// tabsErrAt is when a failed tab read was last logged, and tabsErrSkipped how many were not
+	// logged since; see logTabsUnread.
+	tabsErrAt      atomic.Int64
+	tabsErrSkipped atomic.Int64
+	mu             sync.Mutex
+	id             int
+	b              *Browser
+	agent          string
+	folder         string
 	// failures lists the errors of the calls in a row that failed on each site.
 	failures map[string][]string
 	// rows is how many rows the last extract returned.
@@ -328,10 +333,26 @@ func (k *Kit) FrontURL(t *helpers.Task) string {
 	defer cancel()
 	tabs, err := s.b.Tabs(ctx)
 	if err != nil {
-		slog.Error("front tab not read", "code", "internal_error", "task", "browser/"+t.ID, "err", err)
+		s.logTabsUnread(t, err)
 		return ""
 	}
 	return frontURL(tabs)
+}
+
+// tabsErrLogEvery is the longest a browser's failed tab reads go unlogged.
+const tabsErrLogEvery = time.Minute
+
+// logTabsUnread logs a failed tab read at most once a minute per browser, with how many were
+// skipped since the last line. A Chromium that stopped answering fails every task listing, and
+// hundreds of identical lines would bury the rest of the log.
+func (s *session) logTabsUnread(t *helpers.Task, err error) {
+	now := time.Now().UnixNano()
+	last := s.tabsErrAt.Load()
+	if now-last < int64(tabsErrLogEvery) || !s.tabsErrAt.CompareAndSwap(last, now) {
+		s.tabsErrSkipped.Add(1)
+		return
+	}
+	slog.Error("front tab not read", "code", "internal_error", "task", "browser/"+t.ID, "err", err, "skipped", s.tabsErrSkipped.Swap(0))
 }
 
 // frontURL is the URL of the tab marked in front, or "" when none is.
