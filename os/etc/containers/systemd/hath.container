@@ -5,7 +5,7 @@ BindsTo=hath-postgres.service
 Wants=hath-migrate.service
 
 [Container]
-Image=ghcr.io/dadi-os/hath:0827ece5ce584a24f3e05aebdafeec4f615b7ca7
+Image=ghcr.io/dadi-os/hath:cd01947acebbc217347c73da8561f972a89e14d1
 ContainerName=hath
 Network=dadi.network
 PublishPort=127.0.0.1:8083:8080
