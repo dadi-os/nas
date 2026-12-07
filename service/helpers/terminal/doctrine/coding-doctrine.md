@@ -96,5 +96,5 @@ House style (fliks / dadi):
 
 ## Git
 
-- Never commit unless explicitly asked.
-- Never force-push to main/master without explicit request.
+- Commit on a feature branch as the Git section of the helper charter says; the steer governs where and when.
+- Force-push to main or master happens only when the steer asks for it.

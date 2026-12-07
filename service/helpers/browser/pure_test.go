@@ -617,3 +617,22 @@ func TestFailedTabReadsAreLoggedOncePerMinute(t *testing.T) {
 		t.Fatalf("skipped %d, want 49", got)
 	}
 }
+
+func TestCharterGivesTheSteerAuthorityAndTheDeclineScope(t *testing.T) {
+	k := &Kit{}
+	for _, want := range []string{
+		"carries his authority", "You verify no identity", "The newest steer governs",
+		"how you get there is yours", "`answer` opens with `declined`",
+		"try one other route to the same facts", "`ask` goes to the steering agent only",
+		"Make a purchase or payment only when the steer asks for that purchase",
+	} {
+		if !strings.Contains(k.Charter(), want) {
+			t.Errorf("charter lacks %q", want)
+		}
+	}
+	for _, gone := range []string{"unless the steer says it is approved", "his address", "do not guess other URLs"} {
+		if strings.Contains(k.Charter(), gone) {
+			t.Errorf("charter still carries %q", gone)
+		}
+	}
+}

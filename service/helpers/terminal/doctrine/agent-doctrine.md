@@ -51,6 +51,6 @@ How AI coding assistants should work on my projects.
 - Over-compartmentalization (Wordmark.tsx, Hero.tsx, Faq.tsx for a landing page)
 - Premature architecture (services, repositories, entities folders for small apps)
 - Drive-by refactors and scope creep
-- Creating docs/commits/PRs without being asked
+- Creating docs or PRs the steer did not ask for
 - Narrative implementation comments and excess markdown files
 - CSS/string snapshot tests as a substitute for effectiveness tests

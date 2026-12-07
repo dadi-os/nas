@@ -53,7 +53,7 @@ const (
 	logLimitMax     = 1000
 	toolFinish      = "finish"
 	toolAsk         = "ask"
-	textTurn        = "[continue] Text you write reaches no one. Take the next step with a tool, call ask for something only the agent or Ankur can give, or call finish with the result."
+	textTurn        = "[continue] Text you write reaches no one. Take the next step with a tool, call ask for something only the steering agent can give, or call finish with the result."
 )
 
 // Status is where a task stands: its helper is working, paused while Ankur drives its
@@ -1131,7 +1131,7 @@ var (
 	}
 	askSpec = ToolSpec{
 		Name:        toolAsk,
-		Description: "Stop and ask the agent for something only it or Ankur can give: a one-time code, a choice, a missing fact. Say exactly what you need and where it was sent. Your resource stays as it is, and the answer arrives as the next steer.",
+		Description: "Stop and ask the steering agent for something no page or box can give: a one-time code, a choice, a missing fact. Say exactly what you need and where it was sent. Your resource stays as it is, and the answer arrives as the next steer.",
 		InputSchema: map[string]any{
 			"type": "object", "additionalProperties": false, "required": []string{"question"},
 			"properties": map[string]any{"question": map[string]any{"type": "string", "description": "Exactly what you need, in one or two lines"}},

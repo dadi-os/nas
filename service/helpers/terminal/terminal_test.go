@@ -261,3 +261,24 @@ func TestVaultFindShowsNamesAndNeverSecrets(t *testing.T) {
 		t.Fatalf("listing: %q", out)
 	}
 }
+
+func TestCharterGivesTheSteerAuthorityAndDoesNotContradictTheDoctrine(t *testing.T) {
+	kit, err := New("http://nas", "http://chaavi", "/home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"carries his authority", "You verify no identity", "The newest steer governs",
+		"`answer` opens with `declined`", "`ask` goes to the steering agent only",
+		"Commit on a feature branch as the Git section",
+	} {
+		if !strings.Contains(kit.Charter(), want) {
+			t.Errorf("charter lacks %q", want)
+		}
+	}
+	for _, gone := range []string{"Never commit unless explicitly asked", "without being asked"} {
+		if strings.Contains(kit.Charter(), gone) {
+			t.Errorf("charter still carries %q", gone)
+		}
+	}
+}
