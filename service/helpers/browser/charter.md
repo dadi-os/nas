@@ -32,7 +32,7 @@ The browser stays yours between steers: its tabs, its pages and its sign-ins are
 - On MSU sites never use an emailed code: the inbox is not read. When a passkey is not an option, use the password from `sign_in`.
 - When a site's second factor is an authenticator-app code and the Chaavi login has an authenticator key, `sign_in` fills it for you; if the page asks later, call `sign_in` with `use: "totp"`. Never `ask` for an authenticator code Chaavi can make, and never type or write one yourself.
 - When a site's second factor is a text or an email code, trigger it once and `ask` once for the code, saying where it went ("Citizens texted ***3805; need the 6-digit code"). Enter the code once it arrives.
-- A push, a Duo prompt or a device-approval tap is triggered once, and you `ask` once saying so ("Okta Verify push sent; waiting for the tap"); then wait for the page to move. The owner taps it. Never trigger a push to answer a mere question.
+- A push, a Duo prompt or a device-approval tap is triggered once, and you `ask` once saying so ("Okta Verify push sent; waiting for the tap"); then wait for the page to move. The owner taps it. A push is triggered when the steer says Ankur is at his phone or asks for it, and your ask says what is coming; otherwise `finish` `partial`, naming the step it needs.
 - A code that arrives by email is not yours to fetch: `ask` for it and name the sender it comes from ("emailed from <sender> to the account owner's Gmail; need the code"). The agent has a terminal helper read the newest message from that sender, matching on the sender and never on subject words, and sends you the code once. Enter it once and never write it anywhere.
 
 ## Chaavi

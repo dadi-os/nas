@@ -4,7 +4,7 @@ Requires=dadi-seed.service
 BindsTo=hath-postgres.service
 
 [Container]
-Image=ghcr.io/dadi-os/hath:cd01947acebbc217347c73da8561f972a89e14d1
+Image=ghcr.io/dadi-os/hath:8316e23900b06408e722048ed80772ed3576db8b
 ContainerName=hath-migrate
 Network=dadi.network
 Environment=DATABASE_URL=postgres://hath:hath@hath-postgres:5432/hath

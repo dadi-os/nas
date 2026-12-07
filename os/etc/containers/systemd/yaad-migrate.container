@@ -4,7 +4,7 @@ Requires=dadi-seed.service
 BindsTo=yaad-postgres.service
 
 [Container]
-Image=ghcr.io/dadi-os/yaad:ab95262cc140738f846ae82c93b60d2d97264123
+Image=ghcr.io/dadi-os/yaad:e67e5212fc517db346c4745a41c26e6aaa10ca5f
 ContainerName=yaad-migrate
 Network=dadi.network
 Environment=DATABASE_URL=postgres://yaad:yaad@yaad-postgres:5432/yaad

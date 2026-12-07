@@ -5,7 +5,7 @@ BindsTo=yaad-postgres.service
 Wants=yaad-migrate.service
 
 [Container]
-Image=ghcr.io/dadi-os/yaad:ab95262cc140738f846ae82c93b60d2d97264123
+Image=ghcr.io/dadi-os/yaad:e67e5212fc517db346c4745a41c26e6aaa10ca5f
 ContainerName=yaad
 Network=dadi.network
 PublishPort=127.0.0.1:8082:8080
