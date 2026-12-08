@@ -1,11 +1,12 @@
 [Unit]
-After=dadi-seed.service hath-postgres.service hath-migrate.service
+After=dadi-seed.service dwar.service hath-postgres.service hath-migrate.service
 Requires=dadi-seed.service
 BindsTo=hath-postgres.service
 Wants=hath-migrate.service
+PartOf=hath-migrate.service
 
 [Container]
-Image=ghcr.io/dadi-os/hath:8316e23900b06408e722048ed80772ed3576db8b
+Image=ghcr.io/dadi-os/hath:latest
 ContainerName=hath
 Network=dadi.network
 PublishPort=127.0.0.1:8083:8080
@@ -17,6 +18,7 @@ AddHost=chaavi.dadi:host-gateway
 AddHost=nas.dadi:host-gateway
 Environment=DATABASE_URL=postgres://hath:hath@hath-postgres:5432/hath
 EnvironmentFile=/var/lib/dadi/timezone.env
+AutoUpdate=registry
 HealthCmd=node -e "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 HealthInterval=30s
 HealthTimeout=5s

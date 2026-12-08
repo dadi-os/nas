@@ -4,11 +4,12 @@ Requires=dadi-seed.service
 BindsTo=ghar-postgres.service
 
 [Container]
-Image=ghcr.io/dadi-os/ghar:32276c582b2c94714bbbdb8a07d5da964657c58c
+Image=ghcr.io/dadi-os/ghar:latest
 ContainerName=ghar-migrate
 Network=dadi.network
 Environment=DATABASE_URL=postgres://ghar:ghar@ghar-postgres:5432/ghar
 Exec=node dist/db/migrate.js
+AutoUpdate=registry
 
 [Service]
 Type=oneshot

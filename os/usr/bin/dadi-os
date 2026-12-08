@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # OS updates for the box: stage the next image, check the box after it boots, roll back what fails.
-# Usage: dadi-os stage      stage ghcr.io/dadi-os/nas:latest unless it was rejected, pulling its pinned images (Nas pull_updates os)
-#        dadi-os upgrade    stage, then reboot into it (dadi-os-update.timer, 02:00)
+# Usage: dadi-os stage      stage ghcr.io/dadi-os/nas:latest unless it was rejected, pulling its pinned (Postgres) images (Nas pull_updates os)
+#        dadi-os upgrade    stage, then reboot into it (dadi-os-update.timer, 02:30)
 #        dadi-os check      after boot, health-check a freshly staged image; roll back and reboot on failure
 #                           (dadi-os-health.service)
 #        dadi-os rollback   carry operator /etc state into the previous deployment and make it the next boot
@@ -55,10 +55,11 @@ stage() {
     rpm-ostree cleanup --pending
     return 0
   fi
-  # Pull every image the staged quadlets pin while the registry is reachable, so the boot never waits on it.
+  # Pull every pinned image of the staged quadlets (Postgres, pgvector) while the registry is reachable, so the boot
+  # never waits on it. The floating dadi module images are left to podman-auto-update.
   local quadlets image
   quadlets="$(status | jq -r '.status.staged.ostree | "/ostree/deploy/\(.stateroot)/deploy/\(.checksum).\(.deploySerial)/usr/etc/containers/systemd"')"
-  for image in $(sed -n 's/^Image=//p' "$quadlets"/*.container | sort -u); do
+  for image in $(sed -n 's/^Image=//p' "$quadlets"/*.container | grep -vE '^ghcr\.io/dadi-os/[a-z]+:latest$' | sort -u); do
     podman pull --quiet "$image" >/dev/null || {
       log error os_update_failed "could not pull a pinned image of the staged OS; not rebooting into it" "image=$image"
       rpm-ostree cleanup --pending
@@ -114,8 +115,8 @@ carry_etc() {
       break
     done
   done < <(ostree admin config-diff)
-  # The quadlet tree goes over whole, image defaults and drop-in pins alike: an OS rollback never moves a module or
-  # Postgres image back, since their data in /var has already been migrated forward.
+  # The quadlet tree goes over whole, so an OS rollback never moves a Postgres image back (their data in /var has
+  # already been upgraded), nor re-pins a module an older OS image still pinned. Modules float and need nothing else.
   rm -rf "${dest:?}/containers/systemd"
   cp -a /etc/containers/systemd "$dest/containers/"
   log info os_rollback_etc_carried "operator /etc state copied into the rollback deployment" "dest=$dest"

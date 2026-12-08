@@ -28,18 +28,24 @@ jobs:
             exit 1
           fi
 
-      - name: Quadlet images are pinned
+      - name: Quadlet images are pinned or float by rule
         run: |
           set -euo pipefail
-          # dadi modules by sha tag; third-party images by version and digest. Changed only by a commit here.
-          bad="$(grep -R --include='*.container' -h '^Image=' os/etc/containers/systemd \
-            | grep -vE '^Image=ghcr\.io/dadi-os/[a-z]+:[0-9a-f]{40}$' \
-            | grep -vE '^Image=[^:@]+:[^:@]*[0-9][^:@]*@sha256:[0-9a-f]{64}$' || true)"
-          if [ -n "$bad" ] || grep -Rq '^AutoUpdate=' os/etc/containers/systemd; then
-            echo "Pin every quadlet image (module sha tag, or version@digest) and drop AutoUpdate=:"
-            echo "$bad"
-            exit 1
-          fi
+          # The five dadi modules and their migrate units float: Image=ghcr.io/dadi-os/<module>:latest with AutoUpdate=registry.
+          # Everything else (Postgres, pgvector) is pinned by version@digest and changes only by a commit here.
+          fail=0
+          for f in os/etc/containers/systemd/*.container; do
+            image="$(sed -n 's/^Image=//p' "$f")"
+            if [[ "$image" =~ ^ghcr\.io/dadi-os/(dwar|yaad|hath|ghar|chaavi):latest$ ]]; then
+              grep -qx 'AutoUpdate=registry' "$f" || { echo "$f: module image $image needs AutoUpdate=registry"; fail=1; }
+            elif [[ "$image" =~ ^[^:@]+:[^:@]*[0-9][^:@]*@sha256:[0-9a-f]{64}$ ]]; then
+              ! grep -q '^AutoUpdate=' "$f" || { echo "$f: pinned image $image must not have AutoUpdate="; fail=1; }
+            else
+              echo "$f: Image=$image must be ghcr.io/dadi-os/<dwar|yaad|hath|ghar|chaavi>:latest (with AutoUpdate=registry) or version@sha256 digest"
+              fail=1
+            fi
+          done
+          exit "$fail"
 
       - name: The box boots to a tty1 console as dadi
         run: |

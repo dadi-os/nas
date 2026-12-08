@@ -130,6 +130,7 @@ RUN chmod 0440 /etc/sudoers.d/dadi-wheel \
   && systemctl enable nas.service \
   && systemctl enable caddy.service \
   && systemctl enable nftables.service \
+  && systemctl enable podman-auto-update.timer \
   && systemctl mask bootc-fetch-apply-updates.timer bootc-fetch-apply-updates.service \
   && systemctl enable dadi-os-update.timer \
   && systemctl enable dadi-os-health.service \

@@ -2,7 +2,7 @@
 Description=Stage the next dadiOS image and reboot into it
 Documentation=man:bootc-upgrade(8)
 Wants=network-online.target
-After=network-online.target
+After=network-online.target podman-auto-update.service
 
 [Service]
 Type=oneshot
