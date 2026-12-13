@@ -346,9 +346,25 @@ func (k *Kit) formFill(ctx context.Context, s *session, tab *Tab, in input) (str
 		return "", errors.New("the page shows no form fields to fill; navigate to the form, or pass scope as the ref of the form")
 	}
 	var filled, left []string
+	usedCustom := map[string]bool{}
 	for _, f := range fields {
 		token := tokenOf(f)
 		if token == "" {
+			if custom, ok := customFor(item, f, usedCustom); ok && wanted("custom:"+custom, in.Only, in.Skip) {
+				value, secret, err := s.chaavi.Value(item, "custom:"+custom)
+				if err != nil {
+					return "", err
+				}
+				if secret {
+					s.secrets = append(s.secrets, value)
+				}
+				if _, err := tab.putValue(ctx, f.Ref, f.Select, value, secret, false); err != nil {
+					return "", fmt.Errorf("%s: %s", f.Ref, strings.ReplaceAll(err.Error(), value, "***"))
+				}
+				usedCustom[custom] = true
+				filled = append(filled, f.Ref+"=custom:"+custom)
+				continue
+			}
 			left = append(left, f.Ref+" "+jsonString(clip(f.Hint, 40)))
 			continue
 		}
@@ -372,7 +388,16 @@ func (k *Kit) formFill(ctx context.Context, s *session, tab *Tab, in input) (str
 		}
 		filled = append(filled, f.Ref+"="+name)
 	}
+	var noInput []string
+	for _, cf := range item.Fields {
+		if (cf.Type == "text" || cf.Type == "hidden") && !usedCustom[cf.Name] && wanted("custom:"+cf.Name, in.Only, in.Skip) {
+			noInput = append(noInput, cf.Name)
+		}
+	}
 	out := fmt.Sprintf("filled %d fields from %s: %s", len(filled), jsonString(item.Name), strings.Join(filled, ", "))
+	if len(noInput) > 0 {
+		out += "\ncustom fields with no matching input: " + strings.Join(noInput, ", ")
+	}
 	if len(left) > 0 {
 		out += "\nleft alone: " + strings.Join(left, "; ")
 	}
@@ -392,6 +417,7 @@ func clip(s string, n int) string {
 // saveField is one field of vault_save: a plain value, or the ref of the page element that
 // holds it.
 type saveField struct {
+	Type  string `json:"type"`
 	Field string `json:"field"`
 	Value string `json:"value"`
 	Ref   string `json:"ref"`
@@ -402,7 +428,7 @@ type saveField struct {
 func (k *Kit) vaultSave(ctx context.Context, s *session, tab *Tab, in input) (string, error) {
 	var entries []vault.Entry
 	for _, f := range in.Fields {
-		e := vault.Entry{Field: f.Field, Value: f.Value}
+		e := vault.Entry{Field: f.Field, Value: f.Value, Type: f.Type}
 		if f.Ref != "" {
 			if f.Value != "" {
 				return "", fmt.Errorf("field %s: give value or ref, not both", f.Field)
@@ -436,4 +462,16 @@ func (t *Tab) readRef(ctx context.Context, ref string) (string, error) {
 		return "", fmt.Errorf("ref %s holds no value", ref)
 	}
 	return v, nil
+}
+
+// customFor is the custom field of the item that the control names.
+func customFor(item vault.Item, f formField, used map[string]bool) (string, bool) {
+	for _, cf := range item.Fields {
+		if (cf.Type == "text" || cf.Type == "hidden") && !used[cf.Name] {
+			if _, ok := matchExtra([]formField{f}, cf.Name, nil); ok {
+				return cf.Name, true
+			}
+		}
+	}
+	return "", false
 }

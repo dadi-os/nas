@@ -56,7 +56,7 @@ func lastWrite(log []sent) sent {
 func TestSaveFilesDedupesAndNeverEchoesSecrets(t *testing.T) {
 	var log []sent
 	c := saveFake(t, &log)
-	card := []Entry{{"number", "4242424242424242", true}, {"cardholderName", "Ankur Desai", false}, {"custom:note", "x", false}}
+	card := []Entry{{"number", "4242424242424242", true, ""}, {"cardholderName", "Ankur Desai", false, ""}, {"custom:note", "x", false, ""}}
 
 	if _, err := c.Save(SaveRequest{Kind: "card", Name: "Chase Sapphire", Entries: card}); err == nil || !strings.Contains(err.Error(), "Finance, Development") {
 		t.Fatalf("an unfiled create: %v", err)
@@ -64,7 +64,7 @@ func TestSaveFilesDedupesAndNeverEchoesSecrets(t *testing.T) {
 	if _, err := c.Save(SaveRequest{Kind: "card", Name: "Chase Sapphire", Folder: "Banking", Entries: card}); err == nil || !strings.Contains(err.Error(), "new_folder") {
 		t.Fatalf("a missing folder: %v", err)
 	}
-	if _, err := c.Save(SaveRequest{Kind: "card", Name: "Chase Sapphire", Folder: "finance", Entries: []Entry{{"number", "4242424242424242", false}}}); err == nil || !strings.Contains(err.Error(), "source") {
+	if _, err := c.Save(SaveRequest{Kind: "card", Name: "Chase Sapphire", Folder: "finance", Entries: []Entry{{"number", "4242424242424242", false, ""}}}); err == nil || !strings.Contains(err.Error(), "source") {
 		t.Fatalf("a secret as text: %v", err)
 	}
 	out, err := c.Save(SaveRequest{Kind: "card", Name: "Chase Sapphire", Folder: "finance", Entries: card})
@@ -82,13 +82,13 @@ func TestSaveFilesDedupesAndNeverEchoesSecrets(t *testing.T) {
 		t.Fatalf("card body %v", body)
 	}
 
-	if _, err := c.Save(SaveRequest{Kind: "login", Name: "Shop 2", Folder: "Finance", Site: "shop.test", Entries: []Entry{{"username", "me@example.com", false}}}); err == nil || !strings.Contains(err.Error(), `"l1"`) {
+	if _, err := c.Save(SaveRequest{Kind: "login", Name: "Shop 2", Folder: "Finance", Site: "shop.test", Entries: []Entry{{"username", "me@example.com", false, ""}}}); err == nil || !strings.Contains(err.Error(), `"l1"`) {
 		t.Fatalf("a duplicate login: %v", err)
 	}
 	if _, err := c.Save(SaveRequest{Kind: "card", Name: "visa", Folder: "Finance"}); err == nil {
 		t.Fatal("a duplicate name")
 	}
-	if out, err = c.Save(SaveRequest{Kind: "login", Name: "Dev Tool", Folder: "Ops", NewFolder: true, Generate: true, Entries: []Entry{{"username", "root", false}}}); err != nil || strings.Contains(out, "GeneratedPw") {
+	if out, err = c.Save(SaveRequest{Kind: "login", Name: "Dev Tool", Folder: "Ops", NewFolder: true, Generate: true, Entries: []Entry{{"username", "root", false, ""}}}); err != nil || strings.Contains(out, "GeneratedPw") {
 		t.Fatalf("new folder %q %v", out, err)
 	}
 }
@@ -96,10 +96,10 @@ func TestSaveFilesDedupesAndNeverEchoesSecrets(t *testing.T) {
 func TestSaveUpdatesMovesAndKeepsCustomFields(t *testing.T) {
 	var log []sent
 	c := saveFake(t, &log)
-	if _, err := c.Save(SaveRequest{Item: "Shop", Entries: []Entry{{"password", "pw-2", true}}}); err == nil || !strings.Contains(err.Error(), "folder") {
+	if _, err := c.Save(SaveRequest{Item: "Shop", Entries: []Entry{{"password", "pw-2", true, ""}}}); err == nil || !strings.Contains(err.Error(), "folder") {
 		t.Fatalf("an unfiled item edited without a folder: %v", err)
 	}
-	out, err := c.Save(SaveRequest{Item: "l1", Folder: "Finance", Generate: true, Site: "shop.test", Entries: []Entry{{"custom:pin", "1234", true}}, Remove: []string{"custom:region"}})
+	out, err := c.Save(SaveRequest{Item: "l1", Folder: "Finance", Generate: true, Site: "shop.test", Entries: []Entry{{"custom:pin", "1234", true, ""}}, Remove: []string{"custom:region"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func TestSaveUpdatesMovesAndKeepsCustomFields(t *testing.T) {
 	if len(fields) != 1 || fields[0].(map[string]any)["type"] != "hidden" || strings.Contains(out, "1234") || strings.Contains(out, "GeneratedPw") {
 		t.Fatalf("fields %v out %q", fields, out)
 	}
-	if _, err := c.Save(SaveRequest{Item: "l1", Entries: []Entry{{"bogus", "x", false}}, Folder: "Finance"}); err == nil || !strings.Contains(err.Error(), "fields:") {
+	if _, err := c.Save(SaveRequest{Item: "l1", Entries: []Entry{{"bogus", "x", false, ""}}, Folder: "Finance"}); err == nil || !strings.Contains(err.Error(), "fields:") {
 		t.Fatalf("unknown field: %v", err)
 	}
 }
@@ -133,5 +133,22 @@ func TestTrashAndListing(t *testing.T) {
 	}
 	if log[0].actor != "browser-helper:agent7" {
 		t.Fatalf("actor %q", log[0].actor)
+	}
+}
+
+func TestSaveStoresATypedCustomFieldLikeASuperUserID(t *testing.T) {
+	var log []sent
+	c := saveFake(t, &log)
+	out, err := c.Save(SaveRequest{Kind: "login", Name: "Basin WorkForce (dev)", Folder: "Development", Site: "wf.test", Entries: []Entry{
+		{"username", "ankur.dev", false, ""}, {"password", "pw-from-page", true, ""}, {"custom:Super User ID", "SU-1", true, "hidden"}, {"custom:Tenant", "dev", true, "text"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := lastWrite(log).body["fields"].([]any)
+	if fields[0].(map[string]any)["type"] != "hidden" || fields[1].(map[string]any)["type"] != "text" || strings.Contains(out, "SU-1") || strings.Contains(out, "pw-from-page") {
+		t.Fatalf("fields %v out %q", fields, out)
+	}
+	if _, err := c.Save(SaveRequest{Kind: "login", Name: "X", Folder: "Finance", Entries: []Entry{{"custom:a", "v", true, "secret"}}}); err == nil {
+		t.Fatal("a bad custom type")
 	}
 }

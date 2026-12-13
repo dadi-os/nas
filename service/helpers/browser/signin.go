@@ -151,11 +151,17 @@ func hostOf(raw string) string {
 // a passkey sign-in (in.Use is not login), the only one with a passkey.
 func chooseLogin(items []vault.Item, in input, site string) (vault.Item, error) {
 	if in.Item != "" {
-		var named []vault.Item
+		var named, near []vault.Item
 		for _, it := range items {
-			if strings.EqualFold(it.Name, in.Item) {
+			switch {
+			case strings.EqualFold(it.Name, in.Item):
 				named = append(named, it)
+			case mentions(it, in.Item):
+				near = append(near, it)
 			}
+		}
+		if len(named) == 0 {
+			named = near
 		}
 		items = named
 	}
@@ -168,11 +174,45 @@ func chooseLogin(items []vault.Item, in input, site string) (vault.Item, error) 
 	case len(items) > 1:
 		var names []string
 		for _, it := range items {
-			names = append(names, jsonString(it.Name))
+			names = append(names, jsonString(it.Name)+loginHint(it))
 		}
 		return vault.Item{}, fmt.Errorf("Chaavi has %d logins for %s (%s); pass item to choose one", len(items), site, strings.Join(names, ", "))
 	}
 	return items[0], nil
+}
+
+// mentions reports whether the login's name, username or plain custom field names and values
+// contain word, so "dev" or "tenant" picks among several logins of one host.
+func mentions(it vault.Item, word string) bool {
+	word = strings.ToLower(strings.TrimSpace(word))
+	has := func(s string) bool { return strings.Contains(strings.ToLower(s), word) }
+	if word == "" || has(it.Name) {
+		return word != ""
+	}
+	if it.Login != nil && it.Login.Username != nil && has(*it.Login.Username) {
+		return true
+	}
+	for _, f := range it.Fields {
+		if has(f.Name) || (f.Type == "text" && has(fmt.Sprint(f.Value))) {
+			return true
+		}
+	}
+	return false
+}
+
+// loginHint names what tells logins of one site apart: the username and custom field names.
+func loginHint(it vault.Item) string {
+	var parts []string
+	if it.Login != nil && it.Login.Username != nil && *it.Login.Username != "" {
+		parts = append(parts, "user "+*it.Login.Username)
+	}
+	for _, f := range it.Fields {
+		parts = append(parts, f.Name)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " [" + strings.Join(parts, ", ") + "]"
 }
 
 // signIn signs the tab in with the Chaavi login in.Item names (a login of any site), else the
@@ -384,12 +424,18 @@ func (k *Kit) signInLogin(ctx context.Context, c *vault.Client, tab *Tab, item v
 	if err != nil {
 		return "", err
 	}
-	out, err := k.fillLogin(ctx, tab, username, password)
-	if password != "" {
-		out = strings.ReplaceAll(out, password, "***")
-	}
+	extras, err := customFields(c, item)
 	if err != nil {
-		return "", errors.New(strings.ReplaceAll(err.Error(), password, "***"))
+		return "", err
+	}
+	secrets := []string{password}
+	for _, e := range extras {
+		secrets = append(secrets, e.Value)
+	}
+	out, err := k.fillLogin(ctx, tab, username, password, extras)
+	out = vault.Scrub(out, secrets)
+	if err != nil {
+		return "", errors.New(vault.Scrub(err.Error(), secrets))
 	}
 	if strings.HasPrefix(out, "needs_code:") && item.Login != nil && item.Login.HasTotp && !sentCode.MatchString(out) {
 		return k.fillTotp(ctx, c, tab, item)
@@ -397,7 +443,8 @@ func (k *Kit) signInLogin(ctx context.Context, c *vault.Client, tab *Tab, item v
 	return out, nil
 }
 
-func (k *Kit) fillLogin(ctx context.Context, tab *Tab, username, password string) (string, error) {
+func (k *Kit) fillLogin(ctx context.Context, tab *Tab, username, password string, extras []extraField) (string, error) {
+	fillExtras := func(submit bool) (bool, error) { return tab.fillExtras(ctx, extras, submit) }
 	f, err := tab.fields(ctx)
 	if err != nil {
 		return "", err
@@ -412,6 +459,9 @@ func (k *Kit) fillLogin(ctx context.Context, tab *Tab, username, password string
 		if err := tab.tickRemember(ctx, f); err != nil {
 			return "", err
 		}
+		if _, err := fillExtras(false); err != nil {
+			return "", err
+		}
 		if _, err := tab.Type(ctx, f.Username, username, true); err != nil {
 			return "", err
 		}
@@ -419,6 +469,9 @@ func (k *Kit) fillLogin(ctx context.Context, tab *Tab, username, password string
 			return "", err
 		}
 	} else if f.Username != "" && username != "" {
+		if _, err := fillExtras(false); err != nil {
+			return "", err
+		}
 		if _, err := tab.Type(ctx, f.Username, username, false); err != nil {
 			return "", err
 		}
@@ -427,12 +480,21 @@ func (k *Kit) fillLogin(ctx context.Context, tab *Tab, username, password string
 		if err := tab.tickRemember(ctx, f); err != nil {
 			return "", err
 		}
+		if _, err := fillExtras(false); err != nil {
+			return "", err
+		}
 		if _, err := tab.Type(ctx, f.Password, password, true); err != nil {
 			return "", err
 		}
 	}
 	time.Sleep(signInSettle)
-	return tab.afterSubmit(ctx)
+	if filled, err := fillExtras(true); err != nil {
+		return "", err
+	} else if filled {
+		time.Sleep(signInSettle)
+	}
+	out, err := tab.afterSubmit(ctx)
+	return out + extrasNote(extras), err
 }
 
 // afterSubmit reads the page after a sign-in submit: needs_code when it asks for a one-time

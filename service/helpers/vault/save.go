@@ -121,6 +121,8 @@ func fieldList(kind string) string {
 type Entry struct {
 	Field, Value string
 	Sourced      bool
+	// Type is a custom field's "text" or "hidden"; empty is hidden when sourced, else text.
+	Type string
 }
 
 // SaveRequest is one vault_save: a create when Item is empty, else an update of that item.
@@ -208,10 +210,18 @@ func (c *Client) Save(r SaveRequest) (string, error) {
 		case e.Field == "notes":
 			body["notes"] = e.Value
 		case custom:
-			kindOf := "text"
-			if e.Sourced {
-				kindOf = "hidden"
+			kindOf := e.Type
+			switch kindOf {
+			case "":
+				kindOf = "text"
+				if e.Sourced {
+					kindOf = "hidden"
+				}
+			case "text", "hidden":
+			default:
+				return "", fmt.Errorf("custom field %s: type is text or hidden", e.Field)
 			}
+
 			fields = append(fields, map[string]any{"name": strings.TrimPrefix(e.Field, "custom:"), "type": kindOf, "value": e.Value})
 		case kind == "login":
 			login[e.Field] = e.Value

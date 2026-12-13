@@ -440,7 +440,7 @@ func (k *Kit) Tools() []helpers.ToolSpec {
 			"folder": str("Folder to file in or move to, such as Finance or Development/fliks-gg"), "new_folder": map[string]any{"type": "boolean", "description": "Create folder when it does not exist"},
 			"site": str("A login's address, such as https://amazon.com"), "generate": map[string]any{"type": "boolean", "description": "Have Chaavi make the login's password"}, "length": map[string]any{"type": "integer"},
 			"fields": map[string]any{"type": "array", "description": "Fields to store", "items": obj([]string{"field"}, map[string]any{
-				"field": str("username, password, totp, number, code, address1, passportNumber, ..., notes or custom:<name>"), "value": str("A plain value; never for a secret"), "ref": str("Ref of the control or element on the page that holds the value"),
+				"field": str("username, password, totp, number, code, address1, passportNumber, ..., notes or custom:<name>"), "type": str("A custom field's text or hidden (hidden when read from a ref)"), "value": str("A plain value; never for a secret"), "ref": str("Ref of the control or element on the page that holds the value"),
 			})},
 			"remove": map[string]any{"type": "array", "items": str("custom:<name> to delete"), "description": "Custom fields to delete"}, "tab": str("Tab id; default the front tab"),
 		})},

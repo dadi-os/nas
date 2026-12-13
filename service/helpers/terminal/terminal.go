@@ -262,7 +262,7 @@ func (k *Kit) Tools() []helpers.ToolSpec {
 			"folder": str("Folder to file in or move to, such as Finance or Development/fliks-gg"), "new_folder": map[string]any{"type": "boolean", "description": "Create folder when it does not exist"},
 			"site": str("A login's address, such as https://amazon.com"), "generate": map[string]any{"type": "boolean", "description": "Have Chaavi make the login's password"}, "length": map[string]any{"type": "integer"},
 			"fields": map[string]any{"type": "array", "description": "Fields to store", "items": obj([]string{"field"}, map[string]any{
-				"field": str("username, password, totp, number, code, address1, passportNumber, ..., notes or custom:<name>"), "value": str("A plain value; never for a secret"), "file": str("Absolute path of a file holding just the value"), "command": str("Shell command that prints just the value"),
+				"field": str("username, password, totp, number, code, address1, passportNumber, ..., notes or custom:<name>"), "type": str("A custom field's text or hidden (hidden when read from a file or command)"), "value": str("A plain value; never for a secret"), "file": str("Absolute path of a file holding just the value"), "command": str("Shell command that prints just the value"),
 			})},
 			"remove": map[string]any{"type": "array", "items": str("custom:<name> to delete"), "description": "Custom fields to delete"},
 		})},
@@ -564,6 +564,7 @@ type saveInput struct {
 	Remove    []string `json:"remove"`
 	Fields    []struct {
 		Field   string `json:"field"`
+		Type    string `json:"type"`
 		Value   string `json:"value"`
 		File    string `json:"file"`
 		Command string `json:"command"`
@@ -580,7 +581,7 @@ func (k *Kit) vaultSave(t *helpers.Task, raw json.RawMessage) (string, error) {
 	var entries []vault.Entry
 	var values []string
 	for _, f := range in.Fields {
-		e := vault.Entry{Field: f.Field, Value: f.Value}
+		e := vault.Entry{Field: f.Field, Value: f.Value, Type: f.Type}
 		if f.File != "" || f.Command != "" {
 			if f.Value != "" || (f.File != "" && f.Command != "") {
 				return "", fmt.Errorf("field %s: give exactly one of value, file or command", f.Field)
