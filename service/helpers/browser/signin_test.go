@@ -72,7 +72,7 @@ func TestSignInFillsTheLoginWithoutShowingThePassword(t *testing.T) {
 	srv := serve(t, map[string]string{"/": loginPage})
 	k := &Kit{chaavi: fakeChaavi(t, nil)}
 	tab := openPage(t, ctx, b, localhostURL(srv)+"/")
-	out, err := k.signIn(ctx, tab, input{Site: "example.test"})
+	out, err := k.signIn(ctx, k.chaavi, tab, input{Site: "example.test"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestSignInReturnsNeedsCodeWhenAskedForOne(t *testing.T) {
 	srv := serve(t, map[string]string{"/": loginPage})
 	k := &Kit{chaavi: fakeChaavi(t, nil)}
 	tab := openPage(t, ctx, b, localhostURL(srv)+"/#code")
-	out, err := k.signIn(ctx, tab, input{Site: "example.test"})
+	out, err := k.signIn(ctx, k.chaavi, tab, input{Site: "example.test"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestSignInUsesThePasskeyFirstAndTheOktaKeyRow(t *testing.T) {
 <div class="row"><div>Security Key or Biometric Authenticator</div><a href="#" role="button" onclick="window.picked='key'">Select</a></div>`})
 	k := &Kit{chaavi: fakeChaavi(t, &pk)}
 	tab := openPage(t, ctx, b, localhostURL(srv)+"/")
-	out, err := k.signIn(ctx, tab, input{Site: "example.test"})
+	out, err := k.signIn(ctx, k.chaavi, tab, input{Site: "example.test"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestSignInUsesThePasskeyFirstAndTheOktaKeyRow(t *testing.T) {
 	if jsIn(t, ctx, tab, "", `window.picked`) != "key" || jsIn(t, ctx, tab, "", `sessionStorage.loads`) != "2" {
 		t.Fatal("the Okta key row was not chosen after a reload")
 	}
-	if _, err := k.signIn(ctx, tab, input{Site: "nowhere.test"}); err == nil || !strings.Contains(err.Error(), "no login for nowhere.test") {
+	if _, err := k.signIn(ctx, k.chaavi, tab, input{Site: "nowhere.test"}); err == nil || !strings.Contains(err.Error(), "no login for nowhere.test") {
 		t.Fatalf("unknown site: %v", err)
 	}
 }
@@ -146,7 +146,7 @@ func TestSignInFollowsTheSingleSignOnLinkAndPressesNext(t *testing.T) {
 	})
 	k := &Kit{chaavi: fakeChaavi(t, &pk)}
 	tab := openPage(t, ctx, b, localhostURL(srv)+"/")
-	out, err := k.signIn(ctx, tab, input{Site: "example.test"})
+	out, err := k.signIn(ctx, k.chaavi, tab, input{Site: "example.test"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestSignInPressesNextOnOktasFilledAddress(t *testing.T) {
 	})
 	k := &Kit{chaavi: fakeChaavi(t, &pk)}
 	tab := openPage(t, ctx, b, localhostURL(srv)+"/")
-	out, err := k.signIn(ctx, tab, input{Site: "example.test"})
+	out, err := k.signIn(ctx, k.chaavi, tab, input{Site: "example.test"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +223,7 @@ func TestSignInTotpFillsTheAuthenticatorCodeWithoutShowingIt(t *testing.T) {
 	srv := serve(t, map[string]string{"/": totpPage})
 	k := &Kit{chaavi: fakeChaaviTotp(t)}
 	tab := openPage(t, ctx, b, localhostURL(srv)+"/")
-	out, err := k.signIn(ctx, tab, input{Site: "example.test", Use: "totp"})
+	out, err := k.signIn(ctx, k.chaavi, tab, input{Site: "example.test", Use: "totp"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +314,7 @@ func TestSignInFillsTheAuthenticatorCodeAfterThePassword(t *testing.T) {
 	srv := serve(t, map[string]string{"/": page})
 	k := &Kit{chaavi: fakeChaaviTotp(t)}
 	tab := openPage(t, ctx, b, localhostURL(srv)+"/#code")
-	out, err := k.signIn(ctx, tab, input{Site: "example.test"})
+	out, err := k.signIn(ctx, k.chaavi, tab, input{Site: "example.test"})
 	if err != nil {
 		t.Fatal(err)
 	}

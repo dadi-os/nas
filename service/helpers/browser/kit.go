@@ -109,6 +109,8 @@ type session struct {
 	b              *Browser
 	agent          string
 	folder         string
+	// chaavi is the vault client acting as this task's helper.
+	chaavi *vault.Client
 	// failures lists the errors of the calls in a row that failed on each site.
 	failures map[string][]string
 	// rows is how many rows the last extract returned.
@@ -186,7 +188,7 @@ func (k *Kit) Wake(t *helpers.Task) error {
 		k.release(t.Owner, folder)
 		return err
 	}
-	s := &session{id: launch.ID, b: b, agent: t.Owner, folder: folder}
+	s := &session{id: launch.ID, b: b, agent: t.Owner, folder: folder, chaavi: k.chaavi.As("browser-helper:" + t.Owner)}
 	k.mu.Lock()
 	k.sessions[t.ID] = s
 	k.mu.Unlock()
@@ -382,7 +384,7 @@ func (k *Kit) session(t *helpers.Task) (*session, error) {
 	return k.sessions[t.ID], nil
 }
 
-// Tools are look, act, find, extract, screenshot, tabs, navigate, sign_in, download and upload.
+// Tools are look, act, find, extract, screenshot, tabs, navigate, vault_find, vault_fill, vault_save, vault_trash, download and upload.
 func (k *Kit) Tools() []helpers.ToolSpec {
 	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
 	obj := func(required []string, props map[string]any) map[string]any {
@@ -420,26 +422,29 @@ func (k *Kit) Tools() []helpers.ToolSpec {
 		{Name: "screenshot", Description: "Save a PNG of the tab, or of the element at scope (a ref), and return its path. Pass question to have the image described and get the answer back; use it only for what an outline cannot show: canvas, charts, layout, captchas.", InputSchema: obj(nil, map[string]any{"scope": str("A ref to capture just that element"), "question": str("What to find out from the image")})},
 		{Name: "tabs", Description: "Manage tabs. With no arguments, list them. open loads a URL in a new tab, switch brings a tab to the front, close closes one.", InputSchema: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{"open": str("URL to open in a new tab"), "switch": str("Tab id to bring to the front"), "close": str("Tab id to close")}}},
 		{Name: "navigate", Description: "Load a URL in a tab and wait for it (wait: load, domcontentloaded or networkidle). Returns the outline. A URL that turns into a file download returns the download.", InputSchema: obj([]string{"url"}, map[string]any{"url": str("Address to load"), "wait": map[string]any{"type": "string", "enum": []string{"load", "domcontentloaded", "networkidle"}}})},
-		{Name: "sign_in", Description: "Sign in to the site of the tab (or site) with its Chaavi login. A passkey is used first: it is loaded into the tab and the page reloaded so the site asks again; read the page after. With no passkey, or use login, it fills the username and password, ticks remember this device, and submits. An authenticator-app code is filled from Chaavi automatically when the login has one; if a page asks for it later, call again with use totp. A code the site texts or emails returns needs_code: ask for it. Passwords never pass through you.", InputSchema: obj(nil, map[string]any{
-			"site": str("Domain to sign in to; default the tab's"), "item": str("Name of the Chaavi login when the site has several"),
-			"use": map[string]any{"type": "string", "enum": []string{"passkey", "login", "totp"}, "description": "Force the passkey or the username and password, or totp to type the login's authenticator code into the page's code field"},
-		})},
-		{Name: "vault_find", Description: "List Chaavi items: name, id, type, a login's username and sites, a card's, identity's, passport's, license's or bank account's non-secret values (name, address, expiry, brand), and the names of its secret fields, which are never shown. query matches names and text, site a login's address, kind an item type (login, card, identity, passport, driversLicense, bankAccount, sshKey, note).", InputSchema: obj(nil, map[string]any{
+		{Name: "vault_find", Description: "List the Chaavi folders and items: name, id, folder (or NO FOLDER), type, a login's username and sites, a card's, identity's, passport's, license's or bank account's non-secret values (name, address, expiry, brand), and the names of its secret fields, which are never shown. query matches names and text, site a login's address, kind an item type (login, card, identity, passport, driversLicense, bankAccount, sshKey, note).", InputSchema: obj(nil, map[string]any{
 			"query": str("Text in the item's name or public values"), "site": str("A login's site, such as amazon.com"),
 			"kind": map[string]any{"type": "string", "enum": []string{"login", "card", "identity", "passport", "driversLicense", "bankAccount", "sshKey", "note"}},
 		})},
-		{Name: "vault_fill", Description: "Fill the form on the page from one Chaavi item (a card, identity, passport, license, bank account or login): each control it recognizes by its autocomplete token or label gets the matching field, selects pick the month or year option, and the controls left alone are named so you can use vault_type. Values go from Chaavi into the page and are never shown to you. scope is the ref of one form when the page has several (billing and shipping).", InputSchema: obj([]string{"item"}, map[string]any{
-			"item": str("The item's name or id"), "scope": str("Ref of the form or region to fill"), "tab": str("Tab id; default the front tab"),
+		{Name: "vault_fill", Description: "Fill the page from Chaavi; values go from the vault into the page and are never shown to you. With no item it signs in with the login for the tab's site (or site): passkey first (loaded into the tab, page reloaded), the single sign-on link, Okta's Next and Security Key row, then the username and password step by step, remember this device ticked, and an authenticator code when the login has a key; the result is the signed-in page or the page that blocks it, and needs_code when a code is texted or emailed (ask for it). With item (name or id) it uses that item: a login of any site, or a card, identity, address, passport, license or bank account, filling each control it recognizes by autocomplete token or label (selects pick the month or year option) and naming the controls left alone. fields maps given fields of the item to given refs (field, ref; field is password, totp, number, code, ssn, passportNumber, accountNumber, iban, custom:<name>, ...) for what a form fill misses. Look at the page again after, and call again for the next step.", InputSchema: obj(nil, map[string]any{
+			"item": str("Item's name or id; default the login for the page's site"), "site": str("Domain to sign in to; default the tab's"),
+			"use":   map[string]any{"type": "string", "enum": []string{"passkey", "login", "totp"}, "description": "Force the passkey, only the username and password (skip the passkey), or the authenticator code into the page's code field"},
+			"scope": str("Ref of one form or region when the page has several (billing and shipping); turns a login into a plain form fill"),
+			"only":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Fill only these fields (number, expMonth, address1, ...)"}, "skip": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Fields to leave alone"},
+			"fields": map[string]any{"type": "array", "description": "Type these fields of item into these refs", "items": obj([]string{"field", "ref"}, map[string]any{"field": str("Which field of the item"), "ref": str("Ref of the control")})},
+			"submit": map[string]any{"type": "boolean", "description": "With fields: press Enter after the last"}, "tab": str("Tab id; default the front tab"),
 		})},
-		{Name: "vault_type", Description: "Type one field of a Chaavi item into the control at ref, never showing it to you. field: a login's username, password or totp (the current code); a card's number, code, expMonth, expYear, cardholderName; an identity's, passport's, license's or bank account's own fields (address1, city, postalCode, ssn, passportNumber, licenseNumber, accountNumber, routingNumber, iban, ...); notes; or custom:<name> for a custom field. submit presses Enter after.", InputSchema: obj([]string{"item", "field", "ref"}, map[string]any{
-			"item": str("The item's name or id"), "field": str("Which field of the item"), "ref": str("Ref of the control"), "submit": map[string]any{"type": "boolean"}, "tab": str("Tab id; default the front tab"),
+		{Name: "vault_save", Description: "Create or update one Chaavi item of any type, filed in a folder, in one call: logins, cards, identities and addresses, passports, driver's licenses, bank accounts, SSH keys, secure notes, custom fields. Without item it creates (kind and name required) after refusing a duplicate (same name, or a login for that site and username: update that one instead). With item (name or id) it edits: changed fields, rename, move to folder, rotate a password, add a site, remove custom fields. A secret field (password, totp, number, code, ssn, passportNumber, licenseNumber, accountNumber, pin, iban, privateKey, notes, hidden custom) takes its value from a page ref (the control's value or the element's text), never as text; plain fields (username, names, address lines, brand, expMonth, ...) may be given as value. generate has Chaavi make the login's password. Every item needs a folder: pass the existing folder that fits what it is (vault_find lists them), or new_folder to create one named in the same style. Values are never shown; the result says stored.", InputSchema: obj(nil, map[string]any{
+			"item": str("Existing item's name or id to update; omit to create"), "kind": map[string]any{"type": "string", "enum": []string{"login", "card", "identity", "passport", "driversLicense", "bankAccount", "sshKey", "note"}},
+			"name":   str("Name of the new item (or the new name), by the vault's convention: the site or thing as it is called, such as \"Amazon\", \"Capital One Quicksilver\"; \"Name (account)\" when a site has several"),
+			"folder": str("Folder to file in or move to, such as Finance or Development/fliks-gg"), "new_folder": map[string]any{"type": "boolean", "description": "Create folder when it does not exist"},
+			"site": str("A login's address, such as https://amazon.com"), "generate": map[string]any{"type": "boolean", "description": "Have Chaavi make the login's password"}, "length": map[string]any{"type": "integer"},
+			"fields": map[string]any{"type": "array", "description": "Fields to store", "items": obj([]string{"field"}, map[string]any{
+				"field": str("username, password, totp, number, code, address1, passportNumber, ..., notes or custom:<name>"), "value": str("A plain value; never for a secret"), "ref": str("Ref of the control or element on the page that holds the value"),
+			})},
+			"remove": map[string]any{"type": "array", "items": str("custom:<name> to delete"), "description": "Custom fields to delete"}, "tab": str("Tab id; default the front tab"),
 		})},
-		{Name: "vault_save_login", Description: "Save a new login in Chaavi with a password Chaavi makes, before signing up for an account, so it is never lost; then type the password with vault_type. Fails when a login with that name exists.", InputSchema: obj([]string{"item", "site"}, map[string]any{
-			"item": str("Name for the login, such as \"Amazon\""), "site": str("The site, such as https://amazon.com"), "username": str("Its username or email"), "length": map[string]any{"type": "integer", "description": "Password length (Chaavi's default when omitted)"},
-		})},
-		{Name: "vault_set_totp", Description: "Store the authenticator key (a base32 key or otpauth:// link) a site showed while turning on an authenticator app, on the login. Then sign_in with use totp or vault_type field totp makes its codes.", InputSchema: obj([]string{"item", "key"}, map[string]any{
-			"item": str("The login's name or id"), "key": str("The authenticator key or otpauth:// link"),
-		})},
+		{Name: "vault_trash", Description: "Move a Chaavi item (name or id) to the trash, where a Chaavi client can restore it, such as a duplicate or a closed account.", InputSchema: obj([]string{"item"}, map[string]any{"item": str("The item's name or id")})},
 		{Name: "download", Description: "Get a file: give url to load it, or ref to click the control that starts it. With neither, list the downloads so far. Files land in ~/Inbox/Downloads under their own names and come back as paths.", InputSchema: obj(nil, map[string]any{"url": str("Address of the file"), "ref": str("Ref of the control that downloads it")})},
 		{Name: toolNoteSite, Description: "Record a fact you learned for certain about a site in its profile, which every later helper is shown the first time it loads that host. field is sign_in (value {method: passkey, login or decs, item: the Chaavi item's title, none for decs}), time_zone_shown (value: the zone the site shows, as a string) or blocks (value: the symptom that stops work there, as a string). One field per call.", InputSchema: obj([]string{"host", "field", "value"}, map[string]any{
 			"host":  str("The host name, such as d2l.msu.edu"),
@@ -451,33 +456,40 @@ func (k *Kit) Tools() []helpers.ToolSpec {
 }
 
 type input struct {
-	Tab      string          `json:"tab"`
-	Scope    string          `json:"scope"`
-	Question string          `json:"question"`
-	Actions  []Action        `json:"actions"`
-	Query    string          `json:"query"`
-	What     string          `json:"what"`
-	Format   string          `json:"format"`
-	Pages    int             `json:"pages"`
-	Next     string          `json:"next"`
-	Open     string          `json:"open"`
-	Switch   string          `json:"switch"`
-	Close    string          `json:"close"`
-	URL      string          `json:"url"`
-	Wait     string          `json:"wait"`
-	Ref      string          `json:"ref"`
-	Paths    []string        `json:"paths"`
-	Site     string          `json:"site"`
-	Item     string          `json:"item"`
-	Use      string          `json:"use"`
-	Host     string          `json:"host"`
-	Field    string          `json:"field"`
-	Value    json.RawMessage `json:"value"`
-	Kind     string          `json:"kind"`
-	Submit   bool            `json:"submit"`
-	Username string          `json:"username"`
-	Length   int             `json:"length"`
-	Key      string          `json:"key"`
+	Tab       string          `json:"tab"`
+	Scope     string          `json:"scope"`
+	Question  string          `json:"question"`
+	Actions   []Action        `json:"actions"`
+	Query     string          `json:"query"`
+	What      string          `json:"what"`
+	Format    string          `json:"format"`
+	Pages     int             `json:"pages"`
+	Next      string          `json:"next"`
+	Open      string          `json:"open"`
+	Switch    string          `json:"switch"`
+	Close     string          `json:"close"`
+	URL       string          `json:"url"`
+	Wait      string          `json:"wait"`
+	Ref       string          `json:"ref"`
+	Paths     []string        `json:"paths"`
+	Site      string          `json:"site"`
+	Item      string          `json:"item"`
+	Use       string          `json:"use"`
+	Host      string          `json:"host"`
+	Field     string          `json:"field"`
+	Value     json.RawMessage `json:"value"`
+	Kind      string          `json:"kind"`
+	Submit    bool            `json:"submit"`
+	Username  string          `json:"username"`
+	Length    int             `json:"length"`
+	Name      string          `json:"name"`
+	Folder    string          `json:"folder"`
+	NewFolder bool            `json:"new_folder"`
+	Generate  bool            `json:"generate"`
+	Remove    []string        `json:"remove"`
+	Only      []string        `json:"only"`
+	Skip      []string        `json:"skip"`
+	Fields    []saveField     `json:"fields"`
 }
 
 // Call runs one tool on t's browser. A failure is returned as the tool's error and is never
@@ -521,7 +533,7 @@ func (k *Kit) Call(t *helpers.Task, name string, raw json.RawMessage) (string, e
 			out += k.profileNote(t, in.URL)
 			noteHost(t, in.URL)
 		}
-		if name == "navigate" || name == "act" || name == "sign_in" {
+		if name == "navigate" || name == "act" || name == "vault_fill" {
 			noteHost(t, k.FrontURL(t))
 		}
 	}
@@ -696,7 +708,7 @@ func (s *session) tab(ctx context.Context, id string) (*Tab, error) {
 // retriesStale names the tools dispatch runs once more when the page replaced its execution
 // context under the first try. act, upload and download are left out: they change the page, and
 // a batch never repeats. navigate retries inside itself.
-var retriesStale = map[string]bool{"look": true, "find": true, "extract": true, "screenshot": true, "sign_in": true}
+var retriesStale = map[string]bool{"look": true, "find": true, "extract": true, "screenshot": true, "vault_fill": true}
 
 // dispatch runs the named tool.
 func (k *Kit) dispatch(ctx context.Context, t *helpers.Task, s *session, name string, in input) (string, error) {
@@ -730,11 +742,9 @@ func (k *Kit) dispatchOnce(ctx context.Context, t *helpers.Task, s *session, nam
 	case "tabs":
 		return k.tabs(ctx, s, in)
 	case "vault_find":
-		return k.vaultFind(in)
-	case "vault_save_login":
-		return k.vaultSaveLogin(in)
-	case "vault_set_totp":
-		return k.vaultSetTotp(s, in)
+		return k.vaultFind(s, in)
+	case "vault_trash":
+		return s.chaavi.Trash(in.Item)
 	}
 	tab, err := s.tab(ctx, in.Tab)
 	if err != nil {
@@ -756,10 +766,8 @@ func (k *Kit) dispatchOnce(ctx context.Context, t *helpers.Task, s *session, nam
 		return k.screenshot(ctx, t, tab, in)
 	case "navigate":
 		return k.navigate(ctx, tab, in)
-	case "sign_in":
-		return k.signIn(ctx, tab, in)
-	case "vault_type":
-		return k.vaultType(ctx, s, tab, in)
+	case "vault_save":
+		return k.vaultSave(ctx, s, tab, in)
 	case "vault_fill":
 		return k.vaultFill(ctx, s, tab, in)
 	case "download":

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -252,9 +253,20 @@ func (k *Kit) Tools() []helpers.ToolSpec {
 				"name": str("A Secure Note's name"), "item": str("A Chaavi item's name or id"), "field": str("Which field of the item"), "env": str("Environment variable"),
 			})},
 		})},
-		{Name: "vault_find", Description: "List Chaavi items: name, id, type, a login's username and sites, non-secret values of a card, identity, passport, license or bank account, and the names of their secret fields, which are never shown. query matches names and text, site a login's address, kind an item type (login, card, identity, passport, driversLicense, bankAccount, sshKey, note).", InputSchema: obj(nil, map[string]any{
+		{Name: "vault_find", Description: "List the Chaavi folders and items: name, id, folder (or NO FOLDER), a login's username and sites, non-secret values of a card, identity, passport, license or bank account, and the names of their secret fields, which are never shown. query matches names and text, site a login's address, kind an item type (login, card, identity, passport, driversLicense, bankAccount, sshKey, note).", InputSchema: obj(nil, map[string]any{
 			"query": str("Text in the item's name or public values"), "site": str("A login's site"), "kind": str("An item type"),
 		})},
+		{Name: "vault_save", Description: "Create or update one Chaavi item of any type, filed in a folder, in one call: logins, cards, identities and addresses, passports, driver's licenses, bank accounts, SSH keys, secure notes, custom fields. Without item it creates (kind and name required) after refusing a duplicate (same name, or a login for that site and username: update that one instead). With item (name or id) it edits: changed fields, rename, move to folder, rotate a password, add a site, remove custom fields. A secret field (password, totp, number, code, ssn, passportNumber, licenseNumber, accountNumber, pin, iban, privateKey, notes, hidden custom) takes its value from a file or a command's output (a path, or a command such as grep, printenv or a script that prints just the value), never as text; plain fields (username, names, address lines, brand, expMonth, ...) may be given as value. generate has Chaavi make the login's password. Every item needs a folder: pass the existing folder that fits what it is (vault_find lists them), or new_folder to create one named in the same style. Values are never shown; the result says stored.", InputSchema: obj(nil, map[string]any{
+			"item": str("Existing item's name or id to update; omit to create"), "kind": str("login, card, identity, passport, driversLicense, bankAccount, sshKey or note"),
+			"name":   str("Name of the new item (or the new name), by the vault's convention: the site or thing as it is called, such as \"Amazon\", \"Capital One Quicksilver\"; \"Name (account)\" when a site has several"),
+			"folder": str("Folder to file in or move to, such as Finance or Development/fliks-gg"), "new_folder": map[string]any{"type": "boolean", "description": "Create folder when it does not exist"},
+			"site": str("A login's address, such as https://amazon.com"), "generate": map[string]any{"type": "boolean", "description": "Have Chaavi make the login's password"}, "length": map[string]any{"type": "integer"},
+			"fields": map[string]any{"type": "array", "description": "Fields to store", "items": obj([]string{"field"}, map[string]any{
+				"field": str("username, password, totp, number, code, address1, passportNumber, ..., notes or custom:<name>"), "value": str("A plain value; never for a secret"), "file": str("Absolute path of a file holding just the value"), "command": str("Shell command that prints just the value"),
+			})},
+			"remove": map[string]any{"type": "array", "items": str("custom:<name> to delete"), "description": "Custom fields to delete"},
+		})},
+		{Name: "vault_trash", Description: "Move a Chaavi item (name or id) to the trash, where a Chaavi client can restore it, such as a duplicate or a closed account.", InputSchema: obj([]string{"item"}, map[string]any{"item": str("The item's name or id")})},
 	}
 }
 
@@ -317,7 +329,11 @@ func (k *Kit) Call(t *helpers.Task, name string, input json.RawMessage) (string,
 		}
 		return k.secret(t, specs, in.Command)
 	case "vault_find":
-		return k.vaultFind(in.Query, in.Site, in.Kind)
+		return k.vaultFind(t, in.Query, in.Site, in.Kind)
+	case "vault_save":
+		return k.vaultSave(t, input)
+	case "vault_trash":
+		return k.vaultTrash(t, in.Item)
 	default:
 		return "", fmt.Errorf("unknown tool %s", name)
 	}
@@ -506,25 +522,93 @@ func (k *Kit) value(sp secretSpec) (string, error) {
 	return value, err
 }
 
-// vaultFind lists the Chaavi items matching the query: names, ids, non-secret values and the
-// names of secret fields.
-func (k *Kit) vaultFind(q, site, kind string) (string, error) {
-	items, err := k.vault.Items(vault.Query{Q: q, URI: site, Type: kind})
+// chaavi is the vault client acting as t's helper.
+func (k *Kit) chaaviFor(t *helpers.Task) *vault.Client {
+	id := t.Owner
+	if id == "" {
+		id = t.ID
+	}
+	return k.vault.As("terminal-helper:" + id)
+}
+
+// vaultFind lists the Chaavi folders and the items matching the query: names, ids, folders,
+// non-secret values and the names of secret fields.
+func (k *Kit) vaultFind(t *helpers.Task, q, site, kind string) (string, error) {
+	c := k.chaaviFor(t)
+	items, err := c.Items(vault.Query{Q: q, URI: site, Type: kind})
 	if err != nil {
 		return "", err
 	}
-	if len(items) == 0 {
-		return "no Chaavi items match", nil
+	folders, err := c.Folders()
+	if err != nil {
+		return "", err
 	}
-	var b strings.Builder
-	for i, it := range items {
-		if i == 40 {
-			fmt.Fprintf(&b, "(%d more: narrow query, site or kind)\n", len(items)-i)
-			break
+	return vault.Listing(items, folders, 40), nil
+}
+
+func (k *Kit) vaultTrash(t *helpers.Task, item string) (string, error) {
+	return k.chaaviFor(t).Trash(item)
+}
+
+// saveInput is vault_save: a field's value is plain text, or read from a file or a command's
+// output, which never reaches the model.
+type saveInput struct {
+	Item      string   `json:"item"`
+	Kind      string   `json:"kind"`
+	Name      string   `json:"name"`
+	Folder    string   `json:"folder"`
+	NewFolder bool     `json:"new_folder"`
+	Site      string   `json:"site"`
+	Generate  bool     `json:"generate"`
+	Length    int      `json:"length"`
+	Remove    []string `json:"remove"`
+	Fields    []struct {
+		Field   string `json:"field"`
+		Value   string `json:"value"`
+		File    string `json:"file"`
+		Command string `json:"command"`
+	} `json:"fields"`
+}
+
+// vaultSave stores fields into a Chaavi item; see vault.Client.Save. A sourced value is read in
+// the task's shell and scrubbed from the result and any error.
+func (k *Kit) vaultSave(t *helpers.Task, raw json.RawMessage) (string, error) {
+	var in saveInput
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return "", fmt.Errorf("invalid input: %w", err)
+	}
+	var entries []vault.Entry
+	var values []string
+	for _, f := range in.Fields {
+		e := vault.Entry{Field: f.Field, Value: f.Value}
+		if f.File != "" || f.Command != "" {
+			if f.Value != "" || (f.File != "" && f.Command != "") {
+				return "", fmt.Errorf("field %s: give exactly one of value, file or command", f.Field)
+			}
+			command := f.Command
+			if f.File != "" {
+				command = "cat -- " + shellQuote(f.File)
+			}
+			res, err := k.exec(t, command, defaultTimeout)
+			if err != nil {
+				return "", err
+			}
+			if res.ExitCode == nil || *res.ExitCode != 0 || res.TimedOut {
+				return "", fmt.Errorf("the source of field %s failed; its output is not shown", f.Field)
+			}
+			e.Value, e.Sourced = strings.TrimSpace(res.Output), true
+			values = append(values, e.Value)
 		}
-		b.WriteString("- " + it.Describe() + "\n")
+		entries = append(entries, e)
 	}
-	return b.String(), nil
+	out, err := k.chaaviFor(t).Save(vault.SaveRequest{
+		Item: in.Item, Kind: in.Kind, Name: in.Name, Folder: in.Folder, NewFolder: in.NewFolder,
+		Site: in.Site, Entries: entries, Generate: in.Generate, Length: in.Length, Remove: in.Remove,
+	})
+	if err != nil {
+		return "", errors.New(vault.Scrub(err.Error(), values))
+	}
+	return vault.Scrub(out, values), nil
 }
 
 // secret stages Chaavi values in files only dadi can read, loads each into its environment

@@ -219,24 +219,79 @@ func selectSpellings(value string) []string {
 	return forms
 }
 
-// vaultFind lists the Chaavi items matching the query: names, ids and non-secret values.
-func (k *Kit) vaultFind(in input) (string, error) {
-	items, err := k.chaavi.Items(vault.Query{Q: in.Query, URI: in.Site, Type: in.Kind})
+// vaultFind lists the Chaavi folders and the items matching the query: names, ids, folders,
+// non-secret values.
+func (k *Kit) vaultFind(s *session, in input) (string, error) {
+	items, err := s.chaavi.Items(vault.Query{Q: in.Query, URI: in.Site, Type: in.Kind})
 	if err != nil {
 		return "", err
 	}
-	if len(items) == 0 {
-		return "no Chaavi items match", nil
+	folders, err := s.chaavi.Folders()
+	if err != nil {
+		return "", err
 	}
-	var b strings.Builder
-	for i, it := range items {
-		if i == maxVaultItems {
-			fmt.Fprintf(&b, "(%d more: narrow query, site or kind)\n", len(items)-i)
-			break
+	return vault.Listing(items, folders, maxVaultItems), nil
+}
+
+// vaultTargets types fields of one item into the refs given, one each.
+func (k *Kit) vaultTargets(ctx context.Context, s *session, tab *Tab, in input) (string, error) {
+	var done []string
+	for _, f := range in.Fields {
+		one := in
+		one.Ref, one.Field = f.Ref, f.Field
+		out, err := k.vaultType(ctx, s, tab, one)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", f.Field, err)
 		}
-		b.WriteString("- " + it.Describe() + "\n")
+		done = append(done, out)
 	}
-	return b.String(), nil
+	return strings.Join(done, "\n"), nil
+}
+
+// vaultFill is the one fill tool. fields with refs type those fields of the item into those
+// controls. A login (named by item, else the tab's site's) is signed in with, unless scope,
+// only or skip narrow it to a form fill: passkey first, SSO and Okta steps, then the steps of
+// the username and password, then the authenticator code. Any other item fills the page's form.
+func (k *Kit) vaultFill(ctx context.Context, s *session, tab *Tab, in input) (string, error) {
+	for _, f := range in.Fields {
+		if f.Ref == "" || f.Field == "" || in.Item == "" {
+			return "", errors.New("item is required, and each of fields needs field and ref")
+		}
+	}
+	if len(in.Fields) > 0 {
+		return k.vaultTargets(ctx, s, tab, in)
+	}
+	if in.Use == "passkey" || in.Use == "totp" || len(in.Only)+len(in.Skip) == 0 && in.Scope == "" {
+		if in.Item != "" {
+			item, err := s.chaavi.Resolve(in.Item, "")
+			if err != nil {
+				return "", err
+			}
+			if item.Type != "login" {
+				return k.formFill(ctx, s, tab, in)
+			}
+		}
+		return k.signIn(ctx, s.chaavi, tab, in)
+	}
+	if in.Item == "" {
+		return "", errors.New("item is required with scope, only or skip")
+	}
+	return k.formFill(ctx, s, tab, in)
+}
+
+// wanted reports whether the filled field name (one or several joined by +) passes only and skip.
+func wanted(name string, only, skip []string) bool {
+	has := func(list []string) bool {
+		for _, part := range strings.Split(name, "+") {
+			for _, w := range list {
+				if strings.EqualFold(w, part) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return (len(only) == 0 || has(only)) && !has(skip)
 }
 
 // vaultType types one field of a Chaavi item into the control at ref.
@@ -244,11 +299,11 @@ func (k *Kit) vaultType(ctx context.Context, s *session, tab *Tab, in input) (st
 	if in.Ref == "" || in.Field == "" {
 		return "", errors.New("ref and field are required")
 	}
-	item, err := k.chaavi.Resolve(in.Item, "")
+	item, err := s.chaavi.Resolve(in.Item, "")
 	if err != nil {
 		return "", err
 	}
-	value, secret, err := k.chaavi.Value(item, in.Field)
+	value, secret, err := s.chaavi.Value(item, in.Field)
 	if err != nil {
 		return "", err
 	}
@@ -276,10 +331,10 @@ func tabIsSelect(ctx context.Context, tab *Tab, ref string) bool {
 	return el.call(ctx, `function() { return this instanceof HTMLSelectElement; }`, &is) == nil && is
 }
 
-// vaultFill fills every control of the page's form (or of scope) that the item has a value
+// formFill fills every control of the page's form (or of scope) that the item has a value
 // for, and names the controls it left alone.
-func (k *Kit) vaultFill(ctx context.Context, s *session, tab *Tab, in input) (string, error) {
-	item, err := k.chaavi.Resolve(in.Item, "")
+func (k *Kit) formFill(ctx context.Context, s *session, tab *Tab, in input) (string, error) {
+	item, err := s.chaavi.Resolve(in.Item, "")
 	if err != nil {
 		return "", err
 	}
@@ -303,6 +358,10 @@ func (k *Kit) vaultFill(ctx context.Context, s *session, tab *Tab, in input) (st
 		}
 		if value == "" {
 			left = append(left, f.Ref+" "+jsonString(clip(f.Hint, 40))+" (the item has no "+token+")")
+			continue
+		}
+		if !wanted(name, in.Only, in.Skip) {
+			left = append(left, f.Ref+" "+name+" (not asked for)")
 			continue
 		}
 		if secret {
@@ -330,39 +389,51 @@ func clip(s string, n int) string {
 	return s
 }
 
-// vaultSaveLogin saves a new login for a site with a password Chaavi makes.
-func (k *Kit) vaultSaveLogin(in input) (string, error) {
-	if in.Item == "" || in.Site == "" {
-		return "", errors.New("item (the login's name) and site are required")
-	}
-	existing, err := k.chaavi.Items(vault.Query{Type: "login"})
-	if err != nil {
-		return "", err
-	}
-	for _, it := range existing {
-		if strings.EqualFold(it.Name, in.Item) {
-			return "", fmt.Errorf("Chaavi already has a login named %s (id %s); use it, or pick another name", jsonString(it.Name), it.ID)
-		}
-	}
-	item, err := k.chaavi.CreateLogin(in.Item, in.Username, in.Site, in.Length, true)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("saved the Chaavi login %s (id %s) with a generated password; type it with vault_type (item, field password)", jsonString(item.Name), item.ID), nil
+// saveField is one field of vault_save: a plain value, or the ref of the page element that
+// holds it.
+type saveField struct {
+	Field string `json:"field"`
+	Value string `json:"value"`
+	Ref   string `json:"ref"`
 }
 
-// vaultSetTotp stores the authenticator key a site showed on a login.
-func (k *Kit) vaultSetTotp(s *session, in input) (string, error) {
-	if in.Key == "" {
-		return "", errors.New("key is required: the authenticator key or otpauth:// link the site showed")
+// vaultSave stores fields read from the page into a Chaavi item; see vault.Client.Save. A value
+// read from a ref is added to the session's secrets, so no result or error can show it.
+func (k *Kit) vaultSave(ctx context.Context, s *session, tab *Tab, in input) (string, error) {
+	var entries []vault.Entry
+	for _, f := range in.Fields {
+		e := vault.Entry{Field: f.Field, Value: f.Value}
+		if f.Ref != "" {
+			if f.Value != "" {
+				return "", fmt.Errorf("field %s: give value or ref, not both", f.Field)
+			}
+			v, err := tab.readRef(ctx, f.Ref)
+			if err != nil {
+				return "", err
+			}
+			s.secrets = append(s.secrets, v)
+			e.Value, e.Sourced = v, true
+		}
+		entries = append(entries, e)
 	}
-	item, err := k.chaavi.Resolve(in.Item, "login")
+	return s.chaavi.Save(vault.SaveRequest{
+		Item: in.Item, Kind: in.Kind, Name: in.Name, Folder: in.Folder, NewFolder: in.NewFolder,
+		Site: in.Site, Entries: entries, Generate: in.Generate, Length: in.Length, Remove: in.Remove,
+	})
+}
+
+// readRef is the value of the control at ref, or the text of the element.
+func (t *Tab) readRef(ctx context.Context, ref string) (string, error) {
+	el, err := t.resolve(ctx, ref)
 	if err != nil {
 		return "", err
 	}
-	if err := k.chaavi.SetTotp(item, in.Key); err != nil {
-		return "", err
+	var v string
+	if err := el.call(ctx, `function() { const v = this.value; return (typeof v === "string" && v !== "") ? v : (this.innerText || this.textContent || ""); }`, &v); err != nil {
+		return "", fmt.Errorf("ref %s: %w", ref, err)
 	}
-	s.secrets = append(s.secrets, in.Key)
-	return fmt.Sprintf("stored the authenticator key on %s; sign_in with use totp, or vault_type field totp, makes its codes", jsonString(item.Name)), nil
+	if v = strings.TrimSpace(v); v == "" {
+		return "", fmt.Errorf("ref %s holds no value", ref)
+	}
+	return v, nil
 }

@@ -115,18 +115,6 @@ func TestValueReadsPlainSecretTotpAndCustomFields(t *testing.T) {
 	}
 }
 
-func TestCreateLoginAsksChaaviToMakeThePassword(t *testing.T) {
-	var bodies []map[string]any
-	c := fake(t, &bodies)
-	if _, err := c.CreateLogin("Shop", "me@example.com", "https://shop.test", 24, true); err != nil {
-		t.Fatal(err)
-	}
-	login := bodies[0]["login"].(map[string]any)
-	if bodies[0]["type"] != "login" || login["length"] != float64(24) || login["special"] != true || login["password"] != nil {
-		t.Fatalf("body %v", bodies[0])
-	}
-}
-
 func TestScrubHidesASecretInItsCommonSpellings(t *testing.T) {
 	got := Scrub("card 4242 4242 4242 4242 / 4242424242424242 / 4242-4242-4242-4242 / pw-1", []string{"4242424242424242", "pw-1"})
 	if strings.Contains(got, "4242") || strings.Contains(got, "pw-1") {

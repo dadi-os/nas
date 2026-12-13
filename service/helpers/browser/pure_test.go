@@ -279,11 +279,11 @@ func TestToolsAreTheSpecifiedOnes(t *testing.T) {
 	for _, tool := range k.Tools() {
 		names = append(names, tool.Name)
 	}
-	want := []string{"look", "act", "find", "extract", "screenshot", "tabs", "navigate", "sign_in", "vault_find", "vault_fill", "vault_type", "vault_save_login", "vault_set_totp", "download", "note_site", "upload"}
+	want := []string{"look", "act", "find", "extract", "screenshot", "tabs", "navigate", "vault_find", "vault_fill", "vault_save", "vault_trash", "download", "note_site", "upload"}
 	if !reflect.DeepEqual(names, want) {
 		t.Fatalf("tools %v, want %v", names, want)
 	}
-	if k.Kind() != "browser" || k.IdleSleep() != 3*time.Minute || !strings.Contains(k.Charter(), "sign_in") {
+	if k.Kind() != "browser" || k.IdleSleep() != 3*time.Minute || !strings.Contains(k.Charter(), "vault_fill") {
 		t.Fatal("kit identity")
 	}
 }
@@ -405,7 +405,7 @@ func TestSignInChoosesTheLoginForTheHostTheTabIsOn(t *testing.T) {
 // TestRetryStaleRunsReadsAgainButNeverAnAct retries a stale execution context once for the
 // reading tools and leaves the tools that change the page alone.
 func TestRetryStaleRunsReadsAgainButNeverAnAct(t *testing.T) {
-	for name, want := range map[string]int{"find": 2, "extract": 2, "sign_in": 2, "look": 2, "act": 1, "upload": 1} {
+	for name, want := range map[string]int{"find": 2, "extract": 2, "vault_fill": 2, "look": 2, "act": 1, "upload": 1} {
 		calls := 0
 		out, err := retryStale(name, func() error { return nil }, func() (string, error) {
 			calls++

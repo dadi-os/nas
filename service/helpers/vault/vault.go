@@ -23,6 +23,16 @@ const Timeout = 30 * time.Second
 type Client struct {
 	Base string
 	HTTP *http.Client
+	// Actor is sent as X-Dadi-Actor on every request, so Chaavi can record who last used an item:
+	// "<helper kind>:<agent or task id>". Empty sends no header.
+	Actor string
+}
+
+// As is a copy of the client that sends actor with every request.
+func (c *Client) As(actor string) *Client {
+	cp := *c
+	cp.Actor = actor
+	return &cp
 }
 
 // New is a Client for the Chaavi at base.
@@ -36,6 +46,7 @@ type Field struct {
 	Type     string `json:"type"`
 	Value    any    `json:"value"`
 	HasValue bool   `json:"hasValue"`
+	LinkedTo string `json:"linkedTo"`
 }
 
 // Login is the login part of an item.
@@ -104,6 +115,9 @@ func (c *Client) Call(method, path string, query url.Values, body, out any) erro
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if c.Actor != "" {
+		req.Header.Set("X-Dadi-Actor", c.Actor)
+	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return fmt.Errorf("chaavi unreachable: %w", err)
@@ -337,32 +351,6 @@ func (c *Client) Value(i Item, field string) (value string, secret bool, err err
 		}
 	}
 	return "", false, fmt.Errorf("the Chaavi item %q has no %q; it has: %s", i.Name, field, strings.Join(i.Names(), ", "))
-}
-
-// CreateLogin saves a new login and has Chaavi make its password, so the password is never
-// seen. uri is the site it is for; length 0 takes Chaavi's default.
-func (c *Client) CreateLogin(name, username, uri string, length int, special bool) (Item, error) {
-	login := map[string]any{"special": special}
-	if username != "" {
-		login["username"] = username
-	}
-	if uri != "" {
-		login["uris"] = []map[string]string{{"uri": uri}}
-	}
-	if length > 0 {
-		login["length"] = length
-	}
-	var out Item
-	err := c.Call(http.MethodPost, "/v1/items", nil, map[string]any{"type": "login", "name": name, "login": login}, &out)
-	return out, err
-}
-
-// SetTotp stores an authenticator key (a base32 key or an otpauth:// URI) on a login.
-func (c *Client) SetTotp(i Item, key string) error {
-	if i.Type != "login" {
-		return fmt.Errorf("the Chaavi item %q is not a login", i.Name)
-	}
-	return c.Call(http.MethodPatch, "/v1/items/"+url.PathEscape(i.ID), nil, map[string]any{"login": map[string]string{"totp": key}}, nil)
 }
 
 // Scrub replaces each secret, and its common spellings, with *** in text.

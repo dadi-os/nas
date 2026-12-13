@@ -40,6 +40,10 @@ func (f *fakeNas) server(t *testing.T) *httptest.Server {
 			_ = json.NewEncoder(w).Encode(map[string]bool{"replaced": true})
 		case r.URL.Path == "/fs/write":
 			_ = json.NewEncoder(w).Encode(map[string]int{"bytes": 5})
+		case r.URL.Path == "/v1/folders":
+			_, _ = w.Write([]byte(`{"folders":[{"id":"f1","name":"Finance"}]}`))
+		case r.URL.Path == "/v1/items" && r.Method == http.MethodPost:
+			_, _ = w.Write([]byte(`{"id":"new","name":"Stripe"}`))
 		case r.URL.Path == "/v1/items" && r.Method == http.MethodGet:
 			_, _ = w.Write([]byte(`{"items":[{"id":"c1","name":"Visa","type":"card","fields":[],"card":{"brand":"Visa","hasNumber":true,"hasCode":true}},{"id":"l1","name":"AWS","type":"login","fields":[],"login":{"username":"ankur","uris":[],"passkeys":[],"hasPassword":true,"hasTotp":true}}]}`))
 		case strings.HasSuffix(r.URL.Path, "/reveal") && strings.HasPrefix(r.URL.Path, "/v1/items/"):
@@ -280,5 +284,22 @@ func TestCharterGivesTheSteerAuthorityAndDoesNotContradictTheDoctrine(t *testing
 		if strings.Contains(kit.Charter(), gone) {
 			t.Errorf("charter still carries %q", gone)
 		}
+	}
+}
+
+func TestVaultSaveReadsSecretsFromFilesAndCommandsAndNeverShowsThem(t *testing.T) {
+	f := &fakeNas{exec: func(command string) map[string]any {
+		return map[string]any{"exit_code": 0, "output": "sk_live_abcdef123456\n"}
+	}}
+	kit, task := newTestKit(t, f)
+	out, err := kit.Call(task, "vault_save", json.RawMessage(`{"kind":"login","name":"Stripe","folder":"Finance","fields":[{"field":"username","value":"ankur"},{"field":"password","command":"printenv KEY"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "sk_live") || !strings.Contains(out, "password=stored") || !strings.Contains(out, "username=ankur") {
+		t.Fatalf("result %q", out)
+	}
+	if _, err := kit.Call(task, "vault_save", json.RawMessage(`{"kind":"login","name":"Stripe","folder":"Finance","fields":[{"field":"password","value":"sk_live_abcdef123456"}]}`)); err == nil || strings.Contains(err.Error(), "sk_live") {
+		t.Fatalf("a secret as text: %v", err)
 	}
 }

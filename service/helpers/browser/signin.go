@@ -175,8 +175,9 @@ func chooseLogin(items []vault.Item, in input, site string) (vault.Item, error) 
 	return items[0], nil
 }
 
-// signIn signs the tab in with the Chaavi login for its site.
-func (k *Kit) signIn(ctx context.Context, tab *Tab, in input) (string, error) {
+// signIn signs the tab in with the Chaavi login in.Item names (a login of any site), else the
+// one for the tab's site.
+func (k *Kit) signIn(ctx context.Context, c *vault.Client, tab *Tab, in input) (string, error) {
 	site := siteOf(in.Site)
 	if in.Site == "" {
 		site = siteOf(tab.URL())
@@ -184,35 +185,38 @@ func (k *Kit) signIn(ctx context.Context, tab *Tab, in input) (string, error) {
 	if site == "" {
 		return "", errors.New("the tab is on no site; navigate to the site's sign-in page first, or pass site")
 	}
-	items, err := k.chaavi.Items(vault.Query{URI: site, Type: "login"})
-	if err != nil {
-		return "", err
-	}
-	host := hostOf(in.Site)
-	if in.Site == "" {
-		host = hostOf(tab.URL())
-	}
-	items = itemsForHost(items, host)
-	item, err := chooseLogin(items, in, site)
-	if err != nil {
-		return "", err
+	var item vault.Item
+	if named, err := c.Resolve(in.Item, "login"); in.Item != "" && err == nil {
+		item = named
+	} else {
+		items, err := c.Items(vault.Query{URI: site, Type: "login"})
+		if err != nil {
+			return "", err
+		}
+		host := hostOf(in.Site)
+		if in.Site == "" {
+			host = hostOf(tab.URL())
+		}
+		if item, err = chooseLogin(itemsForHost(items, host), in, site); err != nil {
+			return "", err
+		}
 	}
 	hasPasskey := item.Login != nil && len(item.Login.Passkeys) > 0
 	if hasPasskey && in.Use != "login" {
-		return k.signInPasskey(ctx, tab, item)
+		return k.signInPasskey(ctx, c, tab, item)
 	}
 	if in.Use == "passkey" {
 		return "", fmt.Errorf("the Chaavi login %s has no passkey", jsonString(item.Name))
 	}
 	if in.Use == "totp" {
-		return k.fillTotp(ctx, tab, item)
+		return k.fillTotp(ctx, c, tab, item)
 	}
-	return k.signInLogin(ctx, tab, item)
+	return k.signInLogin(ctx, c, tab, item)
 }
 
 // fillTotp types the login's current authenticator code into the page's code field, ticks
 // remember this device and submits. The code goes from Chaavi into the page and no further.
-func (k *Kit) fillTotp(ctx context.Context, tab *Tab, item vault.Item) (string, error) {
+func (k *Kit) fillTotp(ctx context.Context, c *vault.Client, tab *Tab, item vault.Item) (string, error) {
 	if item.Login == nil || !item.Login.HasTotp {
 		return "", fmt.Errorf("the Chaavi login %s has no authenticator key", jsonString(item.Name))
 	}
@@ -223,7 +227,7 @@ func (k *Kit) fillTotp(ctx context.Context, tab *Tab, item vault.Item) (string, 
 	if f.Code == "" {
 		return "", errors.New("the page shows no code field; reach the page that asks for the authenticator code first")
 	}
-	code, _, err := k.chaavi.Value(item, "totp")
+	code, _, err := c.Value(item, "totp")
 	if err != nil {
 		return "", err
 	}
@@ -243,9 +247,9 @@ func (k *Kit) fillTotp(ctx context.Context, tab *Tab, item vault.Item) (string, 
 // page with his address already filled (its Next), Okta's Security Key or Biometric
 // Authenticator row, and its Next button. Each step runs only when the page shows it; the
 // result is the page where the route stopped, signed in or blocked.
-func (k *Kit) signInPasskey(ctx context.Context, tab *Tab, item vault.Item) (string, error) {
+func (k *Kit) signInPasskey(ctx context.Context, c *vault.Client, tab *Tab, item vault.Item) (string, error) {
 	var key Passkey
-	if err := k.chaavi.Call(http.MethodPost, "/v1/items/"+url.PathEscape(item.ID)+"/passkey", nil, nil, &key); err != nil {
+	if err := c.Call(http.MethodPost, "/v1/items/"+url.PathEscape(item.ID)+"/passkey", nil, nil, &key); err != nil {
 		return "", err
 	}
 	if err := tab.AddPasskey(ctx, key); err != nil {
@@ -371,12 +375,12 @@ func (t *Tab) refByScript(ctx context.Context, script string) (string, error) {
 // signInLogin fills the item's username and password into the page's sign-in form, one step
 // at a time when the site asks for them on separate pages, ticks remember this device, and
 // submits. The password goes from Chaavi into the page and no further.
-func (k *Kit) signInLogin(ctx context.Context, tab *Tab, item vault.Item) (string, error) {
+func (k *Kit) signInLogin(ctx context.Context, c *vault.Client, tab *Tab, item vault.Item) (string, error) {
 	username := ""
 	if item.Login != nil && item.Login.Username != nil {
 		username = *item.Login.Username
 	}
-	password, _, err := k.chaavi.Value(item, "password")
+	password, _, err := c.Value(item, "password")
 	if err != nil {
 		return "", err
 	}
@@ -388,7 +392,7 @@ func (k *Kit) signInLogin(ctx context.Context, tab *Tab, item vault.Item) (strin
 		return "", errors.New(strings.ReplaceAll(err.Error(), password, "***"))
 	}
 	if strings.HasPrefix(out, "needs_code:") && item.Login != nil && item.Login.HasTotp && !sentCode.MatchString(out) {
-		return k.fillTotp(ctx, tab, item)
+		return k.fillTotp(ctx, c, tab, item)
 	}
 	return out, nil
 }
