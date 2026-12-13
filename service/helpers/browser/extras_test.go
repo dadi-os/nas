@@ -121,3 +121,60 @@ func TestNoLoginForTheHostSuggestsTheClosestItems(t *testing.T) {
 		t.Fatalf("error: %v", err)
 	}
 }
+
+// workforceInputs is the WorkForce page: three inputs, no autocomplete attributes.
+var workforceInputs = []formField{
+	{Ref: "e1", Type: "text", Hint: "super user id"},
+	{Ref: "e2", Type: "text", Hint: "userid userid user id"},
+	{Ref: "e3", Type: "password", Hint: "password"},
+}
+
+func TestAssignGivesEachInputToItsBestMatch(t *testing.T) {
+	user, custom := assign(workforceInputs, true, []string{"Super User ID"})
+	if user != "e2" || custom["Super User ID"] != "e1" {
+		t.Fatalf("user %q custom %v", user, custom)
+	}
+	// With no custom field, the username takes the user id input, not the first user-ish one.
+	if user, _ = assign(workforceInputs[1:], true, nil); user != "e2" {
+		t.Fatalf("user %q", user)
+	}
+	for hint, want := range map[string]string{"login id": "x", "username": "x", "email address": "x", "enter your email": "x", "search": "", "verification code": "", "account": "x"} {
+		if got, _ := assign([]formField{{Ref: "x", Type: "text", Hint: hint}}, true, nil); got != want {
+			t.Errorf("%q -> %q, want %q", hint, got, want)
+		}
+	}
+	if user, custom = assign(workforceInputs, false, []string{"Super User ID"}); user != "" || custom["Super User ID"] != "e1" {
+		t.Fatalf("no username wanted: %q %v", user, custom)
+	}
+}
+
+const workforcePage = `<form id="f"><label>Super User ID <input id="su"></label>
+<label>User ID <input name="userid"></label><label>Password <input type="password" name="pw"></label><button>Sign in</button></form>
+<p id="out"></p>
+<script>f.onsubmit = e => { e.preventDefault(); window.got = [su.value, f.userid.value, f.pw.value]; out.textContent = 'Welcome back'; };</script>`
+
+// TestSignInPutsTheUsernameInUserIDAndTheCustomFieldInSuperUserID runs in CI with Chromium.
+func TestSignInPutsTheUsernameInUserIDAndTheCustomFieldInSuperUserID(t *testing.T) {
+	b, _ := newBrowser(t)
+	ctx := testCtx(t)
+	srv := serve(t, map[string]string{"/": workforcePage})
+	k := &Kit{chaavi: basinChaavi(t)}
+	tab := openPage(t, ctx, b, localhostURL(srv)+"/")
+	out, err := k.signIn(ctx, k.chaavi, tab, input{Site: "example.test", Item: "d1", Use: "login"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, superUserID) || strings.Contains(out, testPassword) {
+		t.Fatalf("result:\n%s", out)
+	}
+	if got := jsIn(t, ctx, tab, "", `window.got.join("|")`); got != superUserID+"|ankur.dev|"+testPassword {
+		t.Fatalf("page got %v", got)
+	}
+	// The form-fill path (scope) fills the same three controls and leaves none alone.
+	tab = openPage(t, ctx, b, localhostURL(srv)+"/")
+	s := &session{chaavi: k.chaavi}
+	out, err = k.vaultFill(ctx, s, tab, input{Item: "d1", Only: []string{"username", "password", "Super User ID"}})
+	if err != nil || strings.Contains(out, "left alone") || strings.Contains(out, superUserID) {
+		t.Fatalf("form fill: %v\n%s", err, out)
+	}
+}

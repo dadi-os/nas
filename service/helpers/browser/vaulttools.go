@@ -79,6 +79,9 @@ func tokenOf(f formField) string {
 			return h.token
 		}
 	}
+	if f.Type == "password" {
+		return "current-password"
+	}
 	return ""
 }
 
@@ -284,7 +287,7 @@ func wanted(name string, only, skip []string) bool {
 	has := func(list []string) bool {
 		for _, part := range strings.Split(name, "+") {
 			for _, w := range list {
-				if strings.EqualFold(w, part) {
+				if strings.EqualFold(strings.TrimPrefix(w, "custom:"), strings.TrimPrefix(part, "custom:")) {
 					return true
 				}
 			}
@@ -347,10 +350,27 @@ func (k *Kit) formFill(ctx context.Context, s *session, tab *Tab, in input) (str
 	}
 	var filled, left []string
 	usedCustom := map[string]bool{}
+	var customNames []string
+	for _, cf := range item.Fields {
+		if cf.Type == "text" || cf.Type == "hidden" {
+			customNames = append(customNames, cf.Name)
+		}
+	}
+	userRef, customRefs := assign(fields, item.Type == "login", customNames)
+	byRef := map[string]string{}
+	for name, ref := range customRefs {
+		byRef[ref] = name
+	}
 	for _, f := range fields {
 		token := tokenOf(f)
-		if token == "" {
-			if custom, ok := customFor(item, f, usedCustom); ok && wanted("custom:"+custom, in.Only, in.Skip) {
+		if name, ok := byRef[f.Ref]; ok {
+			token = "custom:" + name
+		} else if f.Ref == userRef && token == "" || f.Ref == userRef && token == "username" {
+			token = "username"
+		}
+		if strings.HasPrefix(token, "custom:") || token == "" {
+			custom, ok := strings.CutPrefix(token, "custom:")
+			if ok && wanted(token, in.Only, in.Skip) {
 				value, secret, err := s.chaavi.Value(item, "custom:"+custom)
 				if err != nil {
 					return "", err
@@ -368,7 +388,7 @@ func (k *Kit) formFill(ctx context.Context, s *session, tab *Tab, in input) (str
 			left = append(left, f.Ref+" "+jsonString(clip(f.Hint, 40)))
 			continue
 		}
-		name, value, secret, err := fieldValue(k.chaavi, item, token)
+		name, value, secret, err := fieldValue(s.chaavi, item, token)
 		if err != nil {
 			return "", err
 		}
@@ -462,16 +482,4 @@ func (t *Tab) readRef(ctx context.Context, ref string) (string, error) {
 		return "", fmt.Errorf("ref %s holds no value", ref)
 	}
 	return v, nil
-}
-
-// customFor is the custom field of the item that the control names.
-func customFor(item vault.Item, f formField, used map[string]bool) (string, bool) {
-	for _, cf := range item.Fields {
-		if (cf.Type == "text" || cf.Type == "hidden") && !used[cf.Name] {
-			if _, ok := matchExtra([]formField{f}, cf.Name, nil); ok {
-				return cf.Name, true
-			}
-		}
-	}
-	return "", false
 }

@@ -456,6 +456,9 @@ func (k *Kit) fillLogin(ctx context.Context, tab *Tab, username, password string
 	if f.Username == "" && f.Password == "" {
 		return "", errors.New("the page shows no sign-in fields; navigate to the sign-in page")
 	}
+	if f.Username, err = tab.usernameFor(ctx, f, extras); err != nil {
+		return "", err
+	}
 	if f.Password == "" {
 		if username == "" {
 			return "", errors.New("the page asks for a username and the Chaavi login has none")
