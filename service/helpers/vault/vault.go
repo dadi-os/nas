@@ -99,6 +99,9 @@ type Query struct {
 
 // Call sends a JSON request to path and decodes a 2xx answer into out (when out is not nil).
 func (c *Client) Call(method, path string, query url.Values, body, out any) error {
+	if c == nil || c.HTTP == nil {
+		return fmt.Errorf("chaavi is not configured: CHAAVI_URL is required")
+	}
 	target := c.Base + path
 	if len(query) > 0 {
 		target += "?" + query.Encode()

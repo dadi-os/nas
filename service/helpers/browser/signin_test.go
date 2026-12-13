@@ -272,7 +272,7 @@ func TestVaultFillAndTypePutSecretsInThePageNotInTheResult(t *testing.T) {
 	ctx := testCtx(t)
 	srv := serve(t, map[string]string{"/": cardPage})
 	k := &Kit{chaavi: fakeChaaviCard(t)}
-	s := &session{}
+	s := &session{chaavi: k.chaavi}
 	tab := openPage(t, ctx, b, localhostURL(srv)+"/")
 	out, err := k.vaultFill(ctx, s, tab, input{Item: "Visa"})
 	if err != nil {

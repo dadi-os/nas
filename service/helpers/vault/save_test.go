@@ -152,3 +152,19 @@ func TestSaveStoresATypedCustomFieldLikeASuperUserID(t *testing.T) {
 		t.Fatal("a bad custom type")
 	}
 }
+
+func TestAnUnconfiguredClientErrorsInsteadOfPanicking(t *testing.T) {
+	var c *Client
+	if _, err := c.Items(Query{}); err == nil || !strings.Contains(err.Error(), "not configured") {
+		t.Fatalf("items: %v", err)
+	}
+	if _, err := c.Save(SaveRequest{Kind: "note", Name: "x", Folder: "y"}); err == nil {
+		t.Fatal("save")
+	}
+	if _, err := c.Trash("x"); err == nil {
+		t.Fatal("trash")
+	}
+	if _, err := (&Client{}).Folders(); err == nil {
+		t.Fatal("folders")
+	}
+}
