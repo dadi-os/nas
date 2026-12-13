@@ -1,6 +1,7 @@
 package browser
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -95,5 +96,28 @@ func TestSignInFillsTheThirdFieldWithoutShowingIt(t *testing.T) {
 	}
 	if got := jsIn(t, ctx, tab, "", `window.got.join("|")`); got != "ankur.dev|"+superUserID+"|"+testPassword {
 		t.Fatalf("page got %v", got)
+	}
+}
+
+// TestNoLoginForTheHostSuggestsTheClosestItems is the Rocket Money shape: the item's site is
+// rocketaccount.com, the page is app.rocketmoney.com.
+func TestNoLoginForTheHostSuggestsTheClosestItems(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/items", func(w http.ResponseWriter, r *http.Request) {
+		items := `{"items":[{"id":"r1","name":"Rocket Money","type":"login","fields":[],"login":{"username":"me","uris":[{"uri":"https://rocketaccount.com"}],"passkeys":[],"hasPassword":true}},
+ {"id":"a1","name":"Amazon","type":"login","fields":[],"login":{"uris":[{"uri":"https://amazon.com"}],"passkeys":[],"hasPassword":true}}]}`
+		if r.URL.Query().Get("uri") != "" {
+			items = `{"items":[]}`
+		}
+		_, _ = w.Write([]byte(items))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := &vault.Client{Base: srv.URL, HTTP: &http.Client{Timeout: 5 * time.Second}}
+	k := &Kit{chaavi: c}
+	tab := &Tab{}
+	_, err := k.signIn(context.Background(), c, tab, input{Site: "app.rocketmoney.com"})
+	if err == nil || !strings.Contains(err.Error(), `"Rocket Money" (id r1, site rocketaccount.com)`) || !strings.Contains(err.Error(), "Pass item") || strings.Contains(err.Error(), "Amazon") {
+		t.Fatalf("error: %v", err)
 	}
 }

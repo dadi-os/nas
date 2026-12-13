@@ -237,7 +237,11 @@ func (k *Kit) signIn(ctx context.Context, c *vault.Client, tab *Tab, in input) (
 		if in.Site == "" {
 			host = hostOf(tab.URL())
 		}
-		if item, err = chooseLogin(itemsForHost(items, host), in, site); err != nil {
+		hostItems := itemsForHost(items, host)
+		if item, err = chooseLogin(hostItems, in, site); err != nil {
+			if len(hostItems) == 0 {
+				return "", k.noLoginFor(c, host, site, err)
+			}
 			return "", err
 		}
 	}
@@ -528,4 +532,47 @@ func (t *Tab) afterSubmit(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return "submitted the login. Read the page to confirm it signed in.\n" + clipText(page, 3_000, "look for the rest"), nil
+}
+
+// genericLabels are host labels too common to tell sites apart.
+var genericLabels = map[string]bool{"www": true, "app": true, "com": true, "net": true, "org": true, "edu": true, "io": true, "co": true}
+
+// noLoginFor turns "no login for this host" into an actionable error: the logins whose name or
+// sites share a domain label with the host (a site that moved or runs under another name),
+// with their id and sites, and the instruction to pass item.
+func (k *Kit) noLoginFor(c *vault.Client, host, site string, cause error) error {
+	logins, err := c.Items(vault.Query{Type: "login"})
+	if err != nil {
+		return cause
+	}
+	var labels []string
+	for _, l := range strings.Split(host, ".") {
+		if len(l) >= 3 && !genericLabels[l] {
+			labels = append(labels, squash(l))
+		}
+	}
+	var near []string
+	for _, it := range logins {
+		hay := squash(it.Name)
+		var sites []string
+		if it.Login != nil {
+			for _, u := range it.Login.URIs {
+				hay += squash(hostOf(u.URI))
+				sites = append(sites, hostOf(u.URI))
+			}
+		}
+		for _, l := range labels {
+			if l != "" && strings.Contains(hay, l) {
+				near = append(near, fmt.Sprintf("%s (id %s, site %s)", jsonString(it.Name), it.ID, strings.Join(sites, ", ")))
+				break
+			}
+		}
+	}
+	if len(near) == 0 {
+		return fmt.Errorf("%w; vault_find lists the logins, and vault_fill with item signs in with one of another site", cause)
+	}
+	if len(near) > 5 {
+		near = near[:5]
+	}
+	return fmt.Errorf("%w; close matches by name or domain: %s. Pass item (name or id) to sign in with one of them, whatever its site", cause, strings.Join(near, "; "))
 }
