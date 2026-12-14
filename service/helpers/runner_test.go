@@ -34,6 +34,9 @@ type fakeKit struct {
 	started chan struct{}
 	// wakeGate, when set, holds every Wake until it is closed.
 	wakeGate chan struct{}
+	// sleepGate, when set, holds every Sleep until it is closed; sleeping reports each Sleep that began.
+	sleepGate chan struct{}
+	sleeping  chan struct{}
 }
 
 func (k *fakeKit) sleepCount() int { k.mu.Lock(); defer k.mu.Unlock(); return k.sleeps }
@@ -53,11 +56,24 @@ func (k *fakeKit) Wake(t *Task) error {
 	k.mu.Lock()
 	k.wakes++
 	k.mu.Unlock()
-	t.Resource = "t1"
+	if t.Resource == "" {
+		t.Resource = "t1"
+	}
 	return nil
 }
-func (k *fakeKit) Sleep(t *Task) error { k.mu.Lock(); k.sleeps++; k.mu.Unlock(); return nil }
-func (k *fakeKit) Halt(t *Task) error  { k.mu.Lock(); k.halts++; k.mu.Unlock(); return nil }
+func (k *fakeKit) Sleep(t *Task) error {
+	if k.sleeping != nil {
+		k.sleeping <- struct{}{}
+	}
+	if k.sleepGate != nil {
+		<-k.sleepGate
+	}
+	k.mu.Lock()
+	k.sleeps++
+	k.mu.Unlock()
+	return nil
+}
+func (k *fakeKit) Halt(t *Task) error { k.mu.Lock(); k.halts++; k.mu.Unlock(); return nil }
 func (k *fakeKit) Room() (bool, error) {
 	if k.room == nil {
 		return true, nil
@@ -1579,5 +1595,92 @@ func TestPromptOverTheLimitLosesWholeOldTurnsAndKeepsOpenSteers(t *testing.T) {
 		if !found {
 			t.Fatalf("result %s kept its size after its turn left", id)
 		}
+	}
+}
+
+func TestTwoQuickResumesOfAParkedTaskStartOneLoop(t *testing.T) {
+	kit := &fakeKit{}
+	dwar := &fakeDwar{hold: make(chan struct{}), script: [][]Block{
+		{use("u0", "finish", map[string]any{"answer": "dropped"})},
+		{use("u1", "finish", map[string]any{"answer": "after the hand back"})},
+		{use("u2", "finish", map[string]any{"answer": "a second loop"})},
+	}}
+	r, reports, _ := newTestRunner(t, kit, dwar)
+	view, err := r.Start("terminal", "agent-a", "job", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitRequests(t, dwar, 1)
+	if _, err := r.Pause("terminal", view.ID); err != nil {
+		t.Fatal(err)
+	}
+	dwar.hold <- struct{}{}
+	for deadline := time.Now().Add(2 * time.Second); kit.sleepCount() == 0 && time.Now().Before(deadline); {
+		r.Sweep(time.Now().Add(2 * pauseNoticeAfter))
+		time.Sleep(10 * time.Millisecond)
+	}
+	waitReport(t, reports)
+	kit.wakeGate = make(chan struct{})
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := r.Resume("terminal", view.ID, ""); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	time.Sleep(100 * time.Millisecond)
+	close(kit.wakeGate)
+	wg.Wait()
+	go func() { dwar.hold <- struct{}{} }()
+	if rep := waitReport(t, reports); rep.Text != "after the hand back" {
+		t.Fatalf("report %+v", rep)
+	}
+	time.Sleep(100 * time.Millisecond)
+	dwar.mu.Lock()
+	defer dwar.mu.Unlock()
+	if len(dwar.requests) != 2 {
+		t.Fatalf("%d requests, want 2: a second Resume started a second loop", len(dwar.requests))
+	}
+}
+
+func TestResumeDuringParkWaitsForTheParkAndWakesNothingStale(t *testing.T) {
+	kit := &fakeKit{sleepGate: make(chan struct{}), sleeping: make(chan struct{}, 1)}
+	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "done"})}}}
+	r, reports, _ := newTestRunner(t, kit, dwar)
+	view, err := r.Start("terminal", "agent-a", "job", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitReport(t, reports)
+	waitStatus(t, r, "terminal", view.ID, StatusIdle)
+	r.Drive("terminal", "t1")
+	swept := make(chan struct{})
+	go func() {
+		r.Sweep(time.Now().Add(pauseNoticeAfter + time.Minute))
+		close(swept)
+	}()
+	<-kit.sleeping
+	resumed := make(chan View, 1)
+	go func() {
+		got, err := r.Resume("terminal", view.ID, "")
+		if err != nil {
+			t.Error(err)
+		}
+		resumed <- got
+	}()
+	time.Sleep(100 * time.Millisecond)
+	close(kit.sleepGate)
+	<-swept
+	if got := <-resumed; got.Status != StatusAsleep {
+		t.Fatalf("a hand back during the park left the task %s with a closed resource", got.Status)
+	}
+	r.mu.Lock()
+	parked := r.tasks["terminal/"+view.ID].parked
+	r.mu.Unlock()
+	if parked {
+		t.Fatal("parked is set on a task that is no longer paused")
 	}
 }

@@ -709,15 +709,15 @@ func (r *Runner) Resume(kind, id, note string) (View, error) {
 		r.mu.Unlock()
 		return View{}, conflict(t, status, "a paused task can be resumed")
 	}
-	if t.pausedFrom != StatusWorking {
-		r.mu.Unlock()
-		return r.handBackIdle(kit, t, note)
-	}
 	if t.resuming {
 		r.mu.Unlock()
 		return r.view(kit, t), nil
 	}
 	t.resuming = true
+	if t.pausedFrom != StatusWorking {
+		r.mu.Unlock()
+		return r.handBackIdle(kit, t, note)
+	}
 	done := t.loopDone
 	r.mu.Unlock()
 	select {
@@ -734,19 +734,40 @@ func (r *Runner) Resume(kind, id, note string) (View, error) {
 	return r.view(kit, t), nil
 }
 
-// handBackNow hands t back to its helper and starts its loop, unless a stop came first.
+// handBackNow hands t back to its helper and starts its loop, unless a stop came first. t.wakeMu
+// keeps the sweep from putting the resource to sleep between the check for a parked resource
+// and the hand back.
 func (r *Runner) handBackNow(kit Kit, t *Task, note string) (View, error) {
+	t.wakeMu.Lock()
+	defer t.wakeMu.Unlock()
+	return r.handBackWorking(kit, t, note)
+}
+
+// handBackWorking wakes t's resource if it was parked, then hands t back and starts its loop.
+// resuming stays set until the hand back has run, so a second Resume changes nothing. The
+// caller holds t.wakeMu and has set resuming.
+func (r *Runner) handBackWorking(kit Kit, t *Task, note string) (View, error) {
 	r.mu.Lock()
 	if t.Status != StatusPaused || !t.resuming {
 		r.mu.Unlock()
 		return r.view(kit, t), nil
 	}
-	t.resuming = false
+	parked := t.parked
 	r.mu.Unlock()
-	if err := r.wakeParked(kit, t); err != nil {
-		return View{}, err
+	if parked {
+		if err := r.wake(kit, t); err != nil {
+			r.mu.Lock()
+			t.resuming = false
+			r.mu.Unlock()
+			return View{}, err
+		}
 	}
 	r.mu.Lock()
+	if t.Status != StatusPaused || !t.resuming {
+		r.mu.Unlock()
+		return r.view(kit, t), nil
+	}
+	t.parked = false
 	r.handBack(kit, t, note)
 	r.mu.Unlock()
 	if err := r.save(t); err != nil {
@@ -756,47 +777,24 @@ func (r *Runner) handBackNow(kit Kit, t *Task, note string) (View, error) {
 	return r.view(kit, t), nil
 }
 
-// wakeParked starts the resource of t if the sweep put it to sleep while paused.
-func (r *Runner) wakeParked(kit Kit, t *Task) error {
-	r.mu.Lock()
-	parked := t.parked
-	r.mu.Unlock()
-	if !parked {
-		return nil
-	}
-	if err := r.wake(kit, t); err != nil {
-		return err
-	}
-	r.mu.Lock()
-	t.parked = false
-	r.mu.Unlock()
-	return nil
-}
-
 // handBackIdle hands back a task that was idle or asking when Ankur took it. Its helper has no
 // loop to continue, so with no steer held it goes back to the status it had, and his note
 // waits in its history for the next steer; with steers held it starts the stretch they ask
-// for, preceded by his note and the state of the work, as a working task would.
+// for, preceded by his note and the state of the work, as a working task would. The caller has
+// set resuming.
 func (r *Runner) handBackIdle(kit Kit, t *Task, note string) (View, error) {
+	t.wakeMu.Lock()
+	defer t.wakeMu.Unlock()
 	r.mu.Lock()
-	if t.Status != StatusPaused {
+	if t.Status != StatusPaused || !t.resuming {
 		r.mu.Unlock()
 		return r.view(kit, t), nil
 	}
 	if len(t.Pending) > 0 {
 		r.mu.Unlock()
-		if err := r.wakeParked(kit, t); err != nil {
-			return View{}, err
-		}
-		r.mu.Lock()
-		r.handBack(kit, t, note)
-		r.mu.Unlock()
-		if err := r.save(t); err != nil {
-			return View{}, err
-		}
-		go r.run(kit, t)
-		return r.view(kit, t), nil
+		return r.handBackWorking(kit, t, note)
 	}
+	t.resuming = false
 	t.Status = t.pausedFrom
 	if t.parked {
 		t.Status, t.parked = StatusAsleep, false
@@ -836,6 +834,7 @@ func (r *Runner) handBack(kit Kit, t *Task, summary string) {
 	} else {
 		t.History = append(t.History, Message{Role: "user", Content: blocks})
 	}
+	t.resuming = false
 	t.startLoop()
 	t.LastActivity = time.Now().UTC()
 	r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "resume"})
@@ -1077,14 +1076,16 @@ func (r *Runner) noticePaused(t *Task, idle time.Duration) {
 // not hold it for ever. The hand back wakes it, and the helper looks at the work again before it
 // acts, as after any takeover. A working loop that has not ended its step keeps its resource.
 func (r *Runner) parkPaused(kit Kit, t *Task) {
+	t.wakeMu.Lock()
+	defer t.wakeMu.Unlock()
 	r.mu.Lock()
-	done := t.loopDone
-	if t.Status != StatusPaused || t.parked {
+	done, workingFrom := t.loopDone, t.pausedFrom == StatusWorking
+	if t.Status != StatusPaused || t.parked || t.resuming {
 		r.mu.Unlock()
 		return
 	}
 	r.mu.Unlock()
-	if t.pausedFrom == StatusWorking {
+	if workingFrom {
 		select {
 		case <-done:
 		default:
