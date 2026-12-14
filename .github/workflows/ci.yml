@@ -290,6 +290,9 @@ jobs:
             "ghcr.io/${{ github.repository_owner }}/nas:${{ github.sha }}" \
             "ghcr.io/${{ github.repository_owner }}/nas:latest"
 
+      # Pinned to the builder that built the last good ISO (2026-12-07 11:48 UTC). Its :latest moved twice on
+      # 2026-12-07 (13:01 and 13:12 UTC) and every build since fails in the build pipeline's rpm stage with
+      # "error reading from file sha256:0179df0f...". Move the pin only after a build passes on the new digest.
       - name: Build anaconda ISO
         run: |
           mkdir -p os/installer/output
@@ -299,7 +302,7 @@ jobs:
             -v "$PWD/os/installer/config.rendered.toml:/config.toml:ro" \
             -v "$PWD/os/installer/output:/output" \
             -v /var/lib/containers/storage:/var/lib/containers/storage \
-            quay.io/centos-bootc/bootc-image-builder:latest \
+            quay.io/centos-bootc/bootc-image-builder@sha256:a829b782ecee4764edcac472d5672a76f20002143618fcfbd17dc1cc7319e642 \
             --type anaconda-iso \
             --rootfs xfs \
             --use-librepo=True \
