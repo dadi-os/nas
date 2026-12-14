@@ -367,7 +367,7 @@ func TestOldResultsAreClearedPastTheBudget(t *testing.T) {
 		task.History = append(task.History, Message{Role: "user", Content: []Block{{"type": "tool_result", "tool_use_id": id, "content": strings.Repeat("x", 40_000), "is_error": false}}})
 	}
 	r := &Runner{}
-	msgs := r.messages(task)
+	msgs := r.messages(task, 0)
 	cleared := 0
 	for _, m := range msgs {
 		if text, _ := m.Content[0]["content"].(string); strings.HasPrefix(text, "[cleared]") {
@@ -395,7 +395,7 @@ func TestHistoryIsAppendOnlyUnderTheBudget(t *testing.T) {
 		task.History = append(task.History,
 			Message{Role: "assistant", Content: []Block{use(id, "look", map[string]any{})}},
 			Message{Role: "user", Content: []Block{{"type": "tool_result", "tool_use_id": id, "content": fmt.Sprintf("url: https://x.example/%d\nbody %d", i, i), "is_error": false}}})
-		got := fmt.Sprint(r.messages(task))
+		got := fmt.Sprint(r.messages(task, 0))
 		if !strings.HasPrefix(got[:len(got)-1], previous[:max(len(previous)-1, 0)]) {
 			t.Fatalf("turn %d rewrote earlier history: %s", i, got)
 		}
@@ -821,7 +821,7 @@ func TestStopOfAnIdleTaskSleepsItAndReportsOnlyDroppedSteers(t *testing.T) {
 	}
 }
 
-func TestAbandonedTakeoverOfAnIdleTaskReturnsItToIdleWithoutAModelTurn(t *testing.T) {
+func TestPausedIdleTaskStaysPausedAndSaysNothing(t *testing.T) {
 	kit := &fakeKit{}
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "done"})}}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
@@ -832,17 +832,22 @@ func TestAbandonedTakeoverOfAnIdleTaskReturnsItToIdleWithoutAModelTurn(t *testin
 	waitReport(t, reports)
 	waitStatus(t, r, "terminal", view.ID, StatusIdle)
 	r.Drive("terminal", "t1")
-	r.Sweep(time.Now().Add(pauseAbandonAfter + time.Minute))
-	if got, _ := r.Get("terminal", view.ID); got.Status != StatusIdle || len(dwar.requests) != 1 {
-		t.Fatalf("abandoned takeover: %s, %d requests", got.Status, len(dwar.requests))
+	r.Sweep(time.Now().Add(pauseNoticeAfter + time.Minute))
+	if got, _ := r.Get("terminal", view.ID); got.Status != StatusPaused || len(dwar.requests) != 1 {
+		t.Fatalf("takeover of an idle task: %s, %d requests", got.Status, len(dwar.requests))
+	}
+	select {
+	case rep := <-reports:
+		t.Fatalf("an idle task's agent was told: %+v", rep)
+	default:
 	}
 }
 
-func TestPausedTaskIsNeverSleptOrForgottenButAbandonedOnesResume(t *testing.T) {
+func TestPausedWorkingTaskTellsItsAgentOnceAndNothingResumesIt(t *testing.T) {
 	kit := &fakeKit{}
 	dwar := &fakeDwar{hold: make(chan struct{}), script: [][]Block{
-		{use("u1", "finish", map[string]any{"answer": "first"})},
-		{use("u2", "finish", map[string]any{"answer": "after the abandoned takeover"})},
+		{use("u0", "finish", map[string]any{"answer": "dropped: it arrived after the pause"})},
+		{use("u1", "finish", map[string]any{"answer": "after the hand back"})},
 	}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
 	view, err := r.Start("terminal", "agent-a", "job", "")
@@ -854,13 +859,42 @@ func TestPausedTaskIsNeverSleptOrForgottenButAbandonedOnesResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	dwar.hold <- struct{}{}
-	r.Sweep(time.Now().Add(pauseAbandonAfter - time.Minute))
+	r.Sweep(time.Now().Add(pauseNoticeAfter - time.Minute))
 	if got, _ := r.Get("terminal", view.ID); got.Status != StatusPaused || kit.sleeps != 0 {
-		t.Fatalf("paused task after %s of quiet: %s, sleeps %d", pauseAbandonAfter-time.Minute, got.Status, kit.sleeps)
+		t.Fatalf("paused task after %s of quiet: %s, sleeps %d", pauseNoticeAfter-time.Minute, got.Status, kit.sleeps)
 	}
-	r.Sweep(time.Now().Add(pauseAbandonAfter + time.Minute))
+	r.Sweep(time.Now().Add(pauseNoticeAfter + time.Minute))
+	rep := waitReport(t, reports)
+	if rep.State != "needs_input" || rep.AgentID != "agent-a" || !strings.Contains(rep.Text, "paused") {
+		t.Fatalf("notice %+v", rep)
+	}
+	r.Sweep(time.Now().Add(2 * pauseNoticeAfter))
+	if got, _ := r.Get("terminal", view.ID); got.Status != StatusPaused || len(dwar.requests) != 1 {
+		t.Fatalf("after the notice: %s, %d requests", got.Status, len(dwar.requests))
+	}
+	select {
+	case again := <-reports:
+		t.Fatalf("a second notice: %+v", again)
+	default:
+	}
+	if _, err := r.Resume("terminal", view.ID, ""); err != nil {
+		t.Fatal(err)
+	}
 	go func() { dwar.hold <- struct{}{} }()
-	if rep := waitReport(t, reports); rep.Text != "after the abandoned takeover" {
+	if rep := waitReport(t, reports); rep.Text != "after the hand back" {
+		t.Fatalf("report %+v", rep)
+	}
+}
+
+func TestTextOnlyTurnsAreNudgedNeverFailed(t *testing.T) {
+	kit := &fakeKit{}
+	text := []Block{{"type": "text", "text": "thinking aloud"}}
+	dwar := &fakeDwar{script: [][]Block{text, text, text, text, text, {use("u1", "finish", map[string]any{"answer": "done"})}}}
+	r, reports, _ := newTestRunner(t, kit, dwar)
+	if _, err := r.Start("terminal", "agent-a", "job", ""); err != nil {
+		t.Fatal(err)
+	}
+	if rep := waitReport(t, reports); rep.State != "done" {
 		t.Fatalf("report %+v", rep)
 	}
 }
@@ -1423,5 +1457,94 @@ func TestConcurrentSteersOnASleepingTaskWakeItOnceAndRunOneLoop(t *testing.T) {
 	defer kit.mu.Unlock()
 	if kit.wakes != 2 {
 		t.Fatalf("wakes %d, want 2 (the start and one wake for both steers)", kit.wakes)
+	}
+}
+
+// shot is a tool result holding a picture, as the runner stores it.
+func shot(id, data string) Message {
+	return Message{Role: "user", Content: []Block{{"type": "tool_result", "tool_use_id": id, "content": resultContent("screenshot saved to /f/"+id+".png", &Image{MediaType: "image/png", Data: data}), "is_error": false}}}
+}
+
+func TestOnlyTheNewestScreenshotsStayWhole(t *testing.T) {
+	task := &Task{ResultSizes: map[string]int{}, Cleared: map[string]bool{}}
+	for i := 0; i < keptImages+2; i++ {
+		id := fmt.Sprintf("s%d", i)
+		task.History = append(task.History, Message{Role: "assistant", Content: []Block{use(id, "screenshot", map[string]any{})}}, shot(id, "AAAA"))
+	}
+	msgs := (&Runner{}).messages(task, 0)
+	var whole []string
+	for _, m := range msgs {
+		for _, b := range m.Content {
+			if holdsImage(b) {
+				whole = append(whole, b["tool_use_id"].(string))
+			}
+		}
+	}
+	if fmt.Sprint(whole) != "[s2 s3 s4]" {
+		t.Fatalf("whole screenshots %v", whole)
+	}
+	if text, _ := task.History[1].Content[0]["content"].(string); text != "screenshot saved to /f/s0.png" {
+		t.Fatalf("old screenshot reads %q", text)
+	}
+}
+
+func TestAScreenshotResultSurvivesAReload(t *testing.T) {
+	raw, err := json.Marshal(Message{Role: "user", Content: shot("s1", "AAAA").Content})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Message
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	if !holdsImage(back.Content[0]) || resultText(back.Content[0]) != "screenshot saved to /f/s1.png" {
+		t.Fatalf("reloaded %+v", back)
+	}
+	h := []Message{back}
+	dropOldImages(h, 0)
+	if text, _ := h[0].Content[0]["content"].(string); text != "screenshot saved to /f/s1.png" {
+		t.Fatalf("dropped to %q", text)
+	}
+}
+
+func TestPromptOverTheLimitLosesWholeOldTurnsAndKeepsOpenSteers(t *testing.T) {
+	task := &Task{ResultSizes: map[string]int{}, Cleared: map[string]bool{}}
+	task.History = []Message{{Role: "user", Content: []Block{{"type": "text", "text": "[Steer from agent-a]\nread the statement"}}}}
+	big := strings.Repeat("x", 30_000)
+	for i := 0; i < 12; i++ {
+		id := fmt.Sprintf("u%d", i)
+		task.ResultOrder = append(task.ResultOrder, id)
+		task.ResultSizes[id] = 2
+		task.History = append(task.History,
+			Message{Role: "assistant", Content: []Block{{"type": "thinking", "thinking": big}, use(id, "look", map[string]any{})}},
+			Message{Role: "user", Content: []Block{{"type": "tool_result", "tool_use_id": id, "content": "ok", "is_error": false}}})
+	}
+	r := &Runner{}
+	msgs := r.messages(task, 5_000)
+	if got := 5_000 + promptTokens(msgs); got > promptLimitTokens-promptMarginTokens {
+		t.Fatalf("fitted prompt is %d tokens", got)
+	}
+	if at := historyBreak(msgs); at >= 0 {
+		t.Fatalf("fitted history breaks at %d", at)
+	}
+	text, _ := msgs[0].Content[0]["text"].(string)
+	steer, _ := msgs[0].Content[1]["text"].(string)
+	if !strings.HasPrefix(text, "[trimmed]") || !strings.Contains(steer, "read the statement") {
+		t.Fatalf("history opens with %v", msgs[0])
+	}
+	last := msgs[len(msgs)-1].Content[0]["tool_use_id"]
+	if last != "u11" {
+		t.Fatalf("newest turn is %v", last)
+	}
+	for id := range task.ResultSizes {
+		found := false
+		for _, m := range task.History {
+			for _, b := range m.Content {
+				found = found || b["tool_use_id"] == id
+			}
+		}
+		if !found {
+			t.Fatalf("result %s kept its size after its turn left", id)
+		}
 	}
 }

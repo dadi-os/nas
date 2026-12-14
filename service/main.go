@@ -133,7 +133,7 @@ func main() {
 		slog.Error(err.Error(), "code", CodeInternal)
 		os.Exit(1)
 	}
-	browserKit, err := browser.New(browsers, chaaviURL, dwarURL, host.homeDir, host.browsersDir, browserCgroup, siteProfiles)
+	browserKit, err := browser.New(browsers, chaaviURL, host.homeDir, host.browsersDir, browserCgroup, siteProfiles)
 	if err != nil {
 		slog.Error(err.Error(), "code", CodeConfigMissing)
 		os.Exit(1)

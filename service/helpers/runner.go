@@ -34,13 +34,26 @@ const (
 	// cleared receipt.
 	resultsMaxChars = 120_000
 	keptResultChars = 50_000
-	// textTurnsMax is how many turns in a row may pass without a tool call before the run
-	// stops as failed.
-	textTurnsMax = 3
-	// pauseAbandonAfter is how long a paused task may go without input from Ankur before the
-	// sweep resumes its loop as if he had handed it back with no note, so an abandoned
-	// takeover never leaves an agent waiting on a helper that will not move.
-	pauseAbandonAfter = 30 * time.Minute
+	// pauseNoticeAfter is how long a paused working task may go without input from Ankur
+	// before its agent is told, once, that it is still paused. Nothing resumes it but his hand back.
+	pauseNoticeAfter = 30 * time.Minute
+	// promptLimitTokens is the ceiling of one model request: Anthropic prices a whole request
+	// at 5x once its prompt passes 100k tokens. When a request would pass promptLimitTokens -
+	// promptMarginTokens, the oldest turns leave in one jump down to promptTrimTokens under that,
+	// so the model's cached prefix holds until the next jump. The margin is room for what the
+	// estimate misses, and matches Hath's window.
+	promptLimitTokens  = 100_000
+	promptMarginTokens = 3_000
+	promptTrimTokens   = 10_000
+	// charsPerToken estimates a request from its JSON: browser tasks measured 3.4 to 3.9
+	// characters per token on 2026-12-14, so 3 errs toward dropping early.
+	charsPerToken = 3
+	// imageTokens is what one screenshot costs: the page, scaled by Dwar to 1568 pixels on its
+	// long edge, is about 1568x830 pixels at 750 pixels per token.
+	imageTokens = 1_800
+	// keptImages is how many of a task's newest screenshots reach the model whole; older ones
+	// read as the file they were saved to.
+	keptImages = 3
 	// noProgressAfter is how many turns in a row without new information end in the
 	// [no progress] fact: the charter calls the same failure twice a block, and this is one more.
 	noProgressAfter = 3
@@ -131,11 +144,13 @@ type Task struct {
 	wakeMu sync.Mutex
 	// loopDone is closed when the helper loop started with the task's last move to working
 	// ends; resuming is set while a hand back waits for that loop to end; pausedFrom is the
-	// status the task had when Ankur took it (working, idle or asking). All three are guarded
-	// by the runner's lock and are not saved.
-	loopDone   chan struct{}
-	resuming   bool
-	pausedFrom Status
+	// status the task had when Ankur took it (working, idle or asking); pauseNoticed is set
+	// once its agent has been told it is still paused. All four are guarded by the runner's
+	// lock and are not saved.
+	loopDone     chan struct{}
+	resuming     bool
+	pausedFrom   Status
+	pauseNoticed bool
 }
 
 // startLoop marks t working with a new loop about to run on it. Callers hold the runner's lock.
@@ -637,6 +652,7 @@ func (r *Runner) Drive(kind, resource string) bool {
 		return false
 	}
 	t.pausedFrom = t.Status
+	t.pauseNoticed = false
 	t.Status = StatusPaused
 	r.mu.Unlock()
 	if err := r.save(t); err != nil {
@@ -658,6 +674,7 @@ func (r *Runner) Pause(kind, id string) (View, error) {
 	case StatusPaused:
 	case StatusWorking, StatusIdle, StatusAsking:
 		t.pausedFrom = t.Status
+		t.pauseNoticed = false
 		t.Status = StatusPaused
 		t.LastActivity = time.Now().UTC()
 		r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "ankur took over"})
@@ -960,8 +977,8 @@ func (r *Runner) sleep(kit Kit, t *Task, reason string) error {
 }
 
 // Sweep puts tasks idle past their kind's limit to sleep, forgets tasks idle past
-// forgetAfter, and resumes paused tasks that Ankur has not touched for pauseAbandonAfter.
-// Failures are logged; the next sweep tries again.
+// forgetAfter, and tells the agent of a working task that Ankur has left paused for
+// pauseNoticeAfter that it still is. Failures are logged; the next sweep tries again.
 func (r *Runner) Sweep(now time.Time) {
 	r.mu.Lock()
 	tasks := make([]*Task, 0, len(r.tasks))
@@ -989,10 +1006,8 @@ func (r *Runner) Sweep(now time.Time) {
 			if err := os.Remove(r.path(t)); err != nil {
 				slog.Error("helper forget failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
 			}
-		case status == StatusPaused && idle > pauseAbandonAfter:
-			if _, err := r.Resume(t.Kind, t.ID, ""); err != nil {
-				slog.Error("helper resume failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
-			}
+		case status == StatusPaused && idle > pauseNoticeAfter:
+			r.noticePaused(t, idle)
 		case (status == StatusIdle || status == StatusAsking) && idle > kit.IdleSleep():
 			if err := r.sleep(kit, t, "idle"); err != nil {
 				slog.Error("helper sleep failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
@@ -1002,6 +1017,24 @@ func (r *Runner) Sweep(now time.Time) {
 	if err := r.journal.pruneDue(now); err != nil {
 		slog.Error("helper log prune failed", "code", "internal_error", "err", err)
 	}
+}
+
+// noticePaused tells t's steering agent, once per pause, that Ankur has not handed it back.
+// It publishes a needs_input report and leaves the task paused. A task that was idle or asking
+// when he took it has no agent waiting on it, so it says nothing.
+func (r *Runner) noticePaused(t *Task, idle time.Duration) {
+	r.mu.Lock()
+	if t.Status != StatusPaused || t.pauseNoticed || t.pausedFrom != StatusWorking {
+		r.mu.Unlock()
+		return
+	}
+	t.pauseNoticed = true
+	report := r.newReport(t, "needs_input", fmt.Sprintf("Ankur took over this task's %s %d minutes ago and has not handed it back. The task is paused and does not move until he does; a steer you send is held until then. Decide whether to wait, or to stop the task.", t.Kind, int(idle.Minutes())), nil, "")
+	r.mu.Unlock()
+	if err := r.save(t); err != nil {
+		slog.Error("helper save failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
+	}
+	r.publish(report)
 }
 
 // RunSweeper sweeps every sweepInterval until stop is closed.
@@ -1139,10 +1172,13 @@ var (
 	}
 )
 
-// messages is t's history as the next call sends it: once results pass resultsMaxChars, all
-// but the newest keptResultChars of them read as a cleared receipt. Clearing only moves
-// forward. Callers hold r.mu.
-func (r *Runner) messages(t *Task) []Message {
+// messages is t's history as the next call sends it, fitted under the prompt limit. Once
+// results pass resultsMaxChars, all but the newest keptResultChars of them read as a cleared
+// receipt, and all but the newest keptImages screenshots read as the file they were saved to.
+// Both only move forward. A request that would pass promptLimitTokens - promptMarginTokens
+// loses its oldest turns, whole, in one jump (see dropOldest). fixed is the tokens the system
+// prompt and tools take. Callers hold r.mu.
+func (r *Runner) messages(t *Task, fixed int) []Message {
 	total := 0
 	for _, id := range t.ResultOrder {
 		if !t.Cleared[id] {
@@ -1163,14 +1199,26 @@ func (r *Runner) messages(t *Task) []Message {
 			}
 		}
 	}
+	dropOldImages(t.History, keptImages)
+	out := rendered(t)
+	if fixed+promptTokens(out) <= promptLimitTokens-promptMarginTokens {
+		return out
+	}
+	for fixed+promptTokens(out) > promptLimitTokens-promptMarginTokens-promptTrimTokens && dropOldest(t) {
+		out = rendered(t)
+	}
+	return out
+}
+
+// rendered is t's history with its cleared results as receipts and earlier steers compacted.
+func rendered(t *Task) []Message {
 	out := make([]Message, len(t.History))
 	for i, m := range t.History {
 		content := make([]Block, len(m.Content))
 		for j, b := range m.Content {
 			if b["type"] == "tool_result" {
 				if id, _ := b["tool_use_id"].(string); t.Cleared[id] {
-					text, _ := b["content"].(string)
-					content[j] = Block{"type": "tool_result", "tool_use_id": id, "content": "[cleared] " + clip(text, 160), "is_error": b["is_error"]}
+					content[j] = Block{"type": "tool_result", "tool_use_id": id, "content": "[cleared] " + clip(resultText(b), 160), "is_error": b["is_error"]}
 					continue
 				}
 			}
@@ -1289,13 +1337,13 @@ func (r *Runner) run(kit Kit, t *Task) {
 	done := t.loopDone
 	r.mu.Unlock()
 	defer close(done)
-	textTurns := 0
 	seen := map[string]bool{}
 	stalled := 0
 	for {
 		r.mu.Lock()
 		broken := historyBreak(t.History)
-		req := chatRequest{System: kit.Charter(), Messages: r.messages(t), Tools: append(kit.Tools(), askSpec, finishSpec), ToolChoice: "auto"}
+		tools := append(kit.Tools(), askSpec, finishSpec)
+		req := chatRequest{System: kit.Charter(), Messages: r.messages(t, fixedTokens(kit.Charter(), tools)), Tools: tools, ToolChoice: "auto"}
 		caller := "nas/helper/" + t.Kind + "/" + t.SteeredBy
 		r.mu.Unlock()
 		if broken >= 0 {
@@ -1354,12 +1402,19 @@ func (r *Runner) run(kit Kit, t *Task) {
 				input = []byte("{}")
 			}
 			calledAt := time.Now()
-			out, callErr := kit.Call(t, name, input)
+			var out string
+			var img *Image
+			var callErr error
+			if ik, ok := kit.(imageKit); ok {
+				out, img, callErr = ik.CallImage(t, name, input)
+			} else {
+				out, callErr = kit.Call(t, name, input)
+			}
 			isErr := callErr != nil
 			if isErr {
-				out = callErr.Error()
+				out, img = callErr.Error(), nil
 			}
-			results = append(results, Block{"type": "tool_result", "tool_use_id": id, "content": out, "is_error": isErr})
+			results = append(results, Block{"type": "tool_result", "tool_use_id": id, "content": resultContent(out, img), "is_error": isErr})
 			if key := progressKey(kit, t, name, out, isErr); key != "" && !seen[key] {
 				seen[key] = true
 				progressed = true
@@ -1375,14 +1430,7 @@ func (r *Runner) run(kit Kit, t *Task) {
 				r.finish(t, "failed", "the helper's model stopped with an error and no tool call", nil, "")
 				return
 			}
-			textTurns++
-			if textTurns >= textTurnsMax {
-				r.finish(t, "failed", fmt.Sprintf("the helper's model wrote %d turns in a row without calling a tool", textTurnsMax), nil, "")
-				return
-			}
 			results = append(results, Block{"type": "text", "text": textTurn})
-		} else {
-			textTurns = 0
 		}
 		if progressed {
 			stalled = 0

@@ -138,14 +138,14 @@ func TestMemoryCheck(t *testing.T) {
 }
 
 func TestKitFailsAtStartupWithoutACgroup(t *testing.T) {
-	if _, err := New(nil, "http://chaavi", "http://dwar", t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "absent"), testSites(t)); err == nil || !strings.Contains(err.Error(), "BROWSER_CGROUP") {
+	if _, err := New(nil, "http://chaavi", t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "absent"), testSites(t)); err == nil || !strings.Contains(err.Error(), "BROWSER_CGROUP") {
 		t.Fatalf("New with a missing cgroup: %v", err)
 	}
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "memory.max"), []byte("max\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "memory.high"), []byte("max\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "memory.current"), []byte("1\n"), 0o644)
-	k, err := New(nil, "http://chaavi", "http://dwar", t.TempDir(), t.TempDir(), dir, testSites(t))
+	k, err := New(nil, "http://chaavi", t.TempDir(), t.TempDir(), dir, testSites(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +163,7 @@ func TestSleepingTaskStateNamesAnUnreadableTabsNote(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "memory.max"), []byte("max\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "memory.high"), []byte("max\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "memory.current"), []byte("1\n"), 0o644)
-	k, err := New(nil, "http://chaavi", "http://dwar", t.TempDir(), t.TempDir(), dir, testSites(t))
+	k, err := New(nil, "http://chaavi", t.TempDir(), t.TempDir(), dir, testSites(t))
 	if err != nil {
 		t.Fatal(err)
 	}

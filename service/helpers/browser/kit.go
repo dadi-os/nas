@@ -4,7 +4,6 @@
 package browser
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	_ "embed"
@@ -13,9 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -87,8 +84,6 @@ type Host interface {
 type Kit struct {
 	host        Host
 	chaavi      *vault.Client
-	dwar        string
-	http        *http.Client
 	home        string
 	browsersDir string
 	cgroup      string
@@ -117,19 +112,21 @@ type session struct {
 	rows int
 	// secrets are the vault values this session put into pages; they never leave in a result.
 	secrets []string
+	// shot is the picture the last screenshot call took; CallImage hands it on.
+	shot *helpers.Image
 }
 
 // New builds the browser kit. browsersDir holds the per-agent Chromium folders
 // (<browsersDir>/<agent>/1..n), cgroup is the cgroup whose memory limits how many browsers
 // run, and home is the dadi home (downloads land in <home>/Inbox/Downloads). profiles holds what is
 // known of each site. It fails when the cgroup's memory cannot be read.
-func New(host Host, chaaviURL, dwarURL, home, browsersDir, cgroup string, profiles *sites.Store) (*Kit, error) {
+func New(host Host, chaaviURL, home, browsersDir, cgroup string, profiles *sites.Store) (*Kit, error) {
 	if _, err := readCgroup(cgroup); err != nil {
 		return nil, fmt.Errorf("BROWSER_CGROUP %s: %w", cgroup, err)
 	}
 	return &Kit{
-		host: host, chaavi: vault.New(chaaviURL), dwar: dwarURL,
-		http: &http.Client{Timeout: 2 * time.Minute}, home: home, browsersDir: browsersDir, cgroup: cgroup, profiles: profiles,
+		host: host, chaavi: vault.New(chaaviURL),
+		home: home, browsersDir: browsersDir, cgroup: cgroup, profiles: profiles,
 		sessions: map[string]*session{}, busy: map[string]bool{},
 	}, nil
 }
@@ -419,7 +416,7 @@ func (k *Kit) Tools() []helpers.ToolSpec {
 			"pages":  map[string]any{"type": "integer", "description": "Most pages or load-more clicks to follow (default 1)"},
 			"next":   str("Text of the next-page or load-more control, when it is not Next or Load more"),
 		})},
-		{Name: "screenshot", Description: "Save a PNG of the tab, or of the element at scope (a ref), and return its path. Pass question to have the image described and get the answer back; use it only for what an outline cannot show: canvas, charts, layout, captchas.", InputSchema: obj(nil, map[string]any{"scope": str("A ref to capture just that element"), "question": str("What to find out from the image")})},
+		{Name: "screenshot", Description: "Take a PNG of the tab, or of the element at scope (a ref): the picture comes back in the result for you to look at, and its path with it. Use it for what an outline cannot show: canvas, charts, layout, captchas. Only your newest few screenshots stay in view; older ones read as their path.", InputSchema: obj(nil, map[string]any{"scope": str("A ref to capture just that element")})},
 		{Name: "tabs", Description: "Manage tabs. With no arguments, list them. open loads a URL in a new tab, switch brings a tab to the front, close closes one.", InputSchema: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{"open": str("URL to open in a new tab"), "switch": str("Tab id to bring to the front"), "close": str("Tab id to close")}}},
 		{Name: "navigate", Description: "Load a URL in a tab and wait for it (wait: load, domcontentloaded or networkidle). Returns the outline. A URL that turns into a file download returns the download.", InputSchema: obj([]string{"url"}, map[string]any{"url": str("Address to load"), "wait": map[string]any{"type": "string", "enum": []string{"load", "domcontentloaded", "networkidle"}}})},
 		{Name: "vault_find", Description: "List the Chaavi folders and items: name, id, folder (or NO FOLDER), type, a login's username and sites, a card's, identity's, passport's, license's or bank account's non-secret values (name, address, expiry, brand), and the names of its secret fields, which are never shown. query matches names and text, site a login's address, kind an item type (login, card, identity, passport, driversLicense, bankAccount, sshKey, note).", InputSchema: obj(nil, map[string]any{
@@ -458,7 +455,6 @@ func (k *Kit) Tools() []helpers.ToolSpec {
 type input struct {
 	Tab       string          `json:"tab"`
 	Scope     string          `json:"scope"`
-	Question  string          `json:"question"`
 	Actions   []Action        `json:"actions"`
 	Query     string          `json:"query"`
 	What      string          `json:"what"`
@@ -492,22 +488,28 @@ type input struct {
 	Fields    []saveField     `json:"fields"`
 }
 
-// Call runs one tool on t's browser. A failure is returned as the tool's error and is never
-// retried.
+// Call is CallImage without the picture.
 func (k *Kit) Call(t *helpers.Task, name string, raw json.RawMessage) (string, error) {
+	out, _, err := k.CallImage(t, name, raw)
+	return out, err
+}
+
+// CallImage runs one tool on t's browser, returning the picture a screenshot took. A failure is
+// returned as the tool's error and is never retried.
+func (k *Kit) CallImage(t *helpers.Task, name string, raw json.RawMessage) (string, *helpers.Image, error) {
 	var in input
 	if err := json.Unmarshal(raw, &in); err != nil {
-		return "", fmt.Errorf("invalid input: %w", err)
+		return "", nil, fmt.Errorf("invalid input: %w", err)
 	}
 	if name == toolNoteSite {
 		if err := k.profiles.Note(in.Host, in.Field, in.Value); err != nil {
-			return "", err
+			return "", nil, err
 		}
-		return "noted " + in.Field + " for " + in.Host, nil
+		return "noted " + in.Field + " for " + in.Host, nil, nil
 	}
 	s, err := k.session(t)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -537,7 +539,9 @@ func (k *Kit) Call(t *helpers.Task, name string, raw json.RawMessage) (string, e
 			noteHost(t, k.FrontURL(t))
 		}
 	}
-	return out, err
+	img := s.shot
+	s.shot = nil
+	return out, img, err
 }
 
 // noteHost adds the host of address to the hosts the task has navigated since its last report,
@@ -763,7 +767,9 @@ func (k *Kit) dispatchOnce(ctx context.Context, t *helpers.Task, s *session, nam
 	case "extract":
 		return k.extract(ctx, s, tab, in)
 	case "screenshot":
-		return k.screenshot(ctx, t, tab, in)
+		out, img, err := k.screenshot(ctx, t, tab, in)
+		s.shot = img
+		return out, err
 	case "navigate":
 		return k.navigate(ctx, tab, in)
 	case "vault_save":
@@ -944,20 +950,20 @@ func (k *Kit) extract(ctx context.Context, s *session, tab *Tab, in input) (stri
 	return clipText(got.Data, extractMaxChars, "narrow what to read the rest"), nil
 }
 
-// screenshot saves a PNG and, when asked a question, has Dwar describe it.
-func (k *Kit) screenshot(ctx context.Context, t *helpers.Task, tab *Tab, in input) (string, error) {
+// screenshot saves a PNG and returns it with its path, so the model sees the page itself.
+func (k *Kit) screenshot(ctx context.Context, t *helpers.Task, tab *Tab, in input) (string, *helpers.Image, error) {
 	params := map[string]any{"format": "png"}
 	if in.Scope != "" {
 		el, err := tab.resolve(ctx, in.Scope)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if err := tab.b.c.send(ctx, el.f.sess, "DOM.scrollIntoViewIfNeeded", map[string]any{"objectId": el.oid}, nil); err != nil {
-			return "", err
+			return "", nil, err
 		}
 		x, y, w, h, err := el.box(ctx)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		params["clip"] = map[string]any{"x": x, "y": y, "width": w, "height": h, "scale": 1}
 	}
@@ -965,61 +971,21 @@ func (k *Kit) screenshot(ctx context.Context, t *helpers.Task, tab *Tab, in inpu
 		Data string `json:"data"`
 	}
 	if err := tab.b.c.send(ctx, tab.sid, "Page.captureScreenshot", params, &shot); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	png, err := base64.StdEncoding.DecodeString(shot.Data)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	dir, err := k.taskDir(t)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	path := filepath.Join(dir, fmt.Sprintf("screenshot-%d.png", time.Now().UnixNano()))
 	if err := k.writeFile(path, png); err != nil {
-		return "", err
+		return "", nil, err
 	}
-	if in.Question == "" {
-		return "screenshot saved to " + path + " (pass question to have it described)", nil
-	}
-	answer, err := k.describe(ctx, t, png, in.Question)
-	if err != nil {
-		return "", fmt.Errorf("screenshot saved to %s but could not be described: %w", path, err)
-	}
-	return "screenshot saved to " + path + "\n" + answer, nil
-}
-
-// describe asks Dwar's image describe route about a PNG.
-func (k *Kit) describe(ctx context.Context, t *helpers.Task, png []byte, question string) (string, error) {
-	body, err := json.Marshal(map[string]any{"image": map[string]string{"media_type": "image/png", "data": base64.StdEncoding.EncodeToString(png)}, "prompt": question})
-	if err != nil {
-		return "", err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, k.dwar+"/image/describe", bytes.NewReader(body))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Dadi-Caller", "nas/helper/browser/"+t.SteeredBy)
-	resp, err := k.http.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("dwar unreachable: %w", err)
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("dwar %d: %s", resp.StatusCode, bytes.TrimSpace(raw))
-	}
-	var out struct {
-		Description string `json:"description"`
-	}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return "", err
-	}
-	return out.Description, nil
+	return "screenshot saved to " + path, &helpers.Image{MediaType: "image/png", Data: shot.Data}, nil
 }
 
 // openSites is the sites of the open tabs, sorted.
