@@ -256,7 +256,7 @@ func (k *Kit) Tools() []helpers.ToolSpec {
 		{Name: "vault_find", Description: "List the Chaavi folders and items: name, id, folder (or NO FOLDER), a login's username and sites, non-secret values of a card, identity, passport, license or bank account, and the names of their secret fields, which are never shown. query matches names and text, site a login's address, kind an item type (login, card, identity, passport, driversLicense, bankAccount, sshKey, note).", InputSchema: obj(nil, map[string]any{
 			"query": str("Text in the item's name or public values"), "site": str("A login's site"), "kind": str("An item type"),
 		})},
-		{Name: "vault_save", Description: "Create or update one Chaavi item of any type, filed in a folder, in one call: logins, cards, identities and addresses, passports, driver's licenses, bank accounts, SSH keys, secure notes, custom fields. Without item it creates (kind and name required) after refusing a duplicate (same name, or a login for that site and username: update that one instead). With item (name or id) it edits: changed fields, rename, move to folder, rotate a password, add a site, remove custom fields. A secret field (password, totp, number, code, ssn, passportNumber, licenseNumber, accountNumber, pin, iban, privateKey, notes, hidden custom) takes its value from a file or a command's output (a path, or a command such as grep, printenv or a script that prints just the value), never as text; plain fields (username, names, address lines, brand, expMonth, ...) may be given as value. generate has Chaavi make the login's password. Every item needs a folder: pass the existing folder that fits what it is (vault_find lists them), or new_folder to create one named in the same style. Values are never shown; the result says stored.", InputSchema: obj(nil, map[string]any{
+		{Name: "vault_save", Description: "Create or update one Chaavi item of any type, filed in a folder, in one call: logins, cards, identities and addresses, passports, driver's licenses, bank accounts, SSH keys, secure notes, custom fields. Without item it creates (kind and name required) after refusing a duplicate (same name, or a login for that site and username: update that one instead). With item (name or id) it edits: changed fields, rename, move to folder, rotate a password, add a site, remove custom fields. A secret field (password, totp, number, code, ssn, passportNumber, licenseNumber, accountNumber, pin, iban, privateKey, notes, hidden custom) takes its value from a file or a command's output (a path, or a command such as grep, printenv or a script that prints just the value), never as text; plain fields (username, names, address lines, brand, expMonth, ...) may be given as value. generate has Chaavi make the login's password. Every item needs a folder: pass the existing folder that fits what it is (vault_find lists them), or new_folder to create one named in the same style. Values are never shown; the result says stored. A command's injected secrets exist briefly in the terminal pane's memory and scrollback for that session, never in a file or the shell history.", InputSchema: obj(nil, map[string]any{
 			"item": str("Existing item's name or id to update; omit to create"), "kind": str("login, card, identity, passport, driversLicense, bankAccount, sshKey or note"),
 			"name":   str("Name of the new item (or the new name), by the vault's convention: the site or thing as it is called, such as \"Amazon\", \"Capital One Quicksilver\"; \"Name (account)\" when a site has several"),
 			"folder": str("Folder to file in or move to, such as Finance or Development/fliks-gg"), "new_folder": map[string]any{"type": "boolean", "description": "Create folder when it does not exist"},
@@ -551,6 +551,18 @@ func (k *Kit) vaultTrash(t *helpers.Task, item string) (string, error) {
 	return k.chaaviFor(t).Trash(item)
 }
 
+// stopHistory makes the task's interactive shell forget its history file, so a command line
+// that carries an injected secret is never written to ~/.bash_history when the shell exits. The
+// exec line runs in a subshell, where an unset would not reach the shell, so the unset is typed
+// into the pane itself. The line then lives only in the shell's memory and the pane scrollback.
+func (k *Kit) stopHistory(t *helpers.Task) error {
+	keys := k.nas + "/terminals/" + t.Resource + "/keys"
+	if err := k.call(http.MethodPost, keys, map[string]any{"keys": []string{" unset HISTFILE"}, "literal": true}, nil); err != nil {
+		return fmt.Errorf("could not keep the shell history off: %w", err)
+	}
+	return k.call(http.MethodPost, keys, map[string]any{"keys": []string{"Enter"}}, nil)
+}
+
 // saveInput is vault_save: a field's value is plain text, or read from a file or a command's
 // output, which never reaches the model.
 type saveInput struct {
@@ -600,6 +612,12 @@ func (k *Kit) vaultSave(t *helpers.Task, raw json.RawMessage) (string, error) {
 			// The command's stdout is the value: its stderr is discarded, so nothing else mixes in
 			// or can echo a secret, and the exports live only in the command's own subshell.
 			var script strings.Builder
+			if len(f.Secrets) > 0 {
+				if err := k.stopHistory(t); err != nil {
+					return "", err
+				}
+				script.WriteString("unset HISTFILE; ")
+			}
 			for _, sp := range f.Secrets {
 				v, err := k.value(sp)
 				if err != nil {

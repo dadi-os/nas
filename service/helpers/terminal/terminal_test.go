@@ -327,13 +327,20 @@ func TestVaultSaveCommandSourceTakesSecretsInItsEnvironmentOnly(t *testing.T) {
 	if !strings.Contains(out, "password=stored") || !strings.Contains(out, "custom:Super User ID=stored") || strings.Contains(out, "length") {
 		t.Fatalf("result %q", out)
 	}
-	if len(commands) != 2 || !strings.HasPrefix(commands[0], "export IMAP_PW='s3cr3t'; ( eval ") || !strings.HasSuffix(commands[0], ") 2>/dev/null") || !strings.Contains(commands[1], "export PW='hunter2'; ") {
+	if len(commands) != 2 || !strings.HasPrefix(commands[0], "unset HISTFILE; export IMAP_PW='s3cr3t'; ( eval ") || !strings.HasSuffix(commands[0], ") 2>/dev/null") || !strings.HasPrefix(commands[1], "unset HISTFILE; export PW='hunter2'; ") {
 		t.Fatalf("commands %q", commands)
 	}
+	keys := 0
 	for _, r := range f.requests {
 		if r == "POST /fs/write" {
 			t.Fatal("a secret was staged in a file")
 		}
+		if r == "POST /terminals/t3/keys" {
+			keys++
+		}
+	}
+	if keys != 4 {
+		t.Fatalf("the shell's history file was not unset in the pane before each injecting command: %d key requests", keys)
 	}
 }
 
