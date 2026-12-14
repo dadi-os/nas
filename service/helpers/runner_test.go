@@ -1331,6 +1331,9 @@ func TestAHelperLoopingOnTheSameFailureGetsTheNoProgressFactOnce(t *testing.T) {
 	if strings.Contains(fmt.Sprint(dwar.requests[2].Messages), fact) || !strings.Contains(fmt.Sprint(dwar.requests[3].Messages), fact) {
 		t.Fatal("the fact is missing after the third stalled turn or came early")
 	}
+	if note := noProgress(&fakeKit{}, &Task{}); strings.Contains(note, "finish") || strings.Contains(note, "ask") {
+		t.Fatalf("the fact must not tell the helper to stop: %s", note)
+	}
 	if n := strings.Count(fmt.Sprint(dwar.requests[5].Messages), fact); n != 1 {
 		t.Fatalf("the fact appears %d times", n)
 	}

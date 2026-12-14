@@ -33,8 +33,11 @@ import (
 var charter string
 
 const (
-	// idleSleep is how long a browser task may sit idle before its Chromium is stopped.
-	idleSleep = 3 * time.Minute
+	// idleSleep is how long a browser task may sit idle before its Chromium is stopped. Waking
+	// reopens the saved tabs, so a form filled and not yet saved is lost; it is long enough for
+	// an agent to wait on an emailed code, and the memory sweep sleeps the longest-idle browser
+	// sooner when the pool is short.
+	idleSleep = 30 * time.Minute
 	// stateTimeout bounds reading the open tabs for a task listing, which the runner does for
 	// each browser concurrently and outside its lock.
 	stateTimeout = 3 * time.Second
@@ -140,7 +143,7 @@ func (k *Kit) Kind() string { return "browser" }
 // Charter is charter.md.
 func (k *Kit) Charter() string { return charter }
 
-// IdleSleep is 3 minutes.
+// IdleSleep is 30 minutes.
 func (k *Kit) IdleSleep() time.Duration { return idleSleep }
 
 // Room reports whether the browser cgroup has memory for one more browser.
@@ -573,16 +576,12 @@ func (k *Kit) TakeHosts(t *helpers.Task) []string {
 	return strings.Split(joined, ",")
 }
 
-// Progress is the key of what a successful call of tool brought that is new. A navigate or an
-// act brings the address now in front, an extract its rows, and any other call its result; a
-// key that came up earlier in the steer is no progress.
+// Progress is the key of what a successful call of tool brought that is new: an extract its
+// rows, and any other call its result, so an act that changed the page is news even when the
+// address stays (a Workday wizard fills many fields on one URL). A key that came up earlier in
+// the steer is no progress.
 func (k *Kit) Progress(t *helpers.Task, tool, result string) string {
 	switch tool {
-	case "navigate", "act":
-		if front := k.FrontURL(t); front != "" {
-			return "url:" + front
-		}
-		return ""
 	case "extract":
 		k.mu.Lock()
 		s := k.sessions[t.ID]

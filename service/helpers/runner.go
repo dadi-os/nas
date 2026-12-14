@@ -55,8 +55,8 @@ const (
 	// keptImages is how many of a task's newest screenshots reach the model whole; older ones
 	// read as the file they were saved to.
 	keptImages = 3
-	// noProgressAfter is how many turns in a row without new information end in the
-	// [no progress] fact: the charter calls the same failure twice a block, and this is one more.
+	// noProgressAfter is how many turns in a row without new information bring the
+	// [no progress] fact, which tells the helper what it has seen and never what to do about it.
 	noProgressAfter = 3
 	// notRun is the result of a tool call the helper asked for after Ankur took over.
 	notRun = "[not run] Ankur took over before this ran. Look again before you act."
@@ -1665,7 +1665,8 @@ func progressKey(kit Kit, t *Task, tool, result string, failed bool) string {
 }
 
 // noProgress is the fact that the helper's last turns brought nothing new, naming the host of
-// the page in front when the kit has one.
+// the page in front when the kit has one. It is information for the helper's next move and ends
+// nothing: the steer's outcome is still the job.
 func noProgress(kit Kit, t *Task) string {
 	where := ""
 	if f, ok := kit.(frontPager); ok {
@@ -1673,5 +1674,5 @@ func noProgress(kit Kit, t *Task) string {
 			where = " on " + u.Hostname()
 		}
 	}
-	return fmt.Sprintf("[no progress] %d turns brought nothing new%s: finish with what you have read (put the rest in not_read), or ask.", noProgressAfter, where)
+	return fmt.Sprintf("[no progress] %d turns brought nothing new%s; what came back was already in front of you. Try the control another way (a fresh ref, find by its name, the keyboard, a different scope) and carry on with the steer.", noProgressAfter, where)
 }

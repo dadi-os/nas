@@ -283,7 +283,7 @@ func TestToolsAreTheSpecifiedOnes(t *testing.T) {
 	if !reflect.DeepEqual(names, want) {
 		t.Fatalf("tools %v, want %v", names, want)
 	}
-	if k.Kind() != "browser" || k.IdleSleep() != 3*time.Minute || !strings.Contains(k.Charter(), "vault_fill") {
+	if k.Kind() != "browser" || k.IdleSleep() != 30*time.Minute || !strings.Contains(k.Charter(), "vault_fill") {
 		t.Fatal("kit identity")
 	}
 }
@@ -532,7 +532,7 @@ func TestNoteSiteRejectsAnUnknownFieldAndSavesAKnownOne(t *testing.T) {
 	}
 }
 
-// TestProgressKeys treats a repeated look as no news while an extract with no rows brings none.
+// TestProgressKeys treats a repeated look or act as no news and an act that changed the page as news, while an extract with no rows brings none.
 func TestProgressKeys(t *testing.T) {
 	k := &Kit{}
 	task := newTask("1", "a", "p")
@@ -541,6 +541,12 @@ func TestProgressKeys(t *testing.T) {
 	}
 	if k.Progress(task, "look", "outline one") == k.Progress(task, "look", "outline two") {
 		t.Fatal("different outlines gave one key")
+	}
+	if a, b := k.Progress(task, "act", "ok: changed: 4 new lines\n+ field A"), k.Progress(task, "act", "ok: changed: 2 new lines\n+ field B"); a == "" || a == b {
+		t.Fatalf("two acts that changed the page differently on one address must each be news: %q %q", a, b)
+	}
+	if a, b := k.Progress(task, "act", "ok: changed: 0 new lines"), k.Progress(task, "act", "ok: changed: 0 new lines"); a != b {
+		t.Fatal("an act that changed nothing twice must repeat its key")
 	}
 	k.sessions = map[string]*session{"1": {rows: 0}}
 	if key := k.Progress(task, "extract", "col\n"); key != "" {
