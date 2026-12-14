@@ -640,31 +640,51 @@ document.getElementById('hidden').attachShadow({mode: 'open'}).innerHTML = '<p s
 	}
 }
 
-// TestMaskSecretsHidesMarkedFieldsAndRefusesEchoes covers screenshots after a vault fill: a
-// marked field is drawn as dots while the mask is on and as itself after, and a vault value
-// shown anywhere else refuses the picture.
-func TestMaskSecretsHidesMarkedFieldsAndRefusesEchoes(t *testing.T) {
+// TestMaskSecretsHidesEveryShownValueAndRestores covers screenshots after a vault fill: a
+// marked field, an unmarked field and a select holding a value are drawn as dots or blank, a
+// greeting that echoes the value is replaced in the text, a short value is hidden in its marked
+// field only, and everything is put back after.
+func TestMaskSecretsHidesEveryShownValueAndRestores(t *testing.T) {
 	b, _ := newBrowser(t)
 	ctx := testCtx(t)
-	srv := serve(t, map[string]string{"/": `<input id="n" data-dadi-secret="1" value="4111111111111111"><p id="echo"></p>`})
+	srv := serve(t, map[string]string{"/": `<input id="n" data-dadi-secret="1" value="4111111111111111"><input id="cvv" data-dadi-secret="1" value="123"><input id="u" value="ankur@example.com"><select id="y"><option>2029</option><option selected>2031</option></select><p id="hi">Welcome, Ankur@example.com</p>`})
 	tab := openPage(t, ctx, b, srv.URL)
-	secrets := []string{"4111111111111111"}
-	restore, err := tab.maskSecrets(ctx, secrets)
-	if err != nil {
-		t.Fatal(err)
+	secrets := []string{"4111111111111111", "ankur@example.com", "2031", "123"}
+	restore, hidden, refusal, err := tab.maskSecrets(ctx, secrets)
+	if err != nil || refusal != "" {
+		t.Fatalf("mask: %v, refused %q", err, refusal)
 	}
-	if got := jsIn(t, ctx, tab, "", `getComputedStyle(document.getElementById("n")).webkitTextSecurity`); got != "disc" {
-		t.Fatalf("masked field: text security %v", got)
+	if hidden < 5 {
+		t.Fatalf("hid %d things, want at least 5 (three fields, the select, the greeting)", hidden)
+	}
+	for _, id := range []string{"n", "cvv", "u"} {
+		if got := jsIn(t, ctx, tab, "", `getComputedStyle(document.getElementById("`+id+`")).webkitTextSecurity`); got != "disc" {
+			t.Fatalf("field %s: text security %v", id, got)
+		}
+	}
+	if got := jsIn(t, ctx, tab, "", `document.getElementById("hi").textContent`); strings.Contains(got.(string), "xample") {
+		t.Fatalf("greeting still shows the value: %v", got)
 	}
 	restore()
-	if got := jsIn(t, ctx, tab, "", `getComputedStyle(document.getElementById("n")).webkitTextSecurity`); got != "none" {
-		t.Fatalf("restored field: text security %v", got)
+	if got := jsIn(t, ctx, tab, "", `document.getElementById("hi").textContent + getComputedStyle(document.getElementById("n")).webkitTextSecurity + document.getElementById("y").style.color`); got != "Welcome, Ankur@example.comnone" {
+		t.Fatalf("restored page: %v", got)
 	}
-	jsIn(t, ctx, tab, "", `document.getElementById("echo").textContent = "card 4111111111111111"`)
-	if _, err := tab.maskSecrets(ctx, secrets); err == nil {
-		t.Fatal("a vault value on the page did not refuse the screenshot")
-	}
-	if got := jsIn(t, ctx, tab, "", `document.getElementById("n").style.webkitTextSecurity`); got != "" {
-		t.Fatalf("refusal left the mask on: %v", got)
+}
+
+// TestMaskSecretsRefusesWhatItCannotMask covers the pages where no picture is safe: a value
+// split across elements, and a canvas next to a filled field.
+func TestMaskSecretsRefusesWhatItCannotMask(t *testing.T) {
+	b, _ := newBrowser(t)
+	ctx := testCtx(t)
+	srv := serve(t, map[string]string{"/": `<input data-dadi-secret="1" value="hunter22"><p>hun<b>ter22</b></p>`, "/c": `<input data-dadi-secret="1" value="hunter22"><canvas></canvas>`})
+	secrets := []string{"hunter22"}
+	for _, path := range []string{"", "/c"} {
+		tab := openPage(t, ctx, b, srv.URL+path)
+		if _, _, refusal, err := tab.maskSecrets(ctx, secrets); err != nil || refusal == "" {
+			t.Fatalf("page %q: refusal %q, err %v", path, refusal, err)
+		}
+		if got := jsIn(t, ctx, tab, "", `document.querySelector("input").style.webkitTextSecurity`); got != "" {
+			t.Fatalf("refusal left the mask on: %v", got)
+		}
 	}
 }

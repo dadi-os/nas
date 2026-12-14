@@ -956,12 +956,17 @@ func (k *Kit) extract(ctx context.Context, s *session, tab *Tab, in input) (stri
 // screenshot saves a PNG and returns it with its path, so the model sees the page itself.
 func (k *Kit) screenshot(ctx context.Context, t *helpers.Task, s *session, tab *Tab, in input) (string, *helpers.Image, error) {
 	params := map[string]any{"format": "png"}
+	hidden := 0
 	if len(s.secrets) > 0 {
-		restore, err := tab.maskSecrets(ctx, s.secrets)
+		restore, n, refusal, err := tab.maskSecrets(ctx, s.secrets)
 		if err != nil {
 			return "", nil, err
 		}
+		if refusal != "" {
+			return "no screenshot was taken: " + refusal + "; read the page with look, which hides vault values", nil, nil
+		}
 		defer restore()
+		hidden = n
 	}
 	if in.Scope != "" {
 		el, err := tab.resolve(ctx, in.Scope)
@@ -998,16 +1003,24 @@ func (k *Kit) screenshot(ctx context.Context, t *helpers.Task, s *session, tab *
 	if len(png) > maxScreenshotBytes {
 		return fmt.Sprintf("screenshot saved to %s but not shown: it is %d MiB, over what the model reads; take it again with a smaller scope", path, len(png)>>20), nil, nil
 	}
-	return "screenshot saved to " + path, &helpers.Image{MediaType: "image/png", Data: shot.Data}, nil
+	note := ""
+	if hidden > 0 {
+		note = "; vault values on the page are drawn as dots"
+	}
+	return "screenshot saved to " + path + note, &helpers.Image{MediaType: "image/png", Data: shot.Data}, nil
 }
 
-// maskSecrets hides the vault values the page's marked fields hold, for a screenshot, and
-// returns what puts them back. It fails, with the page as it was, when a value is drawn
-// anywhere else (a confirmation line, a field the kit did not mark): the picture would show it.
-func (t *Tab) maskSecrets(ctx context.Context, secrets []string) (restore func(), err error) {
+// maskSecrets hides every place the page shows a vault value, for a screenshot: the fields the
+// kit filled, any other field or select holding one, and each occurrence in the page's text
+// (a greeting, a confirmation line). It returns what puts the page back and how many things it
+// hid. A page it cannot mask, or a frame it cannot read, comes back as refusal, the reason no
+// picture should be taken, with the page as it was. A value under four characters is hidden
+// only in the fields the kit filled; elsewhere in the page it is not recognised, and text
+// drawn into a canvas or an image is not read.
+func (t *Tab) maskSecrets(ctx context.Context, secrets []string) (restore func(), hidden int, refusal string, err error) {
 	frames, err := t.framesInOrder(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, "", err
 	}
 	restore = func() {
 		for _, f := range frames {
@@ -1016,18 +1029,26 @@ func (t *Tab) maskSecrets(ctx context.Context, secrets []string) (restore func()
 			}
 		}
 	}
+	forms, err := json.Marshal(vault.Forms(secrets))
+	if err != nil {
+		return nil, 0, "", err
+	}
 	for _, f := range frames {
-		var shown string
-		if err := t.eval(ctx, f, "("+maskSecretsScript+")()", &shown); err != nil {
-			restore()
-			return nil, err
+		var got struct {
+			Hidden int    `json:"hidden"`
+			Refuse string `json:"refuse"`
 		}
-		if vault.Scrub(shown, secrets) != shown {
+		if err := t.eval(ctx, f, fmt.Sprintf("(%s)(%s)", maskSecretsScript, forms), &got); err != nil {
 			restore()
-			return nil, errors.New("a vault value is shown on the page, so no screenshot was taken; read the page with look, which hides it")
+			return nil, 0, "a frame of the page could not be read, so it cannot be checked for a vault value", nil
+		}
+		hidden += got.Hidden
+		if got.Refuse != "" {
+			restore()
+			return nil, 0, got.Refuse, nil
 		}
 	}
-	return restore, nil
+	return restore, hidden, "", nil
 }
 
 // openSites is the sites of the open tabs, sorted.

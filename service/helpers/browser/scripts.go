@@ -324,33 +324,58 @@ const setValueFn = `function(value) {
 // as filled, never by value.
 const markSecretFn = `function() { this.setAttribute("data-dadi-secret", "1"); }`
 
-// maskSecretsScript is evaluated in each frame before a screenshot: it hides the text of every
-// field marked as holding a vault value (a show-password toggle or a plain text input would
-// otherwise draw it) and returns the text the frame shows, with the values of its other fields,
-// so the caller can tell a vault value drawn anywhere else.
-const maskSecretsScript = `() => {
+// maskSecretsScript is evaluated in each frame before a screenshot as (maskSecretsScript)(forms),
+// forms being the spellings of the vault values this session used: it draws every field the kit
+// filled from the vault, and every other text field or select that shows a form, as dots or
+// blank, and replaces each occurrence of a form in the page's text with dots, keeping what it
+// changed in window.__dadiMasked for unmaskSecretsScript. It returns how many things it hid and,
+// when a form still shows in the page's text afterwards (split across elements) or the page
+// has a canvas next to a filled field (a canvas may draw it), a reason the page cannot be
+// masked.
+const maskSecretsScript = `(forms) => {
   ` + jsLib + `
-  const parts = [document.body ? document.body.innerText : ""];
+  const source = forms.map((f) => f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const has = source ? new RegExp(source, "i") : { test: () => false };
+  const all = source ? new RegExp(source, "gi") : null;
+  const saved = (window.__dadiMasked = window.__dadiMasked || []);
+  let hidden = 0, canvas = false, filled = false;
+  const style = (el, prop, value) => {
+    saved.push({ el, prop, old: el.style.getPropertyValue(prop) });
+    el.style.setProperty(prop, value);
+    hidden++;
+  };
   for (const el of deepEls(document)) {
-    if (el.hasAttribute("data-dadi-secret")) {
-      el.__dadiMask = el.style.getPropertyValue("-webkit-text-security");
-      el.style.setProperty("-webkit-text-security", "disc");
-    } else if ((el.tagName === "INPUT" && el.type !== "password") || el.tagName === "TEXTAREA") {
-      parts.push(el.value || "");
+    const mark = el.hasAttribute("data-dadi-secret");
+    filled = filled || mark;
+    if (el.tagName === "CANVAS") canvas = true;
+    if ((el.tagName === "INPUT" || el.tagName === "TEXTAREA") && (mark || has.test(el.value || ""))) {
+      style(el, "-webkit-text-security", "disc");
+    } else if (el.tagName === "SELECT" && (mark || has.test(el.selectedOptions[0] ? el.selectedOptions[0].text : ""))) {
+      style(el, "color", "transparent");
+    }
+    for (const node of el.childNodes) {
+      if (node.nodeType === 3 && el.tagName !== "SCRIPT" && el.tagName !== "STYLE" && has.test(node.data)) {
+        saved.push({ node, data: node.data });
+        node.data = node.data.replace(all, "\u2022\u2022\u2022");
+        hidden++;
+      }
     }
   }
-  return parts.join("\n");
+  let refuse = "";
+  if (has.test(document.body ? document.body.innerText : "")) refuse = "a vault value is split across elements";
+  else if (canvas && filled) refuse = "the page has a canvas, which may draw a vault value";
+  return { hidden, refuse };
 }`
 
 // unmaskSecretsScript undoes maskSecretsScript in a frame.
 const unmaskSecretsScript = `() => {
-  ` + jsLib + `
-  for (const el of deepEls(document)) {
-    if (el.__dadiMask === undefined) continue;
-    if (el.__dadiMask) el.style.setProperty("-webkit-text-security", el.__dadiMask);
-    else el.style.removeProperty("-webkit-text-security");
-    delete el.__dadiMask;
+  const saved = window.__dadiMasked || [];
+  for (const m of saved.reverse()) {
+    if (m.node) m.node.data = m.data;
+    else if (m.old) m.el.style.setProperty(m.prop, m.old);
+    else m.el.style.removeProperty(m.prop);
   }
+  delete window.__dadiMasked;
 }`
 
 // vaultFieldsScript is evaluated in each frame as (vaultFieldsScript)(start, scope): the visible

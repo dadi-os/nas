@@ -366,6 +366,16 @@ func Scrub(text string, secrets []string) string {
 	return text
 }
 
+// Forms are every spelling Scrub looks for across secrets, for a caller that has to find them
+// in a page; a secret under four characters has none.
+func Forms(secrets []string) []string {
+	forms := []string{}
+	for _, s := range secrets {
+		forms = append(forms, spellings(s)...)
+	}
+	return forms
+}
+
 // spellings are the forms a page may show a secret in: as given, and for a number the digits
 // alone and in groups of four.
 func spellings(s string) []string {
