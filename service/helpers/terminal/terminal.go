@@ -262,7 +262,8 @@ func (k *Kit) Tools() []helpers.ToolSpec {
 			"folder": str("Folder to file in or move to, such as Finance or Development/fliks-gg"), "new_folder": map[string]any{"type": "boolean", "description": "Create folder when it does not exist"},
 			"site": str("A login's address, such as https://amazon.com"), "generate": map[string]any{"type": "boolean", "description": "Have Chaavi make the login's password"}, "length": map[string]any{"type": "integer"},
 			"fields": map[string]any{"type": "array", "description": "Fields to store", "items": obj([]string{"field"}, map[string]any{
-				"field": str("username, password, totp, number, code, address1, passportNumber, ..., notes or custom:<name>"), "type": str("A custom field's text or hidden (hidden when read from a file or command)"), "value": str("A plain value; never for a secret"), "file": str("Absolute path of a file holding just the value"), "command": str("Shell command that prints just the value"),
+				"field": str("username, password, totp, number, code, address1, passportNumber, ..., notes or custom:<name>"), "type": str("A custom field's text or hidden (hidden when read from a file or command)"), "value": str("A plain value; never for a secret"), "file": str("Absolute path of a file holding just the value"), "command": str("Shell command that prints just the value on stdout; its stderr is discarded"),
+				"secrets": map[string]any{"type": "array", "description": "Chaavi values put in this command's environment only, as for secret (name or item and field, and env), such as an app password for an IMAP script", "items": obj([]string{"env"}, map[string]any{"name": str("A Secure Note's name"), "item": str("A Chaavi item's name or id"), "field": str("Which field of the item"), "env": str("Environment variable")})},
 			})},
 			"remove": map[string]any{"type": "array", "items": str("custom:<name> to delete"), "description": "Custom fields to delete"},
 		})},
@@ -568,6 +569,8 @@ type saveInput struct {
 		Value   string `json:"value"`
 		File    string `json:"file"`
 		Command string `json:"command"`
+		// Secrets are Chaavi values put in the command's environment only (as for secret).
+		Secrets []secretSpec `json:"secrets"`
 	} `json:"fields"`
 }
 
@@ -580,25 +583,46 @@ func (k *Kit) vaultSave(t *helpers.Task, raw json.RawMessage) (string, error) {
 	}
 	var entries []vault.Entry
 	var values []string
+	fail := func(err error) (string, error) { return "", errors.New(vault.Scrub(err.Error(), values)) }
 	for _, f := range in.Fields {
 		e := vault.Entry{Field: f.Field, Value: f.Value, Type: f.Type}
 		if f.File != "" || f.Command != "" {
 			if f.Value != "" || (f.File != "" && f.Command != "") {
 				return "", fmt.Errorf("field %s: give exactly one of value, file or command", f.Field)
 			}
+			if f.File != "" && len(f.Secrets) > 0 {
+				return "", fmt.Errorf("field %s: secrets go with a command, not a file", f.Field)
+			}
 			command := f.Command
 			if f.File != "" {
 				command = "cat -- " + shellQuote(f.File)
 			}
-			res, err := k.exec(t, command, defaultTimeout)
+			// The command's stdout is the value: its stderr is discarded, so nothing else mixes in
+			// or can echo a secret, and the exports live only in the command's own subshell.
+			var script strings.Builder
+			for _, sp := range f.Secrets {
+				v, err := k.value(sp)
+				if err != nil {
+					return fail(err)
+				}
+				values = append(values, v)
+				script.WriteString("export " + sp.Env + "=" + shellQuote(v) + "; ")
+			}
+			script.WriteString("( eval " + shellQuote(command) + " ) 2>/dev/null")
+			res, err := k.exec(t, script.String(), defaultTimeout)
+			if res.Output != "" {
+				values = append(values, strings.TrimSpace(res.Output))
+			}
 			if err != nil {
-				return "", err
+				return fail(err)
 			}
 			if res.ExitCode == nil || *res.ExitCode != 0 || res.TimedOut {
 				return "", fmt.Errorf("the source of field %s failed; its output is not shown", f.Field)
 			}
 			e.Value, e.Sourced = strings.TrimSpace(res.Output), true
-			values = append(values, e.Value)
+			if e.Value == "" {
+				return "", fmt.Errorf("the source of field %s printed nothing (empty or only whitespace)", f.Field)
+			}
 		}
 		entries = append(entries, e)
 	}
@@ -607,7 +631,7 @@ func (k *Kit) vaultSave(t *helpers.Task, raw json.RawMessage) (string, error) {
 		Site: in.Site, Entries: entries, Generate: in.Generate, Length: in.Length, Remove: in.Remove,
 	})
 	if err != nil {
-		return "", errors.New(vault.Scrub(err.Error(), values))
+		return fail(err)
 	}
 	return vault.Scrub(out, values), nil
 }

@@ -303,3 +303,60 @@ func TestVaultSaveReadsSecretsFromFilesAndCommandsAndNeverShowsThem(t *testing.T
 		t.Fatalf("a secret as text: %v", err)
 	}
 }
+
+func TestVaultSaveCommandSourceTakesSecretsInItsEnvironmentOnly(t *testing.T) {
+	var commands []string
+	f := &fakeNas{exec: func(command string) map[string]any {
+		commands = append(commands, command)
+		return map[string]any{"exit_code": 0, "output": "  SU-998877\n"}
+	}}
+	kit, task := newTestKit(t, f)
+	call := `{"kind":"login","name":"Basin WorkForce (dev)","folder":"Finance","fields":[
+ {"field":"username","value":"ankur.dev"},
+ {"field":"custom:Super User ID","type":"hidden","command":"python3 imap_pick.py","secrets":[{"name":"Gmail App Password","env":"IMAP_PW"}]},
+ {"field":"password","command":"printenv PW","secrets":[{"item":"AWS","env":"PW"}]}]}`
+	out, err := kit.Call(task, "vault_save", json.RawMessage(call))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{"SU-998877", "s3cr3t", "hunter2", "11"} {
+		if leak != "11" && strings.Contains(out, leak) {
+			t.Fatalf("%q in result %q", leak, out)
+		}
+	}
+	if !strings.Contains(out, "password=stored") || !strings.Contains(out, "custom:Super User ID=stored") || strings.Contains(out, "length") {
+		t.Fatalf("result %q", out)
+	}
+	if len(commands) != 2 || !strings.HasPrefix(commands[0], "export IMAP_PW='s3cr3t'; ( eval ") || !strings.HasSuffix(commands[0], ") 2>/dev/null") || !strings.Contains(commands[1], "export PW='hunter2'; ") {
+		t.Fatalf("commands %q", commands)
+	}
+	for _, r := range f.requests {
+		if r == "POST /fs/write" {
+			t.Fatal("a secret was staged in a file")
+		}
+	}
+}
+
+func TestVaultSaveCommandSourceFailuresShowNothing(t *testing.T) {
+	exit := 1
+	var output any = "boom s3cr3t SU-998877"
+	var code any = exit
+	f := &fakeNas{exec: func(string) map[string]any { return map[string]any{"exit_code": code, "output": output} }}
+	kit, task := newTestKit(t, f)
+	field := func(extra string) json.RawMessage {
+		return json.RawMessage(`{"kind":"login","name":"X","folder":"Finance","fields":[{"field":"password","command":"x","secrets":[{"name":"Gmail App Password","env":"PW"}]` + extra + `}]}`)
+	}
+	if _, err := kit.Call(task, "vault_save", field("")); err == nil || strings.Contains(err.Error(), "s3cr3t") || strings.Contains(err.Error(), "SU-998877") {
+		t.Fatalf("a failing command: %v", err)
+	}
+	code, output = 0, " \n\t"
+	if _, err := kit.Call(task, "vault_save", field("")); err == nil || !strings.Contains(err.Error(), "printed nothing") {
+		t.Fatalf("empty output: %v", err)
+	}
+	if _, err := kit.Call(task, "vault_save", json.RawMessage(`{"kind":"login","name":"X","folder":"Finance","fields":[{"field":"password","value":"literal-pw-1234"}]}`)); err == nil || strings.Contains(err.Error(), "literal-pw-1234") {
+		t.Fatalf("a literal secret: %v", err)
+	}
+	if _, err := kit.Call(task, "vault_save", json.RawMessage(`{"kind":"login","name":"X","folder":"Finance","fields":[{"field":"password","file":"/x","secrets":[{"name":"n","env":"E"}]}]}`)); err == nil {
+		t.Fatal("secrets with a file")
+	}
+}
