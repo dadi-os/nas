@@ -34,8 +34,9 @@ const (
 	// cleared receipt.
 	resultsMaxChars = 120_000
 	keptResultChars = 50_000
-	// pauseNoticeAfter is how long a paused working task may go without input from Ankur
-	// before its agent is told, once, that it is still paused. Nothing resumes it but his hand back.
+	// pauseNoticeAfter is how long a paused task may go without input from Ankur before its
+	// resource is put to sleep, and its agent, if it was working, is told once that it is still
+	// paused. The task stays paused: nothing resumes it but his hand back.
 	pauseNoticeAfter = 30 * time.Minute
 	// promptLimitTokens is the ceiling of one model request: Anthropic prices a whole request
 	// at 5x once its prompt passes 100k tokens. When a request would pass promptLimitTokens -
@@ -145,12 +146,14 @@ type Task struct {
 	// loopDone is closed when the helper loop started with the task's last move to working
 	// ends; resuming is set while a hand back waits for that loop to end; pausedFrom is the
 	// status the task had when Ankur took it (working, idle or asking); pauseNoticed is set
-	// once its agent has been told it is still paused. All four are guarded by the runner's
-	// lock and are not saved.
+	// once its agent has been told it is still paused; parked is set once the sweep has put its
+	// resource to sleep while it stays paused. All five are guarded by the runner's lock and are
+	// not saved.
 	loopDone     chan struct{}
 	resuming     bool
 	pausedFrom   Status
 	pauseNoticed bool
+	parked       bool
 }
 
 // startLoop marks t working with a new loop about to run on it. Callers hold the runner's lock.
@@ -653,6 +656,7 @@ func (r *Runner) Drive(kind, resource string) bool {
 	}
 	t.pausedFrom = t.Status
 	t.pauseNoticed = false
+	t.parked = false
 	t.Status = StatusPaused
 	r.mu.Unlock()
 	if err := r.save(t); err != nil {
@@ -675,6 +679,7 @@ func (r *Runner) Pause(kind, id string) (View, error) {
 	case StatusWorking, StatusIdle, StatusAsking:
 		t.pausedFrom = t.Status
 		t.pauseNoticed = false
+		t.parked = false
 		t.Status = StatusPaused
 		t.LastActivity = time.Now().UTC()
 		r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "ankur took over"})
@@ -737,6 +742,11 @@ func (r *Runner) handBackNow(kit Kit, t *Task, note string) (View, error) {
 		return r.view(kit, t), nil
 	}
 	t.resuming = false
+	r.mu.Unlock()
+	if err := r.wakeParked(kit, t); err != nil {
+		return View{}, err
+	}
+	r.mu.Lock()
 	r.handBack(kit, t, note)
 	r.mu.Unlock()
 	if err := r.save(t); err != nil {
@@ -744,6 +754,23 @@ func (r *Runner) handBackNow(kit Kit, t *Task, note string) (View, error) {
 	}
 	go r.run(kit, t)
 	return r.view(kit, t), nil
+}
+
+// wakeParked starts the resource of t if the sweep put it to sleep while paused.
+func (r *Runner) wakeParked(kit Kit, t *Task) error {
+	r.mu.Lock()
+	parked := t.parked
+	r.mu.Unlock()
+	if !parked {
+		return nil
+	}
+	if err := r.wake(kit, t); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	t.parked = false
+	r.mu.Unlock()
+	return nil
 }
 
 // handBackIdle hands back a task that was idle or asking when Ankur took it. Its helper has no
@@ -757,6 +784,11 @@ func (r *Runner) handBackIdle(kit Kit, t *Task, note string) (View, error) {
 		return r.view(kit, t), nil
 	}
 	if len(t.Pending) > 0 {
+		r.mu.Unlock()
+		if err := r.wakeParked(kit, t); err != nil {
+			return View{}, err
+		}
+		r.mu.Lock()
 		r.handBack(kit, t, note)
 		r.mu.Unlock()
 		if err := r.save(t); err != nil {
@@ -766,6 +798,9 @@ func (r *Runner) handBackIdle(kit Kit, t *Task, note string) (View, error) {
 		return r.view(kit, t), nil
 	}
 	t.Status = t.pausedFrom
+	if t.parked {
+		t.Status, t.parked = StatusAsleep, false
+	}
 	t.LastActivity = time.Now().UTC()
 	r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "resume"})
 	if note = strings.TrimSpace(note); note != "" {
@@ -1008,6 +1043,7 @@ func (r *Runner) Sweep(now time.Time) {
 			}
 		case status == StatusPaused && idle > pauseNoticeAfter:
 			r.noticePaused(t, idle)
+			r.parkPaused(kit, t)
 		case (status == StatusIdle || status == StatusAsking) && idle > kit.IdleSleep():
 			if err := r.sleep(kit, t, "idle"); err != nil {
 				slog.Error("helper sleep failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
@@ -1035,6 +1071,34 @@ func (r *Runner) noticePaused(t *Task, idle time.Duration) {
 		slog.Error("helper save failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
 	}
 	r.publish(report)
+}
+
+// parkPaused puts the resource of t, still paused, to sleep once, so an abandoned takeover does
+// not hold it for ever. The hand back wakes it, and the helper looks at the work again before it
+// acts, as after any takeover. A working loop that has not ended its step keeps its resource.
+func (r *Runner) parkPaused(kit Kit, t *Task) {
+	r.mu.Lock()
+	done := t.loopDone
+	if t.Status != StatusPaused || t.parked {
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
+	if t.pausedFrom == StatusWorking {
+		select {
+		case <-done:
+		default:
+			return
+		}
+	}
+	if err := kit.Sleep(t); err != nil {
+		slog.Error("helper sleep failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
+		return
+	}
+	r.mu.Lock()
+	t.parked = true
+	r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "paused idle"})
+	r.mu.Unlock()
 }
 
 // RunSweeper sweeps every sweepInterval until stop is closed.

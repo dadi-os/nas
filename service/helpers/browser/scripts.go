@@ -324,6 +324,35 @@ const setValueFn = `function(value) {
 // as filled, never by value.
 const markSecretFn = `function() { this.setAttribute("data-dadi-secret", "1"); }`
 
+// maskSecretsScript is evaluated in each frame before a screenshot: it hides the text of every
+// field marked as holding a vault value (a show-password toggle or a plain text input would
+// otherwise draw it) and returns the text the frame shows, with the values of its other fields,
+// so the caller can tell a vault value drawn anywhere else.
+const maskSecretsScript = `() => {
+  ` + jsLib + `
+  const parts = [document.body ? document.body.innerText : ""];
+  for (const el of deepEls(document)) {
+    if (el.hasAttribute("data-dadi-secret")) {
+      el.__dadiMask = el.style.getPropertyValue("-webkit-text-security");
+      el.style.setProperty("-webkit-text-security", "disc");
+    } else if ((el.tagName === "INPUT" && el.type !== "password") || el.tagName === "TEXTAREA") {
+      parts.push(el.value || "");
+    }
+  }
+  return parts.join("\n");
+}`
+
+// unmaskSecretsScript undoes maskSecretsScript in a frame.
+const unmaskSecretsScript = `() => {
+  ` + jsLib + `
+  for (const el of deepEls(document)) {
+    if (el.__dadiMask === undefined) continue;
+    if (el.__dadiMask) el.style.setProperty("-webkit-text-security", el.__dadiMask);
+    else el.style.removeProperty("-webkit-text-security");
+    delete el.__dadiMask;
+  }
+}`
+
 // vaultFieldsScript is evaluated in each frame as (vaultFieldsScript)(start, scope): the visible
 // text, email, tel, password and select controls (inside the element with ref scope, when
 // given) with their ref, autocomplete token and the words that name them.

@@ -36,6 +36,9 @@ type fakeKit struct {
 	wakeGate chan struct{}
 }
 
+func (k *fakeKit) sleepCount() int { k.mu.Lock(); defer k.mu.Unlock(); return k.sleeps }
+func (k *fakeKit) wakeCount() int  { k.mu.Lock(); defer k.mu.Unlock(); return k.wakes }
+
 func (k *fakeKit) Kind() string    { return "terminal" }
 func (k *fakeKit) Charter() string { return "charter" }
 func (k *fakeKit) Tools() []ToolSpec {
@@ -868,9 +871,13 @@ func TestPausedWorkingTaskTellsItsAgentOnceAndNothingResumesIt(t *testing.T) {
 	if rep.State != "needs_input" || rep.AgentID != "agent-a" || !strings.Contains(rep.Text, "paused") {
 		t.Fatalf("notice %+v", rep)
 	}
-	r.Sweep(time.Now().Add(2 * pauseNoticeAfter))
-	if got, _ := r.Get("terminal", view.ID); got.Status != StatusPaused || len(dwar.requests) != 1 {
-		t.Fatalf("after the notice: %s, %d requests", got.Status, len(dwar.requests))
+	for deadline := time.Now().Add(2 * time.Second); kit.sleepCount() == 0 && time.Now().Before(deadline); {
+		r.Sweep(time.Now().Add(2 * pauseNoticeAfter))
+		time.Sleep(10 * time.Millisecond)
+	}
+	r.Sweep(time.Now().Add(3 * pauseNoticeAfter))
+	if got, _ := r.Get("terminal", view.ID); got.Status != StatusPaused || len(dwar.requests) != 1 || kit.sleepCount() != 1 {
+		t.Fatalf("after the notice: %s, %d requests, %d sleeps (the resource sleeps once, the task stays paused)", got.Status, len(dwar.requests), kit.sleepCount())
 	}
 	select {
 	case again := <-reports:
@@ -883,6 +890,32 @@ func TestPausedWorkingTaskTellsItsAgentOnceAndNothingResumesIt(t *testing.T) {
 	go func() { dwar.hold <- struct{}{} }()
 	if rep := waitReport(t, reports); rep.Text != "after the hand back" {
 		t.Fatalf("report %+v", rep)
+	}
+	if kit.wakeCount() != 2 {
+		t.Fatalf("the hand back did not wake the slept resource: %d wakes", kit.wakeCount())
+	}
+}
+
+func TestPausedIdleTaskSleepsItsResourceAndAsleepWhenHandedBack(t *testing.T) {
+	kit := &fakeKit{}
+	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "done"})}}}
+	r, reports, _ := newTestRunner(t, kit, dwar)
+	view, err := r.Start("terminal", "agent-a", "job", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitReport(t, reports)
+	waitStatus(t, r, "terminal", view.ID, StatusIdle)
+	r.Drive("terminal", "t1")
+	r.Sweep(time.Now().Add(pauseNoticeAfter + time.Minute))
+	if got, _ := r.Get("terminal", view.ID); got.Status != StatusPaused || kit.sleepCount() != 1 {
+		t.Fatalf("abandoned takeover: %s, %d sleeps", got.Status, kit.sleepCount())
+	}
+	if got, err := r.Resume("terminal", view.ID, ""); err != nil || got.Status != StatusAsleep {
+		t.Fatalf("hand back of a slept idle task: %+v, %v", got, err)
+	}
+	if kit.wakeCount() != 1 {
+		t.Fatalf("a hand back with nothing to do woke the resource: %d wakes", kit.wakeCount())
 	}
 }
 

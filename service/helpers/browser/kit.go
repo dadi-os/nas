@@ -41,6 +41,9 @@ const (
 	// callTimeout bounds one tool call; downloadCallTimeout bounds the download tool, which waits for a file.
 	callTimeout         = 90 * time.Second
 	downloadCallTimeout = 10 * time.Minute
+	// maxScreenshotBytes is the most a screenshot's PNG may weigh to reach the model; Dwar refuses a
+	// picture over 10 MiB, which would fail every later request of the task.
+	maxScreenshotBytes = 8 << 20
 	// failuresAfter is how many failed calls in a row on one site make a failures fact; the fact
 	// lists the latest failuresAfter errors, each cut to failureChars.
 	failuresAfter = 3
@@ -767,7 +770,7 @@ func (k *Kit) dispatchOnce(ctx context.Context, t *helpers.Task, s *session, nam
 	case "extract":
 		return k.extract(ctx, s, tab, in)
 	case "screenshot":
-		out, img, err := k.screenshot(ctx, t, tab, in)
+		out, img, err := k.screenshot(ctx, t, s, tab, in)
 		s.shot = img
 		return out, err
 	case "navigate":
@@ -951,8 +954,15 @@ func (k *Kit) extract(ctx context.Context, s *session, tab *Tab, in input) (stri
 }
 
 // screenshot saves a PNG and returns it with its path, so the model sees the page itself.
-func (k *Kit) screenshot(ctx context.Context, t *helpers.Task, tab *Tab, in input) (string, *helpers.Image, error) {
+func (k *Kit) screenshot(ctx context.Context, t *helpers.Task, s *session, tab *Tab, in input) (string, *helpers.Image, error) {
 	params := map[string]any{"format": "png"}
+	if len(s.secrets) > 0 {
+		restore, err := tab.maskSecrets(ctx, s.secrets)
+		if err != nil {
+			return "", nil, err
+		}
+		defer restore()
+	}
 	if in.Scope != "" {
 		el, err := tab.resolve(ctx, in.Scope)
 		if err != nil {
@@ -985,7 +995,39 @@ func (k *Kit) screenshot(ctx context.Context, t *helpers.Task, tab *Tab, in inpu
 	if err := k.writeFile(path, png); err != nil {
 		return "", nil, err
 	}
+	if len(png) > maxScreenshotBytes {
+		return fmt.Sprintf("screenshot saved to %s but not shown: it is %d MiB, over what the model reads; take it again with a smaller scope", path, len(png)>>20), nil, nil
+	}
 	return "screenshot saved to " + path, &helpers.Image{MediaType: "image/png", Data: shot.Data}, nil
+}
+
+// maskSecrets hides the vault values the page's marked fields hold, for a screenshot, and
+// returns what puts them back. It fails, with the page as it was, when a value is drawn
+// anywhere else (a confirmation line, a field the kit did not mark): the picture would show it.
+func (t *Tab) maskSecrets(ctx context.Context, secrets []string) (restore func(), err error) {
+	frames, err := t.framesInOrder(ctx)
+	if err != nil {
+		return nil, err
+	}
+	restore = func() {
+		for _, f := range frames {
+			if err := t.eval(ctx, f, "("+unmaskSecretsScript+")()", nil); err != nil {
+				slog.Warn("screenshot mask not removed", "task", "browser", "err", err)
+			}
+		}
+	}
+	for _, f := range frames {
+		var shown string
+		if err := t.eval(ctx, f, "("+maskSecretsScript+")()", &shown); err != nil {
+			restore()
+			return nil, err
+		}
+		if vault.Scrub(shown, secrets) != shown {
+			restore()
+			return nil, errors.New("a vault value is shown on the page, so no screenshot was taken; read the page with look, which hides it")
+		}
+	}
+	return restore, nil
 }
 
 // openSites is the sites of the open tabs, sorted.

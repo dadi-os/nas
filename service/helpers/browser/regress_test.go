@@ -639,3 +639,32 @@ document.getElementById('hidden').attachShadow({mode: 'open'}).innerHTML = '<p s
 		t.Fatalf("text holds a hidden shadow node:\n%s", got.Data)
 	}
 }
+
+// TestMaskSecretsHidesMarkedFieldsAndRefusesEchoes covers screenshots after a vault fill: a
+// marked field is drawn as dots while the mask is on and as itself after, and a vault value
+// shown anywhere else refuses the picture.
+func TestMaskSecretsHidesMarkedFieldsAndRefusesEchoes(t *testing.T) {
+	b, _ := newBrowser(t)
+	ctx := testCtx(t)
+	srv := serve(t, map[string]string{"/": `<input id="n" data-dadi-secret="1" value="4111111111111111"><p id="echo"></p>`})
+	tab := openPage(t, ctx, b, srv.URL)
+	secrets := []string{"4111111111111111"}
+	restore, err := tab.maskSecrets(ctx, secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := jsIn(t, ctx, tab, "", `getComputedStyle(document.getElementById("n")).webkitTextSecurity`); got != "disc" {
+		t.Fatalf("masked field: text security %v", got)
+	}
+	restore()
+	if got := jsIn(t, ctx, tab, "", `getComputedStyle(document.getElementById("n")).webkitTextSecurity`); got != "none" {
+		t.Fatalf("restored field: text security %v", got)
+	}
+	jsIn(t, ctx, tab, "", `document.getElementById("echo").textContent = "card 4111111111111111"`)
+	if _, err := tab.maskSecrets(ctx, secrets); err == nil {
+		t.Fatal("a vault value on the page did not refuse the screenshot")
+	}
+	if got := jsIn(t, ctx, tab, "", `document.getElementById("n").style.webkitTextSecurity`); got != "" {
+		t.Fatalf("refusal left the mask on: %v", got)
+	}
+}
