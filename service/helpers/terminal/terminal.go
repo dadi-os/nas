@@ -263,7 +263,7 @@ func (k *Kit) Tools() []helpers.ToolSpec {
 			"site": str("A login's address, such as https://amazon.com"), "generate": map[string]any{"type": "boolean", "description": "Have Chaavi make the login's password"}, "length": map[string]any{"type": "integer"},
 			"fields": map[string]any{"type": "array", "description": "Fields to store", "items": obj([]string{"field"}, map[string]any{
 				"field": str("username, password, totp, number, code, address1, passportNumber, ..., notes or custom:<name>"), "type": str("A custom field's text or hidden (hidden when read from a file or command)"), "value": str("A plain value; never for a secret"), "file": str("Absolute path of a file holding just the value"), "command": str("Shell command that prints just the value on stdout; its stderr is discarded"),
-				"secrets": map[string]any{"type": "array", "description": "Chaavi values put in this command's environment only, as for secret (name or item and field, and env), such as an app password for an IMAP script", "items": obj([]string{"env"}, map[string]any{"name": str("A Secure Note's name"), "item": str("A Chaavi item's name or id"), "field": str("Which field of the item"), "env": str("Environment variable")})},
+				"secrets": map[string]any{"type": "array", "description": "Chaavi values put in this command's environment only, as for secret (name or item and field, and env), such as an API token for a script", "items": obj([]string{"env"}, map[string]any{"name": str("A Secure Note's name"), "item": str("A Chaavi item's name or id"), "field": str("Which field of the item"), "env": str("Environment variable")})},
 			})},
 			"remove": map[string]any{"type": "array", "items": str("custom:<name> to delete"), "description": "Custom fields to delete"},
 		})},

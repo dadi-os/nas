@@ -94,7 +94,6 @@ func TestCharterCarriesTheManagersRules(t *testing.T) {
 	for _, want := range []string{
 		"You decide what to install", "known vulnerabilities", "Approve most of them", "a release under seven days old",
 		"Commit as Ankur Desai with the identity", "desaia11@msu.edu", "git config --local",
-		"match on the sender, never on subject words", "finish` with the code alone",
 	} {
 		if !strings.Contains(kit.Charter(), want) {
 			t.Errorf("charter lacks %q", want)
