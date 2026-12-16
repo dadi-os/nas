@@ -1,0 +1,598 @@
+package web
+
+import (
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+)
+
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *fakeClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
+
+type recordingSink struct {
+	mu      sync.Mutex
+	changed []int64
+	events  []any
+}
+
+func (s *recordingSink) TreeChanged(rev int64, _ time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.changed = append(s.changed, rev)
+}
+
+func (s *recordingSink) Publish(e any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events = append(s.events, e)
+}
+
+func (s *recordingSink) tabStates() []TabStateEvent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []TabStateEvent
+	for _, e := range s.events {
+		if ev, ok := e.(TabStateEvent); ok {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+type failingProfiles struct {
+	Profiles
+	failRemove bool
+}
+
+func (f failingProfiles) Remove(id string) error {
+	if f.failRemove {
+		return errors.New("disk on fire")
+	}
+	return f.Profiles.Remove(id)
+}
+
+type harness struct {
+	*Store
+	dir   string
+	clock *fakeClock
+	sink  *recordingSink
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	return openHarness(t, t.TempDir(), &fakeClock{t: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)})
+}
+
+func openHarness(t *testing.T, dir string, clock *fakeClock) *harness {
+	t.Helper()
+	sink := &recordingSink{}
+	s, err := Open(Options{Dir: dir, Profiles: NewDirProfiles(filepath.Join(dir, "profiles")), Sink: sink, Now: clock.now,
+		TabStateInterval: 30 * time.Millisecond, FlushDelay: 20 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &harness{Store: s, dir: dir, clock: clock, sink: sink}
+}
+
+func (h *harness) workspace(t *testing.T, name string, group *string) Workspace {
+	t.Helper()
+	created, err := h.CreateWorkspace(WorkspaceCreate{Name: name, GroupID: group})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return created.Workspace
+}
+
+func (h *harness) tab(t *testing.T, ws, url string) Tab {
+	t.Helper()
+	tab, err := h.CreateTab(ws, TabCreate{URL: url})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tab
+}
+
+func (h *harness) profileExists(id string) bool {
+	_, err := os.Stat(filepath.Join(h.dir, "profiles", id))
+	return err == nil
+}
+
+func tabIDs(tree Tree, ws string, pinned bool) []string {
+	var ids []string
+	for _, tab := range tree.Tabs {
+		if tab.WorkspaceID == ws && tab.Pinned == pinned {
+			ids = append(ids, tab.ID)
+		}
+	}
+	return ids
+}
+
+func equalIDs(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func wantCode(t *testing.T, err error, status int, code string) {
+	t.Helper()
+	var e Error
+	if !errors.As(err, &e) || e.Status != status || e.Code != code {
+		t.Fatalf("got %v, want %d %s", err, status, code)
+	}
+}
+
+func TestGroupsAndWorkspacesStayTwoLevelsAndOrdered(t *testing.T) {
+	h := newHarness(t)
+	school, _ := h.CreateGroup(GroupCreate{Name: "School"})
+	agents, _ := h.CreateGroup(GroupCreate{Name: "Agents"})
+	if _, err := h.UpdateGroup(agents.ID, GroupPatch{Order: ptr(0)}); err != nil {
+		t.Fatal(err)
+	}
+	tree := h.Tree()
+	if tree.Groups[0].ID != agents.ID || tree.Groups[1].ID != school.ID || tree.Groups[0].Order != 0 || tree.Groups[1].Order != 1 {
+		t.Fatalf("groups %+v", tree.Groups)
+	}
+	a := h.workspace(t, "a", &school.ID)
+	b := h.workspace(t, "b", &school.ID)
+	top := h.workspace(t, "top", nil)
+	if a.Order != 0 || b.Order != 1 || top.Order != 0 || top.GroupID != nil {
+		t.Fatalf("orders a=%d b=%d top=%d", a.Order, b.Order, top.Order)
+	}
+	moved, err := h.UpdateWorkspace(top.ID, WorkspacePatch{GroupID: NullableString{Set: true, Value: &school.ID}, Order: ptr(0)})
+	if err != nil || moved.Order != 0 || *moved.GroupID != school.ID {
+		t.Fatalf("move: %+v %v", moved, err)
+	}
+	tree = h.Tree()
+	if tree.Workspaces[0].ID != top.ID || tree.Workspaces[1].ID != a.ID || tree.Workspaces[2].ID != b.ID {
+		t.Fatalf("workspaces %+v", tree.Workspaces)
+	}
+	out, err := h.UpdateWorkspace(b.ID, WorkspacePatch{GroupID: NullableString{Set: true}})
+	if err != nil || out.GroupID != nil || out.Order != 0 {
+		t.Fatalf("to top level: %+v %v", out, err)
+	}
+	_, err = h.UpdateWorkspace(a.ID, WorkspacePatch{GroupID: NullableString{Set: true, Value: ptr("g-deadbeef")}})
+	wantCode(t, err, 404, CodeNotFound)
+	_, err = h.UpdateGroup(school.ID, GroupPatch{Order: ptr(5)})
+	wantCode(t, err, 400, CodeInvalidRequest)
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func TestPinAndUnpinOrdering(t *testing.T) {
+	h := newHarness(t)
+	ws := h.workspace(t, "w", nil)
+	a, b, c := h.tab(t, ws.ID, "https://a.example"), h.tab(t, ws.ID, "https://b.example"), h.tab(t, ws.ID, "https://c.example")
+	for _, id := range []string{c.ID, a.ID} {
+		if _, err := h.PatchTab(id, TabPatch{Pinned: ptr(true)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tree := h.Tree()
+	if got := tabIDs(tree, ws.ID, true); !equalIDs(got, []string{c.ID, a.ID}) {
+		t.Fatalf("pinned %v, want c then a", got)
+	}
+	if got := tabIDs(tree, ws.ID, false); !equalIDs(got, []string{b.ID}) {
+		t.Fatalf("unpinned %v", got)
+	}
+	if tree.Tabs[0].Pinned != true || tree.Tabs[2].Pinned != false {
+		t.Fatal("pinned tabs must sort first")
+	}
+	if tree.Tabs[0].ExpiresAt != nil || tree.Tabs[2].ExpiresAt == nil {
+		t.Fatal("pinned tabs have no expires_at, unpinned ones do")
+	}
+
+	h.clock.advance(10 * time.Hour)
+	patched, err := h.PatchTab(c.ID, TabPatch{Pinned: ptr(false)})
+	if err != nil || patched.Reopened {
+		t.Fatalf("unpin: %+v %v", patched, err)
+	}
+	if !patched.Tab.LastActiveAt.Equal(h.clock.now()) {
+		t.Fatal("unpinning must restart the 36 hours")
+	}
+	if got := tabIDs(h.Tree(), ws.ID, false); !equalIDs(got, []string{c.ID, b.ID}) {
+		t.Fatalf("unpinned %v, want c first", got)
+	}
+
+	if _, err := h.PatchTab(b.ID, TabPatch{After: ptr("")}); err != nil {
+		t.Fatal(err)
+	}
+	if got := tabIDs(h.Tree(), ws.ID, false); !equalIDs(got, []string{b.ID, c.ID}) {
+		t.Fatalf("after reorder %v", got)
+	}
+	_, err = h.PatchTab(b.ID, TabPatch{After: ptr(a.ID)})
+	wantCode(t, err, 400, CodeInvalidRequest)
+	_, err = h.PatchTab(b.ID, TabPatch{After: ptr(b.ID)})
+	wantCode(t, err, 400, CodeInvalidRequest)
+	_, err = h.PatchTab(b.ID, TabPatch{})
+	wantCode(t, err, 400, CodeInvalidRequest)
+}
+
+func TestNoOpPatchDoesNotBumpRev(t *testing.T) {
+	h := newHarness(t)
+	ws := h.workspace(t, "w", nil)
+	tab := h.tab(t, ws.ID, "https://a.example")
+	rev := h.Tree().Rev
+	if _, err := h.PatchTab(tab.ID, TabPatch{Pinned: ptr(false), WorkspaceID: &ws.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if h.Tree().Rev != rev {
+		t.Fatal("a patch that changes nothing must not commit")
+	}
+}
+
+func TestMovingATabReopensItUnderANewID(t *testing.T) {
+	h := newHarness(t)
+	one, two := h.workspace(t, "one", nil), h.workspace(t, "two", nil)
+	keep := h.tab(t, one.ID, "https://keep.example")
+	moving := h.tab(t, one.ID, "https://moving.example")
+	if _, err := h.PatchTab(moving.ID, TabPatch{Pinned: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.SetAttached(moving.ID, []Attachment{{Task: "task/browser/1", Status: "idle"}}); err != nil {
+		t.Fatal(err)
+	}
+	h.clock.advance(time.Hour)
+	patched, err := h.PatchTab(moving.ID, TabPatch{WorkspaceID: &two.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !patched.Reopened || patched.PreviousID != moving.ID || patched.Tab.ID == moving.ID || patched.Tab.WorkspaceID != two.ID {
+		t.Fatalf("patched %+v", patched)
+	}
+	if !patched.Tab.Pinned || patched.Tab.URL != moving.URL || len(patched.Tab.Attached) != 0 || patched.Tab.SnapshotVersion != 0 {
+		t.Fatalf("reopened tab %+v", patched.Tab)
+	}
+	tree := h.Tree()
+	if len(tree.Tabs) != 2 {
+		t.Fatalf("tabs %+v", tree.Tabs)
+	}
+	if _, err := h.Tab(moving.ID); err == nil {
+		t.Fatal("old tab id must be gone")
+	}
+	if got := tabIDs(tree, one.ID, false); !equalIDs(got, []string{keep.ID}) || tree.Tabs[0].Order != 0 {
+		t.Fatalf("source tabs %v", got)
+	}
+	_, err = h.PatchTab(keep.ID, TabPatch{WorkspaceID: ptr("w-deadbeef")})
+	wantCode(t, err, 404, CodeNotFound)
+}
+
+func TestDeleteWorkspaceRemovesTabsAndProfile(t *testing.T) {
+	h := newHarness(t)
+	ws, other := h.workspace(t, "w", nil), h.workspace(t, "other", nil)
+	h.tab(t, ws.ID, "https://a.example")
+	h.tab(t, other.ID, "https://b.example")
+	if !h.profileExists(ws.ID) || !h.profileExists(other.ID) {
+		t.Fatal("creating a workspace must allocate its profile folder")
+	}
+	cookies := filepath.Join(h.dir, "profiles", ws.ID, "Cookies")
+	if err := os.WriteFile(cookies, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.DeleteWorkspace(ws.ID); err != nil {
+		t.Fatal(err)
+	}
+	if h.profileExists(ws.ID) || !h.profileExists(other.ID) {
+		t.Fatal("deleting a workspace removes its profile folder and only that one")
+	}
+	tree := h.Tree()
+	if len(tree.Workspaces) != 1 || len(tree.Tabs) != 1 || tree.Tabs[0].WorkspaceID != other.ID {
+		t.Fatalf("tree %+v", tree)
+	}
+	wantCode(t, h.DeleteWorkspace(ws.ID), 404, CodeNotFound)
+}
+
+func TestDeleteGroupDeletesEveryWorkspaceInIt(t *testing.T) {
+	h := newHarness(t)
+	g, _ := h.CreateGroup(GroupCreate{Name: "Agents"})
+	other, _ := h.CreateGroup(GroupCreate{Name: "School"})
+	a, b := h.workspace(t, "a", &g.ID), h.workspace(t, "b", &g.ID)
+	keep := h.workspace(t, "keep", &other.ID)
+	h.tab(t, a.ID, "https://a.example")
+	h.tab(t, keep.ID, "https://k.example")
+	if err := h.DeleteGroup(g.ID); err != nil {
+		t.Fatal(err)
+	}
+	if h.profileExists(a.ID) || h.profileExists(b.ID) || !h.profileExists(keep.ID) {
+		t.Fatal("group delete must remove every member's profile folder and no other")
+	}
+	tree := h.Tree()
+	if len(tree.Groups) != 1 || tree.Groups[0].ID != other.ID || len(tree.Workspaces) != 1 || len(tree.Tabs) != 1 {
+		t.Fatalf("tree %+v", tree)
+	}
+}
+
+func TestDeleteStopsWhenAProfileCannotBeRemoved(t *testing.T) {
+	dir := t.TempDir()
+	sink := &recordingSink{}
+	profiles := failingProfiles{Profiles: NewDirProfiles(filepath.Join(dir, "profiles"))}
+	clock := &fakeClock{t: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)}
+	s, err := Open(Options{Dir: dir, Profiles: profiles, Sink: sink, Now: clock.now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, _ := s.CreateWorkspace(WorkspaceCreate{Name: "w", URL: "https://a.example"})
+	rev := s.Tree().Rev
+	profiles.failRemove = true
+	s.profiles = profiles
+	wantCode(t, s.DeleteWorkspace(created.Workspace.ID), 500, CodeInternal)
+	tree := s.Tree()
+	if tree.Rev != rev || len(tree.Workspaces) != 1 || len(tree.Tabs) != 1 {
+		t.Fatalf("a failed delete must change nothing: %+v", tree)
+	}
+}
+
+func TestWorkspaceStaysWhenItsLastTabGoes(t *testing.T) {
+	h := newHarness(t)
+	ws := h.workspace(t, "w", nil)
+	tab := h.tab(t, ws.ID, "https://a.example")
+	if err := h.DeleteTab(tab.ID); err != nil {
+		t.Fatal(err)
+	}
+	tree := h.Tree()
+	if len(tree.Workspaces) != 1 || len(tree.Tabs) != 0 || !h.profileExists(ws.ID) {
+		t.Fatalf("an empty workspace stays: %+v", tree)
+	}
+}
+
+func TestExpiryRemovesOnlyIdleUnpinnedTabs(t *testing.T) {
+	h := newHarness(t)
+	ws := h.workspace(t, "w", nil)
+	old, pinned, held, fresh := h.tab(t, ws.ID, "https://old.example"), h.tab(t, ws.ID, "https://pinned.example"),
+		h.tab(t, ws.ID, "https://held.example"), h.tab(t, ws.ID, "https://fresh.example")
+	h.PatchTab(pinned.ID, TabPatch{Pinned: ptr(true)})
+	h.SetAttached(held.ID, []Attachment{{Task: "task/browser/2", Status: "paused"}})
+	h.clock.advance(35 * time.Hour)
+	if err := h.UpdateTab(fresh.ID, TabUpdate{Activity: true}); err != nil {
+		t.Fatal(err)
+	}
+	if gone, err := h.Sweep(); err != nil || len(gone) != 0 {
+		t.Fatalf("nothing is 36 hours idle yet: %v %v", gone, err)
+	}
+	h.clock.advance(2 * time.Hour)
+	rev := h.Tree().Rev
+	gone, err := h.Sweep()
+	if err != nil || !equalIDs(gone, []string{old.ID}) {
+		t.Fatalf("swept %v %v, want only the idle unpinned tab", gone, err)
+	}
+	tree := h.Tree()
+	if tree.Rev != rev+1 || len(tree.Tabs) != 3 || len(tree.Workspaces) != 1 {
+		t.Fatalf("tree after sweep %+v", tree)
+	}
+	h.clock.advance(100 * time.Hour)
+	if err := h.SetAttached(held.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	gone, _ = h.Sweep()
+	if len(gone) != 2 {
+		t.Fatalf("swept %v, want the released and the fresh tab", gone)
+	}
+	tree = h.Tree()
+	if len(tree.Tabs) != 1 || tree.Tabs[0].ID != pinned.ID || len(tree.Workspaces) != 1 {
+		t.Fatalf("a pinned tab and the workspace must survive: %+v", tree)
+	}
+}
+
+func TestRevOnlyIncreasesAndOnlyStructureBumpsIt(t *testing.T) {
+	h := newHarness(t)
+	last := h.Tree().Rev
+	step := func(what string, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		if rev := h.Tree().Rev; rev != last+1 {
+			t.Fatalf("%s: rev %d, want %d", what, rev, last+1)
+		}
+		last++
+	}
+	g, err := h.CreateGroup(GroupCreate{Name: "g"})
+	step("create group", err)
+	ws, err := h.CreateWorkspace(WorkspaceCreate{Name: "w", GroupID: &g.ID, URL: "https://a.example"})
+	step("create workspace", err)
+	_, err = h.PatchTab(ws.Tab.ID, TabPatch{Pinned: ptr(true)})
+	step("pin", err)
+	step("rename", func() error { _, err := h.UpdateGroup(g.ID, GroupPatch{Name: ptr("renamed")}); return err }())
+	if err := h.UpdateTab(ws.Tab.ID, TabUpdate{Loading: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if h.Tree().Rev != last {
+		t.Fatal("tab state changes must not bump rev")
+	}
+	if _, err := h.CreateGroup(GroupCreate{Name: ""}); err == nil || h.Tree().Rev != last {
+		t.Fatal("a rejected change must not bump rev")
+	}
+	step("delete", h.DeleteTab(ws.Tab.ID))
+	h.mu.Lock()
+	published := append([]int64{}, h.sink.changed...)
+	h.mu.Unlock()
+	for i := 1; i < len(published); i++ {
+		if published[i] != published[i-1]+1 {
+			t.Fatalf("published revs %v", published)
+		}
+	}
+}
+
+func TestPersistenceRoundTripKeepsRevAndTabs(t *testing.T) {
+	dir := t.TempDir()
+	clock := &fakeClock{t: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)}
+	h := openHarness(t, dir, clock)
+	g, _ := h.CreateGroup(GroupCreate{Name: "School"})
+	ws := h.workspace(t, "Math", &g.ID)
+	tab := h.tab(t, ws.ID, "https://a.example")
+	live := TabLive
+	if err := h.UpdateTab(tab.ID, TabUpdate{State: &live, Loading: ptr(true), Title: ptr("A")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want := h.Tree()
+
+	again := openHarness(t, dir, clock)
+	got := again.Tree()
+	if got.Rev != want.Rev || len(got.Groups) != 1 || len(got.Workspaces) != 1 || len(got.Tabs) != 1 {
+		t.Fatalf("reloaded %+v, want %+v", got, want)
+	}
+	if got.Tabs[0].State != TabFrozen || got.Tabs[0].Loading || got.Tabs[0].Title != "A" {
+		t.Fatalf("a tab that was live when Nas stopped loads frozen: %+v", got.Tabs[0])
+	}
+	if _, err := again.CreateGroup(GroupCreate{Name: "next"}); err != nil || again.Tree().Rev != want.Rev+1 {
+		t.Fatalf("rev must continue after a restart: %v", err)
+	}
+}
+
+func TestDebouncedStateWriteReachesDisk(t *testing.T) {
+	dir := t.TempDir()
+	clock := &fakeClock{t: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)}
+	h := openHarness(t, dir, clock)
+	ws := h.workspace(t, "w", nil)
+	tab := h.tab(t, ws.ID, "https://a.example")
+	if err := h.UpdateTab(tab.ID, TabUpdate{Title: ptr("later")}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		tree, err := readTree(filepath.Join(dir, "tree.json"))
+		if err == nil && tree.Tabs[0].Title == "later" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("tab title never reached tree.json")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestDamagedTreeFileIsRejected(t *testing.T) {
+	good := `{"schema":1,"rev":3,"groups":[{"id":"g-00000001","name":"G","order":0}],` +
+		`"workspaces":[{"id":"w-00000001","group_id":"g-00000001","name":"W","order":0,"created_at":"2026-12-16T12:00:00Z"}],"tabs":[]}`
+	cases := map[string]string{
+		"not json":           `{"schema":1,"rev":`,
+		"wrong schema":       `{"schema":2,"rev":0,"groups":[],"workspaces":[],"tabs":[]}`,
+		"unknown field":      `{"schema":1,"rev":0,"groups":[],"workspaces":[],"tabs":[],"extra":1}`,
+		"dangling group":     `{"schema":1,"rev":0,"groups":[],"workspaces":[{"id":"w-00000001","group_id":"g-00000009","name":"W","order":0,"created_at":"2026-12-16T12:00:00Z"}],"tabs":[]}`,
+		"dangling workspace": `{"schema":1,"rev":0,"groups":[],"workspaces":[],"tabs":[{"id":"t-00000001","workspace_id":"w-00000009","state":"frozen","created_by":"user"}]}`,
+		"duplicate order":    `{"schema":1,"rev":0,"groups":[{"id":"g-00000001","name":"A","order":0},{"id":"g-00000002","name":"B","order":0}],"workspaces":[],"tabs":[]}`,
+		"path in id":         `{"schema":1,"rev":0,"groups":[],"workspaces":[{"id":"w-../../etc","name":"W","order":0,"created_at":"2026-12-16T12:00:00Z"}],"tabs":[]}`,
+		"empty name":         `{"schema":1,"rev":0,"groups":[{"id":"g-00000001","name":" ","order":0}],"workspaces":[],"tabs":[]}`,
+		"bad tab state":      good[:len(good)-len(`"tabs":[]}`)] + `"tabs":[{"id":"t-00000001","workspace_id":"w-00000001","state":"asleep","created_by":"user"}]}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "tree.json"), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			clock := &fakeClock{t: time.Now()}
+			_, err := Open(Options{Dir: dir, Profiles: NewDirProfiles(filepath.Join(dir, "profiles")), Sink: &recordingSink{}, Now: clock.now})
+			if err == nil {
+				t.Fatal("Open accepted a damaged tree file")
+			}
+		})
+	}
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "tree.json"), []byte(good), 0o600)
+	clock := &fakeClock{t: time.Now()}
+	if _, err := Open(Options{Dir: dir, Profiles: NewDirProfiles(filepath.Join(dir, "profiles")), Sink: &recordingSink{}, Now: clock.now}); err != nil {
+		t.Fatalf("the control file must load: %v", err)
+	}
+}
+
+func TestOpenRequiresItsInputs(t *testing.T) {
+	if _, err := Open(Options{Dir: t.TempDir()}); err == nil {
+		t.Fatal("Open must refuse missing profiles, sink and clock")
+	}
+}
+
+func TestFailedWriteLeavesTheTreeAsItWas(t *testing.T) {
+	h := newHarness(t)
+	ws := h.workspace(t, "w", nil)
+	rev := h.Tree().Rev
+	if err := os.Chmod(h.dir, 0o500); err != nil {
+		t.Skip("cannot make the directory read-only")
+	}
+	defer os.Chmod(h.dir, 0o700)
+	if f, err := os.CreateTemp(h.dir, "probe"); err == nil {
+		f.Close()
+		t.Skip("directory permissions are not enforced here")
+	}
+	_, err := h.CreateTab(ws.ID, TabCreate{URL: "https://a.example"})
+	wantCode(t, err, http.StatusInternalServerError, CodeInternal)
+	if tree := h.Tree(); tree.Rev != rev || len(tree.Tabs) != 0 {
+		t.Fatalf("tree changed despite the failed write: %+v", tree)
+	}
+}
+
+func TestTabStateEventsAreThrottledAndCarryRev(t *testing.T) {
+	h := newHarness(t)
+	ws := h.workspace(t, "w", nil)
+	tab := h.tab(t, ws.ID, "https://a.example")
+	for i, title := range []string{"one", "two", "three"} {
+		if err := h.UpdateTab(tab.ID, TabUpdate{Title: ptr(title), Loading: ptr(i < 2)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := h.sink.tabStates(); len(got) != 1 || got[0].Title != "one" || got[0].Rev != h.Tree().Rev {
+		t.Fatalf("first state goes out at once with the tree rev: %+v", got)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for len(h.sink.tabStates()) < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("the trailing state never came")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	got := h.sink.tabStates()
+	if len(got) != 2 || got[1].Title != "three" || got[1].Loading {
+		t.Fatalf("the latest state wins: %+v", got)
+	}
+}
+
+func TestTabStateRevGapTellsAClientItMissedAChange(t *testing.T) {
+	h := newHarness(t)
+	ws := h.workspace(t, "w", nil)
+	tab := h.tab(t, ws.ID, "https://a.example")
+	clientRev := h.Tree().Rev
+	h.workspace(t, "created while the client was away", nil)
+	if err := h.UpdateTab(tab.ID, TabUpdate{Title: ptr("x")}); err != nil {
+		t.Fatal(err)
+	}
+	ev := h.sink.tabStates()[0]
+	if ev.Rev <= clientRev {
+		t.Fatalf("tab_state rev %d must exceed the client's %d so it refetches", ev.Rev, clientRev)
+	}
+	if h.Tree().Rev != ev.Rev {
+		t.Fatalf("the refetched tree is at %d, the event said %d", h.Tree().Rev, ev.Rev)
+	}
+}
+
+func TestUpdateTabValidates(t *testing.T) {
+	h := newHarness(t)
+	bad := TabState("asleep")
+	wantCode(t, h.UpdateTab("t-00000000", TabUpdate{State: &bad}), 400, CodeInvalidRequest)
+	wantCode(t, h.UpdateTab("t-00000000", TabUpdate{}), 404, CodeNotFound)
+}

@@ -1,0 +1,986 @@
+package web
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// TabLifetime is how long an unpinned tab lives after its last activity.
+const TabLifetime = 36 * time.Hour
+
+const (
+	maxNameRunes = 80
+	maxURLBytes  = 2048
+	flushDelay   = 500 * time.Millisecond
+)
+
+// Error is a failure with the HTTP status and stable code it is reported as.
+type Error struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+// Error returns the message.
+func (e Error) Error() string { return e.Message }
+
+func invalid(format string, args ...any) error {
+	return Error{400, CodeInvalidRequest, fmt.Sprintf(format, args...)}
+}
+
+func missing(kind, id string) error {
+	return Error{404, CodeNotFound, fmt.Sprintf("%s %s not found", kind, id)}
+}
+
+func internal(format string, args ...any) error {
+	return Error{500, CodeInternal, fmt.Sprintf(format, args...)}
+}
+
+// Sink receives what the store publishes. Implementations must not block.
+type Sink interface {
+	// TreeChanged reports a structural commit; the sink may coalesce.
+	TreeChanged(rev int64, at time.Time)
+	// Publish sends one event (a TabStateEvent and the like) to subscribers.
+	Publish(event any)
+}
+
+// Options configures Open. Every field but the two intervals is required.
+type Options struct {
+	// Dir is $DADI_STATE_DIR/web: tree.json and profiles/ live in it.
+	Dir      string
+	Profiles Profiles
+	Sink     Sink
+	Now      func() time.Time
+	// TabStateInterval and FlushDelay default to 250 ms and 500 ms.
+	TabStateInterval time.Duration
+	FlushDelay       time.Duration
+}
+
+// Store is the tree of groups, workspaces and tabs. One mutex guards every rule; each
+// structural change is applied to a copy, written to disk, and only then becomes visible, so a
+// failed write leaves the tree as it was.
+type Store struct {
+	mu       sync.Mutex
+	path     string
+	profiles Profiles
+	sink     Sink
+	now      func() time.Time
+	tree     Tree
+	throttle *tabThrottle
+	flushIn  time.Duration
+	dirty    *time.Timer
+}
+
+// Open loads the tree under o.Dir, creating it when absent. A tree file that is damaged or
+// breaks a rule is an error (logged web_tree_invalid): the store never starts on a guess.
+func Open(o Options) (*Store, error) {
+	if o.Dir == "" || o.Profiles == nil || o.Sink == nil || o.Now == nil {
+		return nil, errors.New("web store needs a directory, profiles, a sink and a clock")
+	}
+	if err := os.MkdirAll(o.Dir, 0o700); err != nil {
+		return nil, fmt.Errorf("create %s: %w", o.Dir, err)
+	}
+	path := filepath.Join(o.Dir, "tree.json")
+	tree, err := readTree(path)
+	if err != nil {
+		slog.Error("web tree invalid", "code", LogTreeInvalid, "err", err)
+		return nil, err
+	}
+	for i := range tree.Tabs {
+		tab := &tree.Tabs[i]
+		if tab.State == TabLive || tab.State == TabWaking {
+			tab.State, tab.Loading = TabFrozen, false
+		}
+		if tab.Attached == nil {
+			tab.Attached = []Attachment{}
+		}
+	}
+	normalize(&tree)
+	interval := o.TabStateInterval
+	if interval == 0 {
+		interval = tabStateInterval
+	}
+	s := &Store{path: path, profiles: o.Profiles, sink: o.Sink, now: o.Now, tree: tree, flushIn: o.FlushDelay}
+	if s.flushIn == 0 {
+		s.flushIn = flushDelay
+	}
+	s.throttle = newTabThrottle(interval, func(ev TabStateEvent) { o.Sink.Publish(ev) })
+	slog.Info("web tree loaded", "code", LogTreeLoaded, "rev", tree.Rev,
+		"groups", len(tree.Groups), "workspaces", len(tree.Workspaces), "tabs", len(tree.Tabs))
+	return s, nil
+}
+
+// Close writes any state change not yet on disk.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dirty == nil {
+		return nil
+	}
+	s.dirty.Stop()
+	s.dirty = nil
+	return writeTree(s.path, s.tree)
+}
+
+func newID(prefix string, taken func(string) bool) string {
+	for {
+		b := make([]byte, 4)
+		if _, err := rand.Read(b); err != nil {
+			panic(err)
+		}
+		id := prefix + "-" + hex.EncodeToString(b)
+		if !taken(id) {
+			return id
+		}
+	}
+}
+
+func (t *Tree) hasID(id string) bool {
+	for _, g := range t.Groups {
+		if g.ID == id {
+			return true
+		}
+	}
+	for _, w := range t.Workspaces {
+		if w.ID == id {
+			return true
+		}
+	}
+	for _, tab := range t.Tabs {
+		if tab.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *Tree) group(id string) *Group {
+	for i := range t.Groups {
+		if t.Groups[i].ID == id {
+			return &t.Groups[i]
+		}
+	}
+	return nil
+}
+
+func (t *Tree) workspace(id string) *Workspace {
+	for i := range t.Workspaces {
+		if t.Workspaces[i].ID == id {
+			return &t.Workspaces[i]
+		}
+	}
+	return nil
+}
+
+func (t *Tree) tab(id string) *Tab {
+	for i := range t.Tabs {
+		if t.Tabs[i].ID == id {
+			return &t.Tabs[i]
+		}
+	}
+	return nil
+}
+
+func (t Tree) clone() Tree {
+	c := Tree{Rev: t.Rev,
+		Groups:     append([]Group{}, t.Groups...),
+		Workspaces: append([]Workspace{}, t.Workspaces...),
+		Tabs:       append([]Tab{}, t.Tabs...)}
+	for i := range c.Tabs {
+		c.Tabs[i].Attached = append([]Attachment{}, c.Tabs[i].Attached...)
+	}
+	return c
+}
+
+func sameGroup(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// siblingGroups, siblingWorkspaces and siblingTabs return the ordered set one item sits in,
+// leaving out the item named skip.
+func (t *Tree) siblingGroups(skip string) []*Group {
+	var out []*Group
+	for i := range t.Groups {
+		if t.Groups[i].ID != skip {
+			out = append(out, &t.Groups[i])
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Order < out[j].Order })
+	return out
+}
+
+func (t *Tree) siblingWorkspaces(group *string, skip string) []*Workspace {
+	var out []*Workspace
+	for i := range t.Workspaces {
+		if w := &t.Workspaces[i]; w.ID != skip && sameGroup(w.GroupID, group) {
+			out = append(out, w)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Order < out[j].Order })
+	return out
+}
+
+func (t *Tree) siblingTabs(workspace string, pinned bool, skip string) []*Tab {
+	var out []*Tab
+	for i := range t.Tabs {
+		if tab := &t.Tabs[i]; tab.ID != skip && tab.WorkspaceID == workspace && tab.Pinned == pinned {
+			out = append(out, tab)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Order < out[j].Order })
+	return out
+}
+
+// insertAt numbers item and its siblings so item sits at index (clamped to the end).
+func insertAt[T any](siblings []*T, item *T, index int, setOrder func(*T, int)) {
+	if index > len(siblings) {
+		index = len(siblings)
+	}
+	n := 0
+	for i, s := range siblings {
+		if i == index {
+			setOrder(item, n)
+			n++
+		}
+		setOrder(s, n)
+		n++
+	}
+	if index >= len(siblings) {
+		setOrder(item, n)
+	}
+}
+
+func setGroupOrder(g *Group, n int)         { g.Order = n }
+func setWorkspaceOrder(w *Workspace, n int) { w.Order = n }
+func setTabOrder(t *Tab, n int)             { t.Order = n }
+
+// normalize renumbers every sibling set 0..n-1 in its current order.
+func normalize(t *Tree) {
+	for i, g := range t.siblingGroups("") {
+		g.Order = i
+	}
+	seen := map[string]bool{}
+	var tops bool
+	for _, w := range t.Workspaces {
+		if w.GroupID == nil {
+			tops = true
+		} else if !seen[*w.GroupID] {
+			seen[*w.GroupID] = true
+			for i, s := range t.siblingWorkspaces(w.GroupID, "") {
+				s.Order = i
+			}
+		}
+	}
+	if tops {
+		for i, s := range t.siblingWorkspaces(nil, "") {
+			s.Order = i
+		}
+	}
+	for _, w := range t.Workspaces {
+		for _, pinned := range []bool{true, false} {
+			for i, s := range t.siblingTabs(w.ID, pinned, "") {
+				s.Order = i
+			}
+		}
+	}
+}
+
+// view returns the tree in contract order with expires_at filled in.
+func (s *Store) view(t Tree) Tree {
+	out := t.clone()
+	groupPos := map[string]int{}
+	for i, g := range t.siblingGroups("") {
+		groupPos[g.ID] = i
+	}
+	sort.SliceStable(out.Groups, func(i, j int) bool { return out.Groups[i].Order < out.Groups[j].Order })
+	key := func(w Workspace) int {
+		if w.GroupID == nil {
+			return -1
+		}
+		return groupPos[*w.GroupID]
+	}
+	sort.SliceStable(out.Workspaces, func(i, j int) bool {
+		a, b := out.Workspaces[i], out.Workspaces[j]
+		if key(a) != key(b) {
+			return key(a) < key(b)
+		}
+		return a.Order < b.Order
+	})
+	wsPos := map[string]int{}
+	for i, w := range out.Workspaces {
+		wsPos[w.ID] = i
+	}
+	sort.SliceStable(out.Tabs, func(i, j int) bool {
+		a, b := out.Tabs[i], out.Tabs[j]
+		if a.WorkspaceID != b.WorkspaceID {
+			return wsPos[a.WorkspaceID] < wsPos[b.WorkspaceID]
+		}
+		if a.Pinned != b.Pinned {
+			return a.Pinned
+		}
+		return a.Order < b.Order
+	})
+	for i := range out.Tabs {
+		out.Tabs[i] = exposeTab(out.Tabs[i])
+	}
+	return out
+}
+
+func exposeTab(t Tab) Tab {
+	t.ExpiresAt = nil
+	if !t.Pinned {
+		at := t.LastActiveAt.Add(TabLifetime)
+		t.ExpiresAt = &at
+	}
+	return t
+}
+
+// Tree returns the whole tree.
+func (s *Store) Tree() Tree {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.view(s.tree)
+}
+
+// commit applies fn to a copy of the tree, bumps rev, writes the file and publishes. When fn or
+// the write fails nothing changes.
+func (s *Store) commit(fn func(t *Tree) error) error {
+	next := s.tree.clone()
+	if err := fn(&next); err != nil {
+		return err
+	}
+	normalize(&next)
+	next.Rev++
+	if err := writeTree(s.path, next); err != nil {
+		slog.Error("write web tree failed", "code", LogTreeWriteFailed, "err", err)
+		return internal("write tree: %v", err)
+	}
+	s.tree = next
+	if s.dirty != nil {
+		s.dirty.Stop()
+		s.dirty = nil
+	}
+	s.sink.TreeChanged(next.Rev, s.now())
+	return nil
+}
+
+func cleanName(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if n := len([]rune(name)); n < 1 || n > maxNameRunes {
+		return "", invalid("name must be 1 to %d characters", maxNameRunes)
+	}
+	return name, nil
+}
+
+func cleanURL(raw string) (string, error) {
+	if len(raw) > maxURLBytes {
+		return "", invalid("url is longer than %d bytes", maxURLBytes)
+	}
+	if raw == "about:blank" {
+		return raw, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", invalid("url must be an http or https address")
+	}
+	return raw, nil
+}
+
+// CreateGroup adds a group after the existing ones.
+func (s *Store) CreateGroup(req GroupCreate) (Group, error) {
+	name, err := cleanName(req.Name)
+	if err != nil {
+		return Group{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var g Group
+	err = s.commit(func(t *Tree) error {
+		g = Group{ID: newID("g", t.hasID), Name: name, Order: len(t.Groups)}
+		t.Groups = append(t.Groups, g)
+		return nil
+	})
+	return g, err
+}
+
+// UpdateGroup renames or reorders a group.
+func (s *Store) UpdateGroup(id string, req GroupPatch) (Group, error) {
+	if req.Name == nil && req.Order == nil {
+		return Group{}, invalid("nothing to change")
+	}
+	var name string
+	if req.Name != nil {
+		var err error
+		if name, err = cleanName(*req.Name); err != nil {
+			return Group{}, err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := s.commit(func(t *Tree) error {
+		g := t.group(id)
+		if g == nil {
+			return missing("group", id)
+		}
+		if req.Name != nil {
+			g.Name = name
+		}
+		if req.Order != nil {
+			sibs := t.siblingGroups(id)
+			if *req.Order < 0 || *req.Order > len(sibs) {
+				return invalid("order must be between 0 and %d", len(sibs))
+			}
+			insertAt(sibs, g, *req.Order, setGroupOrder)
+		}
+		return nil
+	})
+	if err != nil {
+		return Group{}, err
+	}
+	return *s.tree.group(id), nil
+}
+
+// DeleteGroup deletes every workspace in the group, with its tabs and profile folder, and the
+// group itself.
+func (s *Store) DeleteGroup(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var gone []string
+	err := s.commit(func(t *Tree) error {
+		if t.group(id) == nil {
+			return missing("group", id)
+		}
+		for _, w := range t.Workspaces {
+			if w.GroupID != nil && *w.GroupID == id {
+				gone = append(gone, w.ID)
+			}
+		}
+		if err := s.removeWorkspaces(t, gone); err != nil {
+			return err
+		}
+		groups := t.Groups[:0]
+		for _, g := range t.Groups {
+			if g.ID != id {
+				groups = append(groups, g)
+			}
+		}
+		t.Groups = groups
+		return nil
+	})
+	if err == nil {
+		slog.Info("web group deleted", "code", LogGroupDeleted, "group", id, "workspaces", len(gone))
+	}
+	return err
+}
+
+// removeWorkspaces deletes the profile folders, tabs and records of the named workspaces from t.
+// A folder that cannot be removed stops everything before the tree changes; deleting again
+// retries it.
+func (s *Store) removeWorkspaces(t *Tree, ids []string) error {
+	drop := map[string]bool{}
+	for _, id := range ids {
+		if err := s.profiles.Remove(id); err != nil {
+			return internal("remove profile of workspace %s: %v", id, err)
+		}
+		drop[id] = true
+	}
+	workspaces := t.Workspaces[:0]
+	for _, w := range t.Workspaces {
+		if !drop[w.ID] {
+			workspaces = append(workspaces, w)
+		}
+	}
+	t.Workspaces = workspaces
+	tabs := t.Tabs[:0]
+	for _, tab := range t.Tabs {
+		if drop[tab.WorkspaceID] {
+			s.throttle.forget(tab.ID)
+		} else {
+			tabs = append(tabs, tab)
+		}
+	}
+	t.Tabs = tabs
+	return nil
+}
+
+func (t *Tree) requireGroup(id *string) error {
+	if id != nil && t.group(*id) == nil {
+		return missing("group", *id)
+	}
+	return nil
+}
+
+// CreateWorkspace allocates a profile folder and adds a workspace last in its group, with a
+// first tab when a URL is given.
+func (s *Store) CreateWorkspace(req WorkspaceCreate) (WorkspaceCreated, error) {
+	name, err := cleanName(req.Name)
+	if err != nil {
+		return WorkspaceCreated{}, err
+	}
+	if req.URL != "" {
+		if _, err := cleanURL(req.URL); err != nil {
+			return WorkspaceCreated{}, err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out WorkspaceCreated
+	var allocated string
+	err = s.commit(func(t *Tree) error {
+		if err := t.requireGroup(req.GroupID); err != nil {
+			return err
+		}
+		now := s.now().UTC()
+		w := Workspace{ID: newID("w", t.hasID), GroupID: req.GroupID, Name: name, CreatedAt: now,
+			Order: len(t.siblingWorkspaces(req.GroupID, ""))}
+		if err := s.profiles.Allocate(w.ID); err != nil {
+			return internal("allocate profile for workspace %s: %v", w.ID, err)
+		}
+		allocated = w.ID
+		t.Workspaces = append(t.Workspaces, w)
+		out.Workspace = w
+		if req.URL != "" {
+			tab := s.newTab(t, w.ID, req.URL, false, now)
+			t.Tabs = append(t.Tabs, tab)
+			out.Tab = &tab
+		}
+		return nil
+	})
+	if err != nil {
+		if allocated != "" {
+			if rmErr := s.profiles.Remove(allocated); rmErr != nil {
+				slog.Error("remove profile of workspace that was not saved failed", "code", CodeInternal, "workspace", allocated, "err", rmErr)
+			}
+		}
+		return WorkspaceCreated{}, err
+	}
+	if out.Tab != nil {
+		tab := exposeTab(*out.Tab)
+		out.Tab = &tab
+	}
+	return out, nil
+}
+
+// newTab builds a tab, last in its pinned partition of workspace.
+func (s *Store) newTab(t *Tree, workspace, rawURL string, pinned bool, now time.Time) Tab {
+	return Tab{ID: newID("t", t.hasID), WorkspaceID: workspace, Order: len(t.siblingTabs(workspace, pinned, "")),
+		Pinned: pinned, State: TabFrozen, URL: rawURL, CreatedBy: "user", CreatedAt: now, LastActiveAt: now,
+		Attached: []Attachment{}}
+}
+
+// UpdateWorkspace renames, regroups or reorders a workspace.
+func (s *Store) UpdateWorkspace(id string, req WorkspacePatch) (Workspace, error) {
+	if req.Name == nil && !req.GroupID.Set && req.Order == nil {
+		return Workspace{}, invalid("nothing to change")
+	}
+	var name string
+	if req.Name != nil {
+		var err error
+		if name, err = cleanName(*req.Name); err != nil {
+			return Workspace{}, err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := s.commit(func(t *Tree) error {
+		w := t.workspace(id)
+		if w == nil {
+			return missing("workspace", id)
+		}
+		if req.Name != nil {
+			w.Name = name
+		}
+		group := w.GroupID
+		if req.GroupID.Set {
+			if err := t.requireGroup(req.GroupID.Value); err != nil {
+				return err
+			}
+			group = req.GroupID.Value
+		}
+		if req.GroupID.Set || req.Order != nil {
+			sibs := t.siblingWorkspaces(group, id)
+			index := len(sibs)
+			if req.Order != nil {
+				index = *req.Order
+				if index < 0 || index > len(sibs) {
+					return invalid("order must be between 0 and %d", len(sibs))
+				}
+			} else if sameGroup(group, w.GroupID) {
+				index = w.Order
+			}
+			w.GroupID = group
+			insertAt(sibs, w, index, setWorkspaceOrder)
+		}
+		return nil
+	})
+	if err != nil {
+		return Workspace{}, err
+	}
+	return *s.tree.workspace(id), nil
+}
+
+// DeleteWorkspace deletes the workspace, its tabs, cookies, sign-ins and profile folder.
+func (s *Store) DeleteWorkspace(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := s.commit(func(t *Tree) error {
+		if t.workspace(id) == nil {
+			return missing("workspace", id)
+		}
+		return s.removeWorkspaces(t, []string{id})
+	})
+	if err == nil {
+		slog.Info("web workspace deleted", "code", LogWorkspaceDeleted, "workspace", id)
+	}
+	return err
+}
+
+// place puts tab in its pinned partition: last when after is nil, first when it is "", else
+// after the named sibling.
+func placeTab(t *Tree, tab *Tab, after *string) error {
+	sibs := t.siblingTabs(tab.WorkspaceID, tab.Pinned, tab.ID)
+	index := len(sibs)
+	if after != nil {
+		index = 0
+		if *after != "" {
+			index = -1
+			for i, s := range sibs {
+				if s.ID == *after {
+					index = i + 1
+				}
+			}
+			if index < 0 {
+				return invalid("after %s is not a %s tab of the same workspace", *after, pinnedWord(tab.Pinned))
+			}
+		}
+	}
+	insertAt(sibs, tab, index, setTabOrder)
+	return nil
+}
+
+func pinnedWord(p bool) string {
+	if p {
+		return "pinned"
+	}
+	return "unpinned"
+}
+
+// CreateTab adds a tab, frozen until a browser exists to open it, to a workspace.
+func (s *Store) CreateTab(workspace string, req TabCreate) (Tab, error) {
+	if _, err := cleanURL(req.URL); err != nil {
+		return Tab{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out Tab
+	err := s.commit(func(t *Tree) error {
+		if t.workspace(workspace) == nil {
+			return missing("workspace", workspace)
+		}
+		tab := s.newTab(t, workspace, req.URL, req.Pinned, s.now().UTC())
+		t.Tabs = append(t.Tabs, tab)
+		added := &t.Tabs[len(t.Tabs)-1]
+		if err := placeTab(t, added, req.After); err != nil {
+			return err
+		}
+		out = *added
+		return nil
+	})
+	if err != nil {
+		return Tab{}, err
+	}
+	return exposeTab(*s.tree.tab(out.ID)), nil
+}
+
+// Tab returns one tab and its open prompts.
+func (s *Store) Tab(id string) (TabDetail, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tab := s.tree.tab(id)
+	if tab == nil {
+		return TabDetail{}, missing("tab", id)
+	}
+	out := exposeTab(*tab)
+	out.Attached = append([]Attachment{}, out.Attached...)
+	return TabDetail{Tab: out, Prompts: []Prompt{}}, nil
+}
+
+// PatchTab pins, unpins, reorders or moves a tab. Moving to another workspace reopens the tab
+// there: a new id, signed out, frozen until opened.
+func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
+	if req.Pinned == nil && req.After == nil && req.WorkspaceID == nil {
+		return TabPatched{}, invalid("nothing to change")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out TabPatched
+	var moved bool
+	err := s.commit(func(t *Tree) error {
+		tab := t.tab(id)
+		if tab == nil {
+			return missing("tab", id)
+		}
+		now := s.now().UTC()
+		pinned := tab.Pinned
+		if req.Pinned != nil {
+			pinned = *req.Pinned
+		}
+		if req.WorkspaceID != nil && *req.WorkspaceID != tab.WorkspaceID {
+			if t.workspace(*req.WorkspaceID) == nil {
+				return missing("workspace", *req.WorkspaceID)
+			}
+			reopened := Tab{ID: newID("t", t.hasID), WorkspaceID: *req.WorkspaceID, Pinned: pinned, State: TabFrozen,
+				URL: tab.URL, Title: tab.Title, FaviconURL: tab.FaviconURL, CreatedBy: tab.CreatedBy,
+				CreatedAt: now, LastActiveAt: now, Attached: []Attachment{}}
+			kept := t.Tabs[:0]
+			for _, other := range t.Tabs {
+				if other.ID != id {
+					kept = append(kept, other)
+				}
+			}
+			t.Tabs = append(kept, reopened)
+			added := &t.Tabs[len(t.Tabs)-1]
+			if err := placeTab(t, added, req.After); err != nil {
+				return err
+			}
+			out = TabPatched{Tab: *added, Reopened: true, PreviousID: id}
+			moved = true
+			return nil
+		}
+		if pinned == tab.Pinned && req.After == nil {
+			out = TabPatched{Tab: *tab}
+			return errNoChange
+		}
+		after := req.After
+		if pinned != tab.Pinned {
+			tab.Pinned = pinned
+			if !pinned {
+				tab.LastActiveAt = now
+				if after == nil {
+					empty := ""
+					after = &empty
+				}
+			}
+		}
+		if err := placeTab(t, tab, after); err != nil {
+			return err
+		}
+		out = TabPatched{Tab: *tab}
+		return nil
+	})
+	if errors.Is(err, errNoChange) {
+		out.Tab = exposeTab(out.Tab)
+		return out, nil
+	}
+	if err != nil {
+		return TabPatched{}, err
+	}
+	if moved {
+		s.throttle.forget(id)
+	}
+	out.Tab = exposeTab(*s.tree.tab(out.Tab.ID))
+	return out, nil
+}
+
+var errNoChange = errors.New("no change")
+
+// DeleteTab closes a tab. Its workspace stays, empty or not.
+func (s *Store) DeleteTab(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := s.commit(func(t *Tree) error {
+		if t.tab(id) == nil {
+			return missing("tab", id)
+		}
+		kept := t.Tabs[:0]
+		for _, tab := range t.Tabs {
+			if tab.ID != id {
+				kept = append(kept, tab)
+			}
+		}
+		t.Tabs = kept
+		return nil
+	})
+	if err == nil {
+		s.throttle.forget(id)
+	}
+	return err
+}
+
+// SetAttached records which helper tasks hold a tab.
+func (s *Store) SetAttached(id string, attached []Attachment) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.commit(func(t *Tree) error {
+		tab := t.tab(id)
+		if tab == nil {
+			return missing("tab", id)
+		}
+		tab.Attached = append([]Attachment{}, attached...)
+		return nil
+	})
+}
+
+// TabUpdate changes the volatile fields of a tab; nil fields are left alone. Activity moves the
+// tab's last-activity clock, which is its expiry clock.
+type TabUpdate struct {
+	State           *TabState
+	Loading         *bool
+	URL             *string
+	Title           *string
+	FaviconURL      *string
+	SnapshotVersion *int
+	CanBack         *bool
+	CanForward      *bool
+	CrashReason     *string
+	Activity        bool
+}
+
+// UpdateTab applies u, publishes a tab_state event and schedules the file write. It does not
+// change rev: only structure does.
+func (s *Store) UpdateTab(id string, u TabUpdate) error {
+	if u.State != nil {
+		switch *u.State {
+		case TabLive, TabFrozen, TabWaking, TabCrashed:
+		default:
+			return invalid("unknown tab state %q", *u.State)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tab := s.tree.tab(id)
+	if tab == nil {
+		return missing("tab", id)
+	}
+	if u.State != nil {
+		tab.State = *u.State
+		if tab.State != TabCrashed {
+			tab.CrashReason = ""
+		}
+	}
+	if u.CrashReason != nil {
+		tab.CrashReason = *u.CrashReason
+	}
+	if u.Loading != nil {
+		tab.Loading = *u.Loading
+	}
+	if u.URL != nil {
+		tab.URL = *u.URL
+	}
+	if u.Title != nil {
+		tab.Title = *u.Title
+	}
+	if u.FaviconURL != nil {
+		tab.FaviconURL = *u.FaviconURL
+	}
+	if u.SnapshotVersion != nil {
+		tab.SnapshotVersion = *u.SnapshotVersion
+	}
+	if u.CanBack != nil {
+		tab.CanBack = *u.CanBack
+	}
+	if u.CanForward != nil {
+		tab.CanForward = *u.CanForward
+	}
+	if u.Activity {
+		tab.LastActiveAt = s.now().UTC()
+	}
+	t := exposeTab(*tab)
+	s.throttle.send(TabStateEvent{Type: EventTabState, Tab: t.ID, Rev: s.tree.Rev, State: t.State, URL: t.URL,
+		Title: t.Title, Loading: t.Loading, CanBack: t.CanBack, CanForward: t.CanForward, FaviconURL: t.FaviconURL,
+		SnapshotVersion: t.SnapshotVersion, CrashReason: t.CrashReason, ExpiresAt: t.ExpiresAt})
+	if s.dirty == nil {
+		s.dirty = time.AfterFunc(s.flushIn, s.flush)
+	}
+	return nil
+}
+
+func (s *Store) flush() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dirty == nil {
+		return
+	}
+	s.dirty = nil
+	if err := writeTree(s.path, s.tree); err != nil {
+		slog.Error("write web tree failed", "code", LogTreeWriteFailed, "err", err)
+	}
+}
+
+// holdsTab reports whether a working or paused helper task holds the tab.
+func holdsTab(t Tab) bool {
+	for _, a := range t.Attached {
+		if a.Status == "working" || a.Status == "paused" {
+			return true
+		}
+	}
+	return false
+}
+
+// Sweep deletes the unpinned tabs idle for TabLifetime, in one commit, and returns their ids. A
+// pinned tab, a tab a working or paused task holds, and every workspace stay.
+func (s *Store) Sweep() ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	var gone []string
+	for _, tab := range s.tree.Tabs {
+		if !tab.Pinned && !holdsTab(tab) && now.Sub(tab.LastActiveAt) > TabLifetime {
+			gone = append(gone, tab.ID)
+		}
+	}
+	if len(gone) == 0 {
+		return nil, nil
+	}
+	drop := map[string]bool{}
+	for _, id := range gone {
+		drop[id] = true
+	}
+	err := s.commit(func(t *Tree) error {
+		kept := t.Tabs[:0]
+		for _, tab := range t.Tabs {
+			if !drop[tab.ID] {
+				kept = append(kept, tab)
+			}
+		}
+		t.Tabs = kept
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range gone {
+		s.throttle.forget(id)
+		slog.Info("web tab expired", "code", LogTabExpired, "tab", id)
+	}
+	return gone, nil
+}
+
+// RunSweeper calls Sweep every interval until stop closes.
+func (s *Store) RunSweeper(stop <-chan struct{}, every time.Duration) {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			if _, err := s.Sweep(); err != nil {
+				slog.Error("web tab sweep failed", "code", CodeInternal, "err", err)
+			}
+		}
+	}
+}
