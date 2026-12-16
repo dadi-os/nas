@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/dadi-os/nas/service/helpers"
+	"github.com/dadi-os/nas/service/web"
 )
 
 // changesHeartbeat is how often an idle GET /events stream writes a comment so proxies and
@@ -27,10 +28,13 @@ type changeBus struct {
 	mu      sync.Mutex
 	subs    map[chan struct{}]struct{}
 	reports map[chan []byte]struct{}
+	web     map[chan struct{}]struct{}
+	webRev  int64
+	webAt   time.Time
 }
 
 func newChangeBus() *changeBus {
-	return &changeBus{subs: map[chan struct{}]struct{}{}, reports: map[chan []byte]struct{}{}}
+	return &changeBus{subs: map[chan struct{}]struct{}{}, reports: map[chan []byte]struct{}{}, web: map[chan struct{}]struct{}{}}
 }
 
 // publishReport sends a helper's report to every subscriber as a helper_report event, and
@@ -44,16 +48,47 @@ func (b *changeBus) publishReport(report helpers.Report) {
 		slog.Error("encode helper report failed", "code", CodeInternal, "err", err)
 		return
 	}
+	b.fanout(raw, "helper_report", "task", report.Task, "seq", report.Seq)
+	b.publish()
+}
+
+// fanout sends a raw event to every subscriber, dropping and logging it for one that is
+// too slow.
+func (b *changeBus) fanout(raw []byte, kind string, attrs ...any) {
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	for ch := range b.reports {
 		select {
 		case ch <- raw:
 		default:
-			slog.Warn("events subscriber too slow; helper report dropped", "task", report.Task, "seq", report.Seq)
+			slog.Warn("events subscriber too slow; event dropped", append([]any{"code", web.LogEventDropped, "event", kind}, attrs...)...)
 		}
 	}
-	b.mu.Unlock()
-	b.publish()
+}
+
+// Publish sends a web event (tab_state, tab_prompt and the like) to every subscriber; a client
+// that misses one reconciles from GET /web/tree.
+func (b *changeBus) Publish(event any) {
+	raw, err := json.Marshal(event)
+	if err != nil {
+		slog.Error("encode web event failed", "code", CodeInternal, "err", err)
+		return
+	}
+	b.fanout(raw, "web")
+}
+
+// TreeChanged signals every subscriber that the web tree reached rev. A subscriber that has
+// not read the last signal gets one web_changed carrying the latest rev.
+func (b *changeBus) TreeChanged(rev int64, at time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.webRev, b.webAt = rev, at
+	for ch := range b.web {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // publish signals every subscriber without blocking.
@@ -68,24 +103,27 @@ func (b *changeBus) publish() {
 	}
 }
 
-func (b *changeBus) subscribe() (chan struct{}, chan []byte, func()) {
+func (b *changeBus) subscribe() (chan struct{}, chan []byte, chan struct{}, func()) {
 	ch := make(chan struct{}, 1)
 	reports := make(chan []byte, changesReportBuffer)
+	webCh := make(chan struct{}, 1)
 	b.mu.Lock()
 	b.subs[ch] = struct{}{}
 	b.reports[reports] = struct{}{}
+	b.web[webCh] = struct{}{}
 	b.mu.Unlock()
-	return ch, reports, func() {
+	return ch, reports, webCh, func() {
 		b.mu.Lock()
 		delete(b.subs, ch)
 		delete(b.reports, reports)
+		delete(b.web, webCh)
 		b.mu.Unlock()
 	}
 }
 
 // handleEvents is GET /events: a Server-Sent Events stream that emits {"type":"changed"}
 // whenever a browser, terminal or task changes (see affectsSessions), and each helper report
-// as {"type":"helper_report", …}.
+// as {"type":"helper_report", …}, plus the web tree's web_changed, tab_state and prompt events.
 func (b *changeBus) handleEvents(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -99,7 +137,7 @@ func (b *changeBus) handleEvents(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprint(w, ": connected\n\n")
 	flusher.Flush()
 
-	signals, reports, unsubscribe := b.subscribe()
+	signals, reports, webSignals, unsubscribe := b.subscribe()
 	defer unsubscribe()
 	heartbeat := time.NewTicker(changesHeartbeat)
 	defer heartbeat.Stop()
@@ -109,6 +147,16 @@ func (b *changeBus) handleEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-signals:
 			fmt.Fprintf(w, "data: {\"type\":\"changed\",\"at\":%q}\n\n", time.Now().UTC().Format(time.RFC3339Nano))
+		case <-webSignals:
+			b.mu.Lock()
+			rev, at := b.webRev, b.webAt
+			b.mu.Unlock()
+			raw, err := json.Marshal(web.WebChangedEvent{Type: web.EventWebChanged, Rev: rev, At: at.UTC()})
+			if err != nil {
+				slog.Error("encode web_changed failed", "code", CodeInternal, "err", err)
+				continue
+			}
+			fmt.Fprintf(w, "data: %s\n\n", raw)
 		case raw := <-reports:
 			fmt.Fprintf(w, "data: %s\n\n", raw)
 		case <-heartbeat.C:

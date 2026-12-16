@@ -1,0 +1,152 @@
+package web
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func testWriteError(w http.ResponseWriter, _ *http.Request, status int, code, message string) {
+	var body ErrorBody
+	body.Error.Type, body.Error.Message = code, message
+	testWriteJSON(w, status, body)
+}
+
+func testWriteJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+type api struct {
+	t   *testing.T
+	mux *http.ServeMux
+	h   *harness
+}
+
+func newAPI(t *testing.T) *api {
+	h := newHarness(t)
+	mux := http.NewServeMux()
+	Register(mux, h.Store, testWriteError, testWriteJSON)
+	return &api{t: t, mux: mux, h: h}
+}
+
+func (a *api) call(method, path, body string, into any) *httptest.ResponseRecorder {
+	a.t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	a.mux.ServeHTTP(rec, req)
+	if into != nil && rec.Code < 300 {
+		if err := json.Unmarshal(rec.Body.Bytes(), into); err != nil {
+			a.t.Fatalf("%s %s: decode %q: %v", method, path, rec.Body.String(), err)
+		}
+	}
+	return rec
+}
+
+func (a *api) expectError(method, path, body string, status int, code string) {
+	a.t.Helper()
+	rec := a.call(method, path, body, nil)
+	var e ErrorBody
+	if rec.Code != status || json.Unmarshal(rec.Body.Bytes(), &e) != nil || e.Error.Type != code || e.Error.Message == "" {
+		a.t.Fatalf("%s %s %s: got %d %s, want %d %s", method, path, body, rec.Code, rec.Body.String(), status, code)
+	}
+}
+
+func TestHandlersWalkTheContract(t *testing.T) {
+	a := newAPI(t)
+	var g Group
+	if rec := a.call("POST", "/web/groups", `{"name":" School "}`, &g); rec.Code != 201 || g.Name != "School" {
+		t.Fatalf("create group: %d %+v", rec.Code, g)
+	}
+	var created WorkspaceCreated
+	body := `{"name":"Math","group_id":"` + g.ID + `","url":"https://school.example/"}`
+	if rec := a.call("POST", "/web/workspaces", body, &created); rec.Code != 201 || created.Tab == nil || created.Tab.State != TabFrozen || created.Tab.ExpiresAt == nil {
+		t.Fatalf("create workspace: %d %+v", rec.Code, created)
+	}
+	var tab Tab
+	if rec := a.call("POST", "/web/workspaces/"+created.Workspace.ID+"/tabs", `{"url":"https://docs.example/","pinned":true,"after":""}`, &tab); rec.Code != 201 || !tab.Pinned || tab.Order != 0 || tab.ExpiresAt != nil {
+		t.Fatalf("create tab: %d %+v", rec.Code, tab)
+	}
+	var detail TabDetail
+	if rec := a.call("GET", "/web/tabs/"+tab.ID, "", &detail); rec.Code != 200 || detail.Prompts == nil || len(detail.Prompts) != 0 {
+		t.Fatalf("get tab: %d %s", rec.Code, rec.Body.String())
+	}
+	var tree Tree
+	a.call("GET", "/web/tree", "", &tree)
+	if len(tree.Groups) != 1 || len(tree.Workspaces) != 1 || len(tree.Tabs) != 2 || tree.Tabs[0].ID != tab.ID {
+		t.Fatalf("tree %+v", tree)
+	}
+
+	var other WorkspaceCreated
+	a.call("POST", "/web/workspaces", `{"name":"Top"}`, &other)
+	var patched TabPatched
+	if rec := a.call("PATCH", "/web/tabs/"+tab.ID, `{"workspace_id":"`+other.Workspace.ID+`"}`, &patched); rec.Code != 200 || !patched.Reopened || patched.PreviousID != tab.ID || patched.Tab.ID == tab.ID {
+		t.Fatalf("move: %d %+v", rec.Code, patched)
+	}
+	var ws Workspace
+	if rec := a.call("PATCH", "/web/workspaces/"+created.Workspace.ID, `{"group_id":null,"name":"Maths"}`, &ws); rec.Code != 200 || ws.GroupID != nil || ws.Name != "Maths" {
+		t.Fatalf("patch workspace: %d %+v", rec.Code, ws)
+	}
+	for _, path := range []string{"/web/tabs/" + patched.Tab.ID, "/web/workspaces/" + created.Workspace.ID, "/web/groups/" + g.ID} {
+		if rec := a.call("DELETE", path, "", nil); rec.Code != 204 {
+			t.Fatalf("DELETE %s: %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestHandlerErrors(t *testing.T) {
+	a := newAPI(t)
+	var g Group
+	a.call("POST", "/web/groups", `{"name":"G"}`, &g)
+	var ws WorkspaceCreated
+	a.call("POST", "/web/workspaces", `{"name":"W","url":"https://a.example"}`, &ws)
+	cases := []struct {
+		method, path, body string
+		status             int
+		code               string
+	}{
+		{"POST", "/web/groups", `{"name":""}`, 400, CodeInvalidRequest},
+		{"POST", "/web/groups", `{"name":"` + strings.Repeat("x", 81) + `"}`, 400, CodeInvalidRequest},
+		{"POST", "/web/groups", `{"name":"x","extra":1}`, 400, CodeInvalidRequest},
+		{"POST", "/web/groups", ``, 400, CodeInvalidRequest},
+		{"POST", "/web/groups", `not json`, 400, CodeInvalidRequest},
+		{"PATCH", "/web/groups/" + g.ID, `{}`, 400, CodeInvalidRequest},
+		{"PATCH", "/web/groups/g-00000000", `{"name":"x"}`, 404, CodeNotFound},
+		{"DELETE", "/web/groups/g-00000000", ``, 404, CodeNotFound},
+		{"POST", "/web/workspaces", `{"name":"x","group_id":"g-00000000"}`, 404, CodeNotFound},
+		{"POST", "/web/workspaces", `{"name":"x","url":"ftp://a"}`, 400, CodeInvalidRequest},
+		{"POST", "/web/workspaces", `{}`, 400, CodeInvalidRequest},
+		{"PATCH", "/web/workspaces/w-00000000", `{"name":"x"}`, 404, CodeNotFound},
+		{"PATCH", "/web/workspaces/" + ws.Workspace.ID, `{"order":3}`, 400, CodeInvalidRequest},
+		{"DELETE", "/web/workspaces/w-00000000", ``, 404, CodeNotFound},
+		{"POST", "/web/workspaces/w-00000000/tabs", `{"url":"https://a.example"}`, 404, CodeNotFound},
+		{"POST", "/web/workspaces/" + ws.Workspace.ID + "/tabs", `{"url":"javascript:alert(1)"}`, 400, CodeInvalidRequest},
+		{"POST", "/web/workspaces/" + ws.Workspace.ID + "/tabs", `{"url":"https://a.example","after":"t-00000000"}`, 400, CodeInvalidRequest},
+		{"GET", "/web/tabs/t-00000000", ``, 404, CodeNotFound},
+		{"PATCH", "/web/tabs/t-00000000", `{"pinned":true}`, 404, CodeNotFound},
+		{"PATCH", "/web/tabs/" + ws.Tab.ID, `{}`, 400, CodeInvalidRequest},
+		{"DELETE", "/web/tabs/t-00000000", ``, 404, CodeNotFound},
+	}
+	rev := a.h.Tree().Rev
+	for _, c := range cases {
+		a.expectError(c.method, c.path, c.body, c.status, c.code)
+	}
+	if a.h.Tree().Rev != rev {
+		t.Fatal("rejected requests must not change the tree")
+	}
+}
+
+func TestAboutBlankIsAllowed(t *testing.T) {
+	a := newAPI(t)
+	var ws WorkspaceCreated
+	a.call("POST", "/web/workspaces", `{"name":"W"}`, &ws)
+	if ws.Tab != nil {
+		t.Fatal("a workspace without a url has no first tab")
+	}
+	if rec := a.call("POST", "/web/workspaces/"+ws.Workspace.ID+"/tabs", `{"url":"about:blank"}`, nil); rec.Code != 201 {
+		t.Fatalf("about:blank: %d", rec.Code)
+	}
+}

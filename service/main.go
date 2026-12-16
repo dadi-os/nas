@@ -23,6 +23,7 @@ import (
 	"github.com/dadi-os/nas/service/helpers/browser"
 	"github.com/dadi-os/nas/service/helpers/sites"
 	"github.com/dadi-os/nas/service/helpers/terminal"
+	"github.com/dadi-os/nas/service/web"
 )
 
 // main loads required config, registers every route and serves the nas API.
@@ -144,6 +145,14 @@ func main() {
 		os.Exit(1)
 	}
 	go runner.RunSweeper(make(chan struct{}))
+	webDir := filepath.Join(state.dir, "web")
+	webStore, err := web.Open(web.Options{Dir: webDir, Profiles: web.NewDirProfiles(filepath.Join(webDir, "profiles")), Sink: changes, Now: time.Now})
+	if err != nil {
+		slog.Error(err.Error(), "code", CodeInternal)
+		os.Exit(1)
+	}
+	go webStore.RunSweeper(make(chan struct{}), time.Minute)
+	web.Register(mux, webStore, writeError, writeJSON)
 	mux.HandleFunc("GET /events", changes.handleEvents)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})

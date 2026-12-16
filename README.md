@@ -24,6 +24,7 @@ nas/
   service/helpers   browser and terminal helpers: runner.go (tasks, loop, sleep and wake, pause and hand back), journal.go (durable activity log),
                     browser/ (CDP client, tools, charter.md, per-agent Chromium folders),
                     terminal/ (tools, charter.md, doctrine/: Ankur's doctrine, the helpers' own copy)
+  service/web       browser tree: workspace groups, workspaces (profiles) and tabs; store, persistence, expiry, /web/* handlers; `testdata/` is the frozen client contract
   logging/          Dev Alloy + Loki configs
   os/               bootc image, host units, `dadi` CLI, prod Alloy, installer
   headscale/        Headscale config templates
@@ -196,6 +197,28 @@ Session names are `t<n>` for positive integers. `POST /terminals` with no `id` p
 ### Change stream
 
 `GET /events` is a Server-Sent Events stream that emits `{ "type": "changed", "at": <iso> }` when a task is started, steered or reports, and before and after every write to a terminal (create, close, `exec`, `keys`), so a client refetches `GET /tasks`, `GET /browsers` and `GET /terminals` instead of polling them; it also carries each helper's report as a `helper_report` event (see Tasks). Browser input publishes nothing, except the first input that pauses a helper (see Takeover). A browser that dies on its own, or a terminal whose working directory changes without an API call, is not announced; a client refetches on reconnect and when its window returns to view. No replay.
+
+`GET /events` also carries the web tree's events, described under Web tree: `web_changed` `{ rev, at }` (coalesced like `changed`), `tab_state`, and later `tab_prompt`, `tab_prompt_closed` and `tab_download`. They share the helper report buffer: a slow subscriber loses events (logged `web_event_dropped`) and reconciles from `GET /web/tree`.
+
+### Web tree
+
+Browsing is organised as workspace groups, which contain workspaces, which contain tabs; there is no deeper nesting. A workspace is a Chromium profile: its own folder at `$DADI_STATE_DIR/web/profiles/<workspace id>/` (cookies, sign-ins), allocated when the workspace is created. All groups and workspaces are alike (any can be renamed, moved or deleted) and nothing is deleted for being empty. Deleting a workspace deletes its tabs and its profile folder; deleting a group does that for every workspace in it. The tree is `$DADI_STATE_DIR/web/tree.json` (schema version, `rev`, written through a temporary file and rename; a file that fails validation stops Nas at start, logged `web_tree_invalid`). One mutex guards every rule; a change that cannot be written leaves the tree as it was. `rev` rises by one per structural commit and across restarts. Tabs are records until Chromium is attached: a new tab is `frozen`, and a tab that was `live` when Nas stopped loads `frozen`. An unpinned tab expires 36 hours after its last activity (swept every minute, skipped while a working or paused task holds it); pinned tabs and workspaces never expire. Moving a tab to another workspace reopens it there under a new id (`reopened: true`), signed out. The wire contract is frozen in `service/web/testdata/` (`contract.md` and JSON fixtures that the tests round-trip); after it, fields may only be added.
+
+| Method | Path | Body | Success | Errors |
+| --- | --- | --- | --- | --- |
+| `GET` | `/web/tree` | — | `{ rev, groups, workspaces, tabs }` | — |
+| `POST` | `/web/groups` | `{ name }` | `201` group | `invalid_request` |
+| `PATCH` | `/web/groups/{id}` | `{ name?, order? }` | group | `invalid_request`, `not_found` |
+| `DELETE` | `/web/groups/{id}` | — | `204`, deletes its workspaces | `not_found`, `internal_error` |
+| `POST` | `/web/workspaces` | `{ name, group_id?, url? }` | `201` `{ workspace, tab? }` | `invalid_request`, `not_found` |
+| `PATCH` | `/web/workspaces/{id}` | `{ name?, group_id? (null = top level), order? }` | workspace | `invalid_request`, `not_found` |
+| `DELETE` | `/web/workspaces/{id}` | — | `204` | `not_found`, `internal_error` |
+| `POST` | `/web/workspaces/{id}/tabs` | `{ url, pinned?, after? }` | `201` tab | `invalid_request`, `not_found` |
+| `GET` | `/web/tabs/{id}` | — | tab and `prompts[]` | `not_found` |
+| `PATCH` | `/web/tabs/{id}` | `{ pinned?, after?, workspace_id? }` | `{ tab, reopened, previous_id? }` | `invalid_request`, `not_found` |
+| `DELETE` | `/web/tabs/{id}` | — | `204` | `not_found` |
+
+Web log codes: `web_tree_loaded`, `web_tree_invalid`, `web_tree_write_failed`, `web_tab_expired`, `web_workspace_deleted`, `web_group_deleted`, `web_event_dropped`. The domain error codes reserved for the later phases (`frozen`, `prompt_closed`, `profile_unavailable`, `encoder_unavailable`, `rtc_failed`) are fixed in `service/web/testdata/errors.json`. The web tree needs no configuration beyond `DADI_STATE_DIR`.
 
 ### Filesystem
 
