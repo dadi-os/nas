@@ -1,0 +1,186 @@
+// Package web is Nas's browser tree: workspace groups, workspaces (each one a Chromium
+// profile) and tabs, their persistence, expiry and HTTP and event contract. Its types are the
+// frozen contract with clients; after the contract commit fields may only be added.
+package web
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// TabState is where a tab is in its life. waking is set only by the server.
+type TabState string
+
+// Tab states. A tab is crashed when it is frozen because its process died or was killed;
+// CrashReason says which.
+const (
+	TabLive    TabState = "live"
+	TabFrozen  TabState = "frozen"
+	TabWaking  TabState = "waking"
+	TabCrashed TabState = "crashed"
+)
+
+// Group holds workspaces. It is flat: groups never contain groups.
+type Group struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Order is the group's zero-based position among all groups.
+	Order int `json:"order"`
+}
+
+// Workspace is a profile: its own Chromium folder, cookies, sign-ins and tabs.
+type Workspace struct {
+	ID string `json:"id"`
+	// GroupID is null for a workspace that sits at the top level.
+	GroupID *string `json:"group_id"`
+	Name    string  `json:"name"`
+	// Order is the zero-based position among the workspaces of the same group (or among the
+	// top-level ones).
+	Order     int       `json:"order"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Attachment says a helper task holds a tab. Status is the task's helper status: working,
+// paused, idle, asking, asleep or stopped.
+type Attachment struct {
+	Task   string `json:"task"`
+	Status string `json:"status"`
+}
+
+// Tab is a page in a workspace. Pinned tabs sort above unpinned ones and never expire.
+type Tab struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+	// Order is the zero-based position among the tabs of the same workspace and pinned flag.
+	Order  int      `json:"order"`
+	Pinned bool     `json:"pinned"`
+	State  TabState `json:"state"`
+	// Loading is true while the page navigates, over any state.
+	Loading    bool   `json:"loading"`
+	URL        string `json:"url"`
+	Title      string `json:"title"`
+	FaviconURL string `json:"favicon_url,omitempty"`
+	// SnapshotVersion is 0 until a snapshot exists and changes whenever it is replaced.
+	SnapshotVersion int  `json:"snapshot_version"`
+	CanBack         bool `json:"can_back"`
+	CanForward      bool `json:"can_forward"`
+	// CrashReason is oom or process_exit while State is crashed.
+	CrashReason string `json:"crash_reason,omitempty"`
+	// CreatedBy is user or agent:<id>.
+	CreatedBy string `json:"created_by"`
+	// OpenedBy is the id of the tab that opened this one as a popup.
+	OpenedBy     string    `json:"opened_by,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	LastActiveAt time.Time `json:"last_active_at"`
+	// ExpiresAt is LastActiveAt plus 36 hours; omitted for a pinned tab.
+	ExpiresAt *time.Time   `json:"expires_at,omitempty"`
+	Attached  []Attachment `json:"attached"`
+}
+
+// Tree is GET /web/tree. Groups are sorted by Order, workspaces by group then Order, tabs by
+// workspace, pinned first, then Order.
+type Tree struct {
+	// Rev increases by one on every committed structural change and never decreases, also
+	// across restarts.
+	Rev        int64       `json:"rev"`
+	Groups     []Group     `json:"groups"`
+	Workspaces []Workspace `json:"workspaces"`
+	Tabs       []Tab       `json:"tabs"`
+}
+
+// TabDetail is GET /web/tabs/{id}: the tab and its open prompts.
+type TabDetail struct {
+	Tab
+	Prompts []Prompt `json:"prompts"`
+}
+
+// GroupCreate is the body of POST /web/groups.
+type GroupCreate struct {
+	Name string `json:"name"`
+}
+
+// GroupPatch is the body of PATCH /web/groups/{id}; absent fields are unchanged. Order is the
+// new zero-based position among the groups.
+type GroupPatch struct {
+	Name  *string `json:"name,omitempty"`
+	Order *int    `json:"order,omitempty"`
+}
+
+// NullableString tells an absent JSON field from an explicit null.
+type NullableString struct {
+	Set   bool
+	Value *string
+}
+
+// UnmarshalJSON records that the field was present.
+func (n *NullableString) UnmarshalJSON(b []byte) error {
+	n.Set = true
+	if string(b) == "null" {
+		n.Value = nil
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	n.Value = &s
+	return nil
+}
+
+// WorkspaceCreate is the body of POST /web/workspaces. Name is required. GroupID null or absent
+// puts the workspace at the top level. URL, when present, opens the workspace's first tab.
+type WorkspaceCreate struct {
+	Name    string  `json:"name"`
+	GroupID *string `json:"group_id,omitempty"`
+	URL     string  `json:"url,omitempty"`
+}
+
+// WorkspaceCreated is the response of POST /web/workspaces; Tab is present when a URL was given.
+type WorkspaceCreated struct {
+	Workspace Workspace `json:"workspace"`
+	Tab       *Tab      `json:"tab,omitempty"`
+}
+
+// WorkspacePatch is the body of PATCH /web/workspaces/{id}; absent fields are unchanged and
+// "group_id": null moves the workspace to the top level. Order is the position in the
+// destination group; when the group changes and Order is absent the workspace goes last.
+type WorkspacePatch struct {
+	Name    *string        `json:"name,omitempty"`
+	GroupID NullableString `json:"group_id"`
+	Order   *int           `json:"order,omitempty"`
+}
+
+// TabCreate is the body of POST /web/workspaces/{id}/tabs. After is the id of the tab to
+// follow within the pinned partition the tab lands in; "" puts it first and absent puts it last.
+type TabCreate struct {
+	URL    string  `json:"url"`
+	Pinned bool    `json:"pinned,omitempty"`
+	After  *string `json:"after,omitempty"`
+}
+
+// TabPatch is the body of PATCH /web/tabs/{id}. Pinned and After change the tab in place. A
+// WorkspaceID other than the tab's own moves it: the tab is reopened in the destination
+// profile under a new id. Pinning places a tab last among the pinned; unpinning places it first
+// among the unpinned and starts its 36 hours afresh.
+type TabPatch struct {
+	Pinned      *bool   `json:"pinned,omitempty"`
+	After       *string `json:"after,omitempty"`
+	WorkspaceID *string `json:"workspace_id,omitempty"`
+}
+
+// TabPatched is the response of PATCH /web/tabs/{id}. Reopened is true when the tab moved to
+// another workspace; Tab then carries a new id, PreviousID the old one, and the tab is signed
+// out of the sites it was signed in to.
+type TabPatched struct {
+	Tab        Tab    `json:"tab"`
+	Reopened   bool   `json:"reopened"`
+	PreviousID string `json:"previous_id,omitempty"`
+}
+
+// ErrorBody is the {error: {type, message}} body of every failed request.
+type ErrorBody struct {
+	Error struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	} `json:"error"`
+}

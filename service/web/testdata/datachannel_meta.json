@@ -1,0 +1,5 @@
+[
+  {"t": "ready"},
+  {"t": "frame", "seq": 31, "ack_seq": 9, "scroll_x": 0, "scroll_y": 240, "scale": 1, "viewport": {"width": 1280, "height": 720, "dpr": 2}, "server_ts": 98765.4},
+  {"t": "cursor", "cursor": "pointer"}
+]

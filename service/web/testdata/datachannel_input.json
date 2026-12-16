@@ -1,0 +1,7 @@
+[
+  {"t": "down", "seq": 7, "ts": 1234.5, "x": 0.5, "y": 0.25, "button": "left", "buttons": 1, "click_count": 1, "delta_x": 0, "delta_y": 0, "modifiers": 0},
+  {"t": "wheel", "seq": 8, "ts": 1240.0, "x": 0.5, "y": 0.25, "button": "none", "buttons": 0, "click_count": 0, "delta_x": 0, "delta_y": 120, "modifiers": 0},
+  {"t": "key_down", "seq": 9, "ts": 1250.0, "key": "a", "code": "KeyA", "key_code": 65, "text": "a", "modifiers": 0},
+  {"t": "text", "seq": 10, "ts": 1260.0, "text": "héllo"},
+  {"t": "viewport", "seq": 11, "ts": 1270.0, "width": 1280, "height": 720, "dpr": 2}
+]

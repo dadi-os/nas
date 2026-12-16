@@ -1,0 +1,12 @@
+{
+  "invalid_request": {"status": 400, "body": {"error": {"type": "invalid_request", "message": "name is required"}}},
+  "not_found": {"status": 404, "body": {"error": {"type": "not_found", "message": "workspace w-99999999 not found"}}},
+  "conflict": {"status": 409, "body": {"error": {"type": "conflict", "message": "the tab has no history to go back to"}}},
+  "busy": {"status": 409, "body": {"error": {"type": "busy", "message": "no memory to wake another workspace"}}},
+  "internal_error": {"status": 500, "body": {"error": {"type": "internal_error", "message": "write tree: no space left on device"}}},
+  "frozen": {"status": 409, "body": {"error": {"type": "frozen", "message": "tab t-a0000003 is frozen; wake it first"}}},
+  "prompt_closed": {"status": 409, "body": {"error": {"type": "prompt_closed", "message": "prompt p-0001 was already answered"}}},
+  "profile_unavailable": {"status": 502, "body": {"error": {"type": "profile_unavailable", "message": "chromium did not start: <stderr>"}}},
+  "encoder_unavailable": {"status": 503, "body": {"error": {"type": "encoder_unavailable", "message": "no video encoder opened"}}},
+  "rtc_failed": {"status": 502, "body": {"error": {"type": "rtc_failed", "message": "could not establish the session"}}}
+}

@@ -1,0 +1,1 @@
+{"sdp": "v=0\r\no=- 4611731400430051336 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n", "kbps_max": 4000, "fps_max": 60, "width_max": 1920, "codecs": ["H264"], "path": "video"}

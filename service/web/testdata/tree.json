@@ -1,0 +1,72 @@
+{
+  "rev": 42,
+  "groups": [
+    {"id": "g-1a2b3c4d", "name": "School", "order": 0},
+    {"id": "g-5e6f7a8b", "name": "Agents", "order": 1}
+  ],
+  "workspaces": [
+    {"id": "w-11111111", "group_id": "g-1a2b3c4d", "name": "Math 201", "order": 0, "created_at": "2026-12-01T09:00:00Z"},
+    {"id": "w-22222222", "group_id": "g-1a2b3c4d", "name": "Physics", "order": 1, "created_at": "2026-12-02T09:00:00Z"},
+    {"id": "w-33333333", "group_id": null, "name": "Personal", "order": 0, "created_at": "2026-11-20T09:00:00Z"},
+    {"id": "w-44444444", "group_id": "g-5e6f7a8b", "name": "application-manager", "order": 0, "created_at": "2026-12-10T09:00:00Z"},
+    {"id": "w-55555555", "group_id": "g-5e6f7a8b", "name": "empty workspace", "order": 1, "created_at": "2026-12-15T09:00:00Z"}
+  ],
+  "tabs": [
+    {
+      "id": "t-a0000001", "workspace_id": "w-11111111", "order": 0, "pinned": true,
+      "state": "live", "loading": false, "url": "https://school.example/courses/201", "title": "Math 201",
+      "favicon_url": "https://school.example/favicon.ico", "snapshot_version": 3, "can_back": true, "can_forward": false,
+      "created_by": "user", "created_at": "2026-12-01T09:05:00Z", "last_active_at": "2026-12-16T13:55:00Z",
+      "attached": []
+    },
+    {
+      "id": "t-a0000002", "workspace_id": "w-11111111", "order": 0, "pinned": false,
+      "state": "live", "loading": true, "url": "https://school.example/quiz/7", "title": "Quiz 7",
+      "snapshot_version": 0, "can_back": false, "can_forward": false,
+      "created_by": "user", "created_at": "2026-12-16T12:00:00Z", "last_active_at": "2026-12-16T13:58:00Z",
+      "expires_at": "2026-12-18T01:58:00Z",
+      "attached": []
+    },
+    {
+      "id": "t-a0000003", "workspace_id": "w-11111111", "order": 1, "pinned": false,
+      "state": "frozen", "loading": false, "url": "https://docs.example/notes", "title": "Notes",
+      "snapshot_version": 2, "can_back": false, "can_forward": false,
+      "created_by": "user", "created_at": "2026-12-15T08:00:00Z", "last_active_at": "2026-12-15T20:00:00Z",
+      "expires_at": "2026-12-17T08:00:00Z",
+      "attached": []
+    },
+    {
+      "id": "t-a0000004", "workspace_id": "w-22222222", "order": 0, "pinned": false,
+      "state": "waking", "loading": false, "url": "https://physics.example/lab", "title": "Lab 3",
+      "snapshot_version": 1, "can_back": false, "can_forward": false,
+      "created_by": "user", "created_at": "2026-12-16T08:00:00Z", "last_active_at": "2026-12-16T08:00:00Z",
+      "expires_at": "2026-12-17T20:00:00Z",
+      "attached": []
+    },
+    {
+      "id": "t-a0000005", "workspace_id": "w-33333333", "order": 0, "pinned": false,
+      "state": "crashed", "loading": false, "url": "https://video.example/watch", "title": "Video",
+      "snapshot_version": 5, "can_back": false, "can_forward": false, "crash_reason": "oom",
+      "created_by": "user", "created_at": "2026-12-16T07:00:00Z", "last_active_at": "2026-12-16T07:30:00Z",
+      "expires_at": "2026-12-17T19:30:00Z",
+      "attached": []
+    },
+    {
+      "id": "t-a0000006", "workspace_id": "w-44444444", "order": 0, "pinned": false,
+      "state": "live", "loading": false, "url": "https://jobs.example/apply", "title": "Apply",
+      "snapshot_version": 4, "can_back": true, "can_forward": false,
+      "created_by": "agent:application-manager", "created_at": "2026-12-16T13:00:00Z", "last_active_at": "2026-12-16T13:59:00Z",
+      "expires_at": "2026-12-18T01:59:00Z",
+      "attached": [{"task": "task/browser/3", "status": "paused"}]
+    },
+    {
+      "id": "t-a0000007", "workspace_id": "w-44444444", "order": 1, "pinned": false,
+      "state": "live", "loading": false, "url": "https://jobs.example/status", "title": "Status",
+      "snapshot_version": 1, "can_back": false, "can_forward": false,
+      "created_by": "agent:application-manager", "created_at": "2026-12-16T13:10:00Z", "last_active_at": "2026-12-16T13:20:00Z",
+      "opened_by": "t-a0000006",
+      "expires_at": "2026-12-18T01:20:00Z",
+      "attached": [{"task": "task/browser/3", "status": "working"}]
+    }
+  ]
+}

@@ -1,0 +1,3 @@
+{"type": "tab_prompt", "tab": "t-a0000002", "prompt": {"id": "p-0005", "kind": "passkey", "created_at": "2026-12-16T14:00:06Z",
+  "payload": {"op": "get", "rp_id": "school.example", "origin": "https://school.example",
+    "candidates": [{"item": "c0ffee00-0000-4000-8000-000000000001", "username": "ankur", "created": "2026-06-01T10:00:00Z"}]}}}

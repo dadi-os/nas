@@ -1,0 +1,2 @@
+{"type": "tab_prompt", "tab": "t-a0000002", "prompt": {"id": "p-0001", "kind": "dialog", "created_at": "2026-12-16T14:00:02Z",
+  "payload": {"type": "prompt", "message": "Your name?", "default": "Ankur"}}}

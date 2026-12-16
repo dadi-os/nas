@@ -1,0 +1,37 @@
+package web
+
+// Domain error codes, reported as {error: {type, message}}. The shared codes invalid_request,
+// not_found, conflict, busy and internal_error are used as in the rest of Nas.
+const (
+	// CodeFrozen is 409: input or a stream for a frozen tab; the client wakes it first.
+	CodeFrozen = "frozen"
+	// CodePromptClosed is 409: the prompt was already answered or closed.
+	CodePromptClosed = "prompt_closed"
+	// CodeProfileUnavailable is 502: the workspace's Chromium failed to start; the message
+	// carries its stderr.
+	CodeProfileUnavailable = "profile_unavailable"
+	// CodeEncoderUnavailable is 503: no video encoder opened.
+	CodeEncoderUnavailable = "encoder_unavailable"
+	// CodeRTCFailed is 502: the WebRTC session could not be established.
+	CodeRTCFailed = "rtc_failed"
+)
+
+// Shared codes this package reports.
+const (
+	CodeInvalidRequest = "invalid_request"
+	CodeNotFound       = "not_found"
+	CodeConflict       = "conflict"
+	CodeBusy           = "busy"
+	CodeInternal       = "internal_error"
+)
+
+// Log codes, stable for queries.
+const (
+	LogTreeLoaded       = "web_tree_loaded"
+	LogTreeInvalid      = "web_tree_invalid"
+	LogTreeWriteFailed  = "web_tree_write_failed"
+	LogTabExpired       = "web_tab_expired"
+	LogWorkspaceDeleted = "web_workspace_deleted"
+	LogGroupDeleted     = "web_group_deleted"
+	LogEventDropped     = "web_event_dropped"
+)

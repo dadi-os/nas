@@ -1,0 +1,150 @@
+package web
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// Event types published on GET /events.
+const (
+	EventWebChanged      = "web_changed"
+	EventTabState        = "tab_state"
+	EventTabPrompt       = "tab_prompt"
+	EventTabPromptClosed = "tab_prompt_closed"
+	EventTabDownload     = "tab_download"
+)
+
+// WebChangedEvent says the tree changed structurally. A client holding a lower Rev refetches
+// GET /web/tree. Published coalesced: a slow subscriber gets one event for several commits.
+type WebChangedEvent struct {
+	Type string    `json:"type"`
+	Rev  int64     `json:"rev"`
+	At   time.Time `json:"at"`
+}
+
+// TabStateEvent carries every volatile field of a tab; a client replaces them on the tab it
+// holds. It does not change Rev: Rev is the tree revision when it was published, so a client
+// holding a lower one has missed a structural change and refetches the tree. Published at most
+// every 250 ms per tab, the latest state winning.
+type TabStateEvent struct {
+	Type            string     `json:"type"`
+	Tab             string     `json:"tab"`
+	Rev             int64      `json:"rev"`
+	State           TabState   `json:"state"`
+	URL             string     `json:"url"`
+	Title           string     `json:"title"`
+	Loading         bool       `json:"loading"`
+	CanBack         bool       `json:"can_back"`
+	CanForward      bool       `json:"can_forward"`
+	FaviconURL      string     `json:"favicon_url,omitempty"`
+	SnapshotVersion int        `json:"snapshot_version"`
+	CrashReason     string     `json:"crash_reason,omitempty"`
+	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
+}
+
+// Prompt kinds.
+const (
+	PromptDialog       = "dialog"
+	PromptBeforeUnload = "beforeunload"
+	PromptAuth         = "auth"
+	PromptFileChooser  = "file_chooser"
+	PromptPasskey      = "passkey"
+)
+
+// Prompt is a browser-level question a tab is waiting on. Payload's shape depends on Kind:
+// DialogPayload, BeforeUnloadPayload, AuthPayload, FileChooserPayload or PasskeyPayload.
+type Prompt struct {
+	ID        string          `json:"id"`
+	Kind      string          `json:"kind"`
+	CreatedAt time.Time       `json:"created_at"`
+	Payload   json.RawMessage `json:"payload"`
+}
+
+// DialogPayload is a JavaScript alert, confirm or prompt. Type is alert, confirm or prompt.
+// Answer: {accept, text?}.
+type DialogPayload struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+	Default string `json:"default,omitempty"`
+}
+
+// BeforeUnloadPayload is a page asking whether to leave. Answer: {accept} (accept leaves).
+type BeforeUnloadPayload struct {
+	Message string `json:"message"`
+}
+
+// AuthPayload is an HTTP authentication challenge. Answer: {username, password} or {cancel:true}.
+type AuthPayload struct {
+	Origin string `json:"origin"`
+	Scheme string `json:"scheme"`
+	Realm  string `json:"realm"`
+	Proxy  bool   `json:"proxy"`
+}
+
+// FileChooserPayload is a page asking for files. Answer: {paths: [box paths]} or {cancel:true}.
+type FileChooserPayload struct {
+	Multiple bool     `json:"multiple"`
+	Accept   []string `json:"accept"`
+}
+
+// PasskeyCandidate is a stored passkey that could answer a passkey request.
+type PasskeyCandidate struct {
+	Item     string    `json:"item"`
+	Username string    `json:"username"`
+	Created  time.Time `json:"created"`
+}
+
+// PasskeyPayload is a page asking for a passkey. Op is get or create. Answer:
+// {action: use|password|cancel, item?}; Chaavi cannot store a created passkey yet, so create is
+// answered cancel.
+type PasskeyPayload struct {
+	Op         string             `json:"op"`
+	RPID       string             `json:"rp_id"`
+	Origin     string             `json:"origin"`
+	Candidates []PasskeyCandidate `json:"candidates"`
+}
+
+// TabPromptEvent says a tab raised a prompt. The prompt is also in GET /web/tabs/{id}, which a
+// client reads to reconcile.
+type TabPromptEvent struct {
+	Type   string `json:"type"`
+	Tab    string `json:"tab"`
+	Prompt Prompt `json:"prompt"`
+}
+
+// Reasons a prompt closed.
+const (
+	ClosedByUser       = "user"
+	ClosedByTask       = "task"
+	ClosedByPage       = "page"
+	ClosedByFrozen     = "frozen"
+	ClosedByNavigation = "navigation"
+)
+
+// TabPromptClosedEvent says a prompt is gone and why. By is one of the ClosedBy values.
+type TabPromptClosedEvent struct {
+	Type string `json:"type"`
+	Tab  string `json:"tab"`
+	ID   string `json:"id"`
+	By   string `json:"by"`
+}
+
+// Download states.
+const (
+	DownloadStarted  = "started"
+	DownloadProgress = "progress"
+	DownloadDone     = "done"
+	DownloadFailed   = "failed"
+)
+
+// TabDownloadEvent reports a download a tab started. Progress is 0 to 1 and absent while the
+// size is unknown; Path is the box path of the finished file.
+type TabDownloadEvent struct {
+	Type     string   `json:"type"`
+	Tab      string   `json:"tab"`
+	ID       string   `json:"id"`
+	Name     string   `json:"name"`
+	State    string   `json:"state"`
+	Progress *float64 `json:"progress,omitempty"`
+	Path     string   `json:"path,omitempty"`
+}

@@ -1,0 +1,197 @@
+package web
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+)
+
+func fixture(t *testing.T, name string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func strictDecode(t *testing.T, raw []byte, into any) {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(into); err != nil {
+		t.Fatalf("decode %T: %v", into, err)
+	}
+}
+
+func assertRoundTrip(t *testing.T, name string, into any) {
+	t.Helper()
+	raw := fixture(t, name)
+	strictDecode(t, raw, into)
+	again, err := json.Marshal(into)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want, got any
+	if err := json.Unmarshal(raw, &want); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(again, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(want, got) {
+		t.Errorf("%s does not round-trip through %T:\nfixture %s\nencoded %s", name, into, raw, again)
+	}
+}
+
+func TestFixturesRoundTrip(t *testing.T) {
+	cases := []struct {
+		file string
+		into any
+	}{
+		{"tree.json", &Tree{}},
+		{"tab_detail.json", &TabDetail{}},
+		{"tab_patched_moved.json", &TabPatched{}},
+		{"workspace_created.json", &WorkspaceCreated{}},
+		{"event_web_changed.json", &WebChangedEvent{}},
+		{"event_tab_state.json", &TabStateEvent{}},
+		{"event_tab_prompt_closed.json", &TabPromptClosedEvent{}},
+		{"event_tab_download.json", &TabDownloadEvent{}},
+		{"event_tab_download_done.json", &TabDownloadEvent{}},
+		{"rtc_offer_request.json", &RTCOfferRequest{}},
+		{"rtc_offer_response.json", &RTCOfferResponse{}},
+		{"datachannel_move.json", &PointerMessage{}},
+	}
+	for _, c := range cases {
+		t.Run(c.file, func(t *testing.T) { assertRoundTrip(t, c.file, c.into) })
+	}
+}
+
+func TestPromptFixturesDecodeByKind(t *testing.T) {
+	payloads := map[string]func() any{
+		"event_tab_prompt_dialog.json":       func() any { return &DialogPayload{} },
+		"event_tab_prompt_beforeunload.json": func() any { return &BeforeUnloadPayload{} },
+		"event_tab_prompt_auth.json":         func() any { return &AuthPayload{} },
+		"event_tab_prompt_file_chooser.json": func() any { return &FileChooserPayload{} },
+		"event_tab_prompt_passkey.json":      func() any { return &PasskeyPayload{} },
+	}
+	kinds := map[string]string{
+		"event_tab_prompt_dialog.json":       PromptDialog,
+		"event_tab_prompt_beforeunload.json": PromptBeforeUnload,
+		"event_tab_prompt_auth.json":         PromptAuth,
+		"event_tab_prompt_file_chooser.json": PromptFileChooser,
+		"event_tab_prompt_passkey.json":      PromptPasskey,
+	}
+	for file, payload := range payloads {
+		t.Run(file, func(t *testing.T) {
+			var ev TabPromptEvent
+			assertRoundTrip(t, file, &ev)
+			if ev.Prompt.Kind != kinds[file] {
+				t.Fatalf("kind %q, want %q", ev.Prompt.Kind, kinds[file])
+			}
+			p := payload()
+			strictDecode(t, ev.Prompt.Payload, p)
+			again, _ := json.Marshal(p)
+			var want, got any
+			_ = json.Unmarshal(ev.Prompt.Payload, &want)
+			_ = json.Unmarshal(again, &got)
+			if !reflect.DeepEqual(want, got) {
+				t.Errorf("payload %s does not round-trip: %s", ev.Prompt.Payload, again)
+			}
+		})
+	}
+}
+
+func TestTreeFixtureCoversEveryTabState(t *testing.T) {
+	var tree Tree
+	strictDecode(t, fixture(t, "tree.json"), &tree)
+	seen := map[TabState]bool{}
+	var loading, paused, pinned, expiring bool
+	for _, tab := range tree.Tabs {
+		seen[tab.State] = true
+		loading = loading || tab.Loading
+		pinned = pinned || tab.Pinned
+		expiring = expiring || tab.ExpiresAt != nil
+		for _, a := range tab.Attached {
+			paused = paused || a.Status == "paused"
+		}
+	}
+	for _, s := range []TabState{TabLive, TabFrozen, TabWaking, TabCrashed} {
+		if !seen[s] {
+			t.Errorf("tree fixture has no %s tab", s)
+		}
+	}
+	if !loading || !paused || !pinned || !expiring {
+		t.Errorf("fixture misses a case: loading=%v paused=%v pinned=%v expiring=%v", loading, paused, pinned, expiring)
+	}
+}
+
+func TestDataChannelFixturesDecode(t *testing.T) {
+	var input []json.RawMessage
+	strictDecode(t, fixture(t, "datachannel_input.json"), &input)
+	for _, raw := range input {
+		var head struct {
+			T string `json:"t"`
+		}
+		_ = json.Unmarshal(raw, &head)
+		switch head.T {
+		case InputDown, InputUp, InputWheel, InputMove:
+			var m PointerMessage
+			strictDecode(t, raw, &m)
+		case InputKeyDown, InputKeyUp:
+			var m KeyMessage
+			strictDecode(t, raw, &m)
+		case InputText:
+			var m TextMessage
+			strictDecode(t, raw, &m)
+		case InputViewport:
+			var m ViewportMessage
+			strictDecode(t, raw, &m)
+		default:
+			t.Errorf("unknown input type %q", head.T)
+		}
+	}
+	var meta []json.RawMessage
+	strictDecode(t, fixture(t, "datachannel_meta.json"), &meta)
+	for _, raw := range meta {
+		var head struct {
+			T string `json:"t"`
+		}
+		_ = json.Unmarshal(raw, &head)
+		switch head.T {
+		case MetaFrame:
+			var m FrameMeta
+			strictDecode(t, raw, &m)
+		case MetaCursor:
+			var m CursorMeta
+			strictDecode(t, raw, &m)
+		case MetaReady:
+			var m ReadyMeta
+			strictDecode(t, raw, &m)
+		default:
+			t.Errorf("unknown meta type %q", head.T)
+		}
+	}
+}
+
+func TestErrorFixtures(t *testing.T) {
+	var all map[string]struct {
+		Status int       `json:"status"`
+		Body   ErrorBody `json:"body"`
+	}
+	strictDecode(t, fixture(t, "errors.json"), &all)
+	for _, code := range []string{CodeInvalidRequest, CodeNotFound, CodeConflict, CodeBusy, CodeInternal,
+		CodeFrozen, CodePromptClosed, CodeProfileUnavailable, CodeEncoderUnavailable, CodeRTCFailed} {
+		e, ok := all[code]
+		if !ok {
+			t.Errorf("no error fixture for %s", code)
+			continue
+		}
+		if e.Body.Error.Type != code || e.Body.Error.Message == "" {
+			t.Errorf("fixture %s: body %+v", code, e.Body)
+		}
+	}
+}
