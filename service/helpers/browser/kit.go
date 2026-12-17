@@ -202,13 +202,13 @@ func (k *Kit) workspaceOf(t *helpers.Task) (string, error) {
 		}
 		return t.Workspace, k.allowed(t, t.Workspace, nil)
 	}
-	ws, err := k.agents.Workspace(context.Background(), t.Owner)
+	ws, err := k.agents.Workspace(t.Owner)
 	return ws, failure(err)
 }
 
 // allowed reports nil when t may work in workspace (and on tab, when one is named).
 func (k *Kit) allowed(t *helpers.Task, workspace string, tab *web.Tab) error {
-	if own, found, err := k.agents.existing(t.Owner); err == nil && found && own == workspace {
+	if own, found := k.agents.existing(t.Owner); found && own == workspace {
 		return nil
 	}
 	if tab != nil && tab.CreatedBy == "agent:"+t.Owner {
@@ -323,6 +323,20 @@ func (k *Kit) StatusChanged(t *helpers.Task, status string) {
 	if err := k.web.Store().SetTaskStatus(label(t), status); err != nil {
 		slog.Error("browser task status not shown on its tabs", "code", "internal_error", "task", "browser/"+t.ID, "err", err)
 	}
+	if err := k.web.Store().SetAgentTask(t.Owner, label(t), keepsWorkspaceLive(status)); err != nil {
+		slog.Error("browser task not counted for its agent's workspace", "code", "internal_error", "task", "browser/"+t.ID, "err", err)
+	}
+}
+
+// keepsWorkspaceLive reports whether a task in status keeps its agent's workspace shown: while it
+// works, is paused, or waits idle or asking. An asleep, stopped or forgotten task keeps it only
+// through the tabs it still holds.
+func keepsWorkspaceLive(status string) bool {
+	switch status {
+	case string(helpers.StatusWorking), string(helpers.StatusPaused), string(helpers.StatusIdle), string(helpers.StatusAsking):
+		return true
+	}
+	return false
 }
 
 // Tabs lists the tabs t holds.

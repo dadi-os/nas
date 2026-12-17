@@ -7,13 +7,17 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 )
 
 // schemaVersion is the version of the tree file.
-const schemaVersion = 1
+const schemaVersion = 2
 
-var idPattern = regexp.MustCompile(`^[gwt]-[0-9a-f]{8}$`)
+// legacySchemaVersion is the tree file that still had workspace groups.
+const legacySchemaVersion = 1
+
+var idPattern = regexp.MustCompile(`^[wt]-[0-9a-f]{8}$`)
 
 // treeFile is $DADI_STATE_DIR/web/tree.json.
 type treeFile struct {
@@ -21,29 +25,112 @@ type treeFile struct {
 	Tree
 }
 
+// groupsDropped says a tree file with workspace groups was converted to flat workspaces.
+type groupsDropped struct{ Groups int }
+
 // readTree loads and validates the tree at path. A missing file is an empty tree at rev 0; a
-// file that does not parse or breaks a rule is an error.
-func readTree(path string) (Tree, error) {
+// file that does not parse or breaks a rule is an error. A file of the legacy schema is converted
+// and reported through the second result, which is nil otherwise.
+func readTree(path string) (Tree, *groupsDropped, error) {
 	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return Tree{Groups: []Group{}, Workspaces: []Workspace{}, Favorites: []string{}, Tabs: []Tab{}}, nil
+		return Tree{Workspaces: []Workspace{}, Favorites: []string{}, Tabs: []Tab{}}, nil, nil
 	}
 	if err != nil {
-		return Tree{}, fmt.Errorf("read %s: %w", path, err)
+		return Tree{}, nil, fmt.Errorf("read %s: %w", path, err)
 	}
-	var f treeFile
+	var head struct {
+		Schema int `json:"schema"`
+	}
+	if err := json.Unmarshal(raw, &head); err != nil {
+		return Tree{}, nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	var tree Tree
+	var dropped *groupsDropped
+	switch head.Schema {
+	case schemaVersion:
+		var f treeFile
+		if err := decodeStrict(raw, &f); err != nil {
+			return Tree{}, nil, fmt.Errorf("parse %s: %w", path, err)
+		}
+		tree = f.Tree
+	case legacySchemaVersion:
+		if tree, dropped, err = flattenLegacy(raw); err != nil {
+			return Tree{}, nil, fmt.Errorf("parse %s: %w", path, err)
+		}
+	default:
+		return Tree{}, nil, fmt.Errorf("%s has schema %d, want %d", path, head.Schema, schemaVersion)
+	}
+	if err := validateTree(tree); err != nil {
+		return Tree{}, nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return tree, dropped, nil
+}
+
+func decodeStrict(raw []byte, into any) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&f); err != nil {
-		return Tree{}, fmt.Errorf("parse %s: %w", path, err)
+	return dec.Decode(into)
+}
+
+// legacyTree is the tree file of schema 1, in which workspaces sat in groups.
+type legacyTree struct {
+	Schema int   `json:"schema"`
+	Rev    int64 `json:"rev"`
+	Groups []struct {
+		ID    string `json:"id"`
+		Name  string `json:"name"`
+		Order int    `json:"order"`
+	} `json:"groups"`
+	Workspaces []struct {
+		Workspace
+		GroupID *string `json:"group_id"`
+	} `json:"workspaces"`
+	Favorites []string `json:"favorites"`
+	Tabs      []Tab    `json:"tabs"`
+}
+
+// flattenLegacy converts a schema 1 tree: groups go and their workspaces follow the top-level
+// ones in the order the tree showed them.
+//
+// BRIDGE: remove with Agents.AdoptLegacyOwners once every box has run the schema 2 Nas.
+func flattenLegacy(raw []byte) (Tree, *groupsDropped, error) {
+	var old legacyTree
+	if err := decodeStrict(raw, &old); err != nil {
+		return Tree{}, nil, err
 	}
-	if f.Schema != schemaVersion {
-		return Tree{}, fmt.Errorf("%s has schema %d, want %d", path, f.Schema, schemaVersion)
+	groupOrder := map[string]int{}
+	for _, g := range old.Groups {
+		groupOrder[g.ID] = g.Order
 	}
-	if err := validateTree(f.Tree); err != nil {
-		return Tree{}, fmt.Errorf("%s: %w", path, err)
+	type placed struct {
+		w     Workspace
+		group int
 	}
-	return f.Tree, nil
+	var all []placed
+	for _, w := range old.Workspaces {
+		group := -1
+		if w.GroupID != nil {
+			order, ok := groupOrder[*w.GroupID]
+			if !ok {
+				return Tree{}, nil, fmt.Errorf("workspace %s is in unknown group %q", w.ID, *w.GroupID)
+			}
+			group = order
+		}
+		all = append(all, placed{w.Workspace, group})
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		if all[i].group != all[j].group {
+			return all[i].group < all[j].group
+		}
+		return all[i].w.Order < all[j].w.Order
+	})
+	tree := Tree{Rev: old.Rev + 1, Workspaces: []Workspace{}, Favorites: old.Favorites, Tabs: old.Tabs}
+	for i, p := range all {
+		p.w.Order = i
+		tree.Workspaces = append(tree.Workspaces, p.w)
+	}
+	return tree, &groupsDropped{Groups: len(old.Groups)}, nil
 }
 
 // writeTree writes t to path through a temporary file and a rename, so a crash leaves the old
@@ -109,19 +196,7 @@ func validateTree(t Tree) error {
 		orders[partition][order] = true
 		return nil
 	}
-	groups := map[string]bool{}
-	for _, g := range t.Groups {
-		if err := claim("group", "g", g.ID); err != nil {
-			return err
-		}
-		if err := validateName(g.Name); err != nil {
-			return fmt.Errorf("group %s: %w", g.ID, err)
-		}
-		if err := place("groups", g.Order); err != nil {
-			return err
-		}
-		groups[g.ID] = true
-	}
+	agents := map[string]bool{}
 	workspaces := map[string]bool{}
 	for _, w := range t.Workspaces {
 		if err := claim("workspace", "w", w.ID); err != nil {
@@ -139,12 +214,19 @@ func validateTree(t Tree) error {
 		if _, err := cleanColor(w.Color); err != nil {
 			return fmt.Errorf("workspace %s: %w", w.ID, err)
 		}
-		partition := "workspaces:"
-		if w.GroupID != nil {
-			if !groups[*w.GroupID] {
-				return fmt.Errorf("workspace %s is in unknown group %q", w.ID, *w.GroupID)
+		partition := "workspaces:user"
+		switch {
+		case w.Owner == nil && w.Live != nil:
+			return fmt.Errorf("workspace %s has live but no owner", w.ID)
+		case w.Owner != nil:
+			if w.Owner.Kind != OwnerAgent || w.Owner.AgentID == "" {
+				return fmt.Errorf("workspace %s has owner %+v", w.ID, *w.Owner)
 			}
-			partition += *w.GroupID
+			if agents[w.Owner.AgentID] {
+				return fmt.Errorf("agent %q owns two workspaces", w.Owner.AgentID)
+			}
+			agents[w.Owner.AgentID] = true
+			partition = "workspaces:agents"
 		}
 		if err := place(partition, w.Order); err != nil {
 			return err

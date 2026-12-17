@@ -138,7 +138,7 @@ func main() {
 	stopWeb := make(chan struct{})
 	webDir := filepath.Join(state.dir, "web")
 	webGate := web.NewGate(writeError)
-	webUp, webErr := startWeb(webDir, browserCgroup, host, changes, drive, webGate, rtcPort, rtcInterfaces, stopWeb)
+	webUp, webErr := startWeb(webDir, browserCgroup, host, changes, drive, drive.haltAgent, webGate, rtcPort, rtcInterfaces, stopWeb)
 	kits := []helpers.Kit{terminalKit}
 	if webErr != nil {
 		slog.Error("browser unavailable; every other Nas function keeps running", "code", web.CodeWebUnavailable, "err", webErr)

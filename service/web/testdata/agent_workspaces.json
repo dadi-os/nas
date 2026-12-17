@@ -1,0 +1,4 @@
+{"agent_workspaces": [
+  {"agent_id": "application-manager", "workspace_id": "w-44444444", "live": true},
+  {"agent_id": "finance-specialist", "workspace_id": "w-55555555", "live": false}
+]}

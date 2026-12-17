@@ -1,7 +1,6 @@
 package browser
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,7 +38,7 @@ const (
 var errLegacyBlocked = errors.New("the workspace profile holds data")
 
 // MigrateLegacyProfiles gives each agent that has Chromium folders under browsersDir
-// (<agent>/<n>) a workspace in the Agents group whose profile is the folder that most recently
+// (<agent>/<n>) a workspace whose profile is the folder that most recently
 // held a sign-in, or folder 1 when none is recorded, so existing helper sign-ins and remembered
 // devices survive. It runs before any helper wakes. Each agent is handled on its own: an error
 // is logged (web_legacy_profile_failed, saying whether the next start tries again) and the others
@@ -51,7 +50,7 @@ var errLegacyBlocked = errors.New("the workspace profile holds data")
 // migration could run; a profile that holds data is never overwritten and nothing is deleted. The
 // agent's other folders stay on disk untouched and are never launched. dir is the web state
 // directory, which holds the records.
-func MigrateLegacyProfiles(ctx context.Context, a *Agents, profiles web.Profiles, browsersDir, dir string) error {
+func MigrateLegacyProfiles(a *Agents, profiles web.Profiles, browsersDir, dir string) error {
 	pending, err := readRecord(dir, legacyPendingFile)
 	if err != nil {
 		return err
@@ -74,7 +73,7 @@ func MigrateLegacyProfiles(ctx context.Context, a *Agents, profiles web.Profiles
 		}
 		agent := e.Name()
 		m := &migration{a: a, profiles: profiles, base: filepath.Join(browsersDir, agent), agent: agent, dir: dir, pending: pending, done: done}
-		if err := m.run(ctx); err != nil {
+		if err := m.run(); err != nil {
 			slog.Error("legacy browser folder not moved into a workspace", "code", LogLegacyFailed, "agent", agent,
 				"will_retry_next_start", !errors.Is(err, errLegacyBlocked), "err", err)
 			errs = append(errs, fmt.Errorf("agent %s: %w", agent, err))
@@ -91,7 +90,7 @@ type migration struct {
 	pending, done map[string]string
 }
 
-func (m *migration) run(ctx context.Context) error {
+func (m *migration) run() error {
 	from, moving := m.pending[m.agent]
 	if !moving {
 		if _, finished := m.done[m.agent]; finished {
@@ -104,9 +103,7 @@ func (m *migration) run(ctx context.Context) error {
 		if from == "" {
 			return nil
 		}
-		if ws, has, err := m.a.existing(m.agent); err != nil {
-			return err
-		} else if has {
+		if ws, has := m.a.existing(m.agent); has {
 			dest, err := m.profiles.Dir(ws)
 			if err != nil {
 				return err
@@ -123,7 +120,7 @@ func (m *migration) run(ctx context.Context) error {
 			return err
 		}
 	}
-	ws, err := m.a.Workspace(ctx, m.agent)
+	ws, err := m.a.Workspace(m.agent)
 	if err != nil {
 		return err
 	}

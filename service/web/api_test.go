@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -57,12 +58,8 @@ func (a *api) expectError(method, path, body string, status int, code string) {
 
 func TestHandlersWalkTheContract(t *testing.T) {
 	a := newAPI(t)
-	var g Group
-	if rec := a.call("POST", "/web/groups", `{"name":" School "}`, &g); rec.Code != 201 || g.Name != "School" {
-		t.Fatalf("create group: %d %+v", rec.Code, g)
-	}
 	var created WorkspaceCreated
-	body := `{"name":"Math","group_id":"` + g.ID + `","url":"https://school.example/"}`
+	body := `{"name":"Math","url":"https://school.example/"}`
 	if rec := a.call("POST", "/web/workspaces", body, &created); rec.Code != 201 || created.Tab == nil || created.Tab.State != TabLive || created.Tab.ExpiresAt == nil {
 		t.Fatalf("create workspace: %d %+v", rec.Code, created)
 	}
@@ -76,7 +73,7 @@ func TestHandlersWalkTheContract(t *testing.T) {
 	}
 	var tree Tree
 	a.call("GET", "/web/tree", "", &tree)
-	if len(tree.Groups) != 1 || len(tree.Workspaces) != 1 || len(tree.Tabs) != 2 || tree.Tabs[0].ID != tab.ID {
+	if len(tree.Workspaces) != 1 || len(tree.Tabs) != 2 || tree.Tabs[0].ID != tab.ID {
 		t.Fatalf("tree %+v", tree)
 	}
 
@@ -87,7 +84,7 @@ func TestHandlersWalkTheContract(t *testing.T) {
 		t.Fatalf("move: %d %+v", rec.Code, patched)
 	}
 	var ws Workspace
-	if rec := a.call("PATCH", "/web/workspaces/"+created.Workspace.ID, `{"group_id":null,"name":"Maths"}`, &ws); rec.Code != 200 || ws.GroupID != nil || ws.Name != "Maths" {
+	if rec := a.call("PATCH", "/web/workspaces/"+created.Workspace.ID, `{"name":"Maths"}`, &ws); rec.Code != 200 || ws.Name != "Maths" {
 		t.Fatalf("patch workspace: %d %+v", rec.Code, ws)
 	}
 	var fav TabPatched
@@ -101,11 +98,9 @@ func TestHandlersWalkTheContract(t *testing.T) {
 	if rec := a.call("DELETE", "/web/tabs/"+patched.Tab.ID, "", nil); rec.Code != 204 {
 		t.Fatalf("DELETE tab: %d %s", rec.Code, rec.Body.String())
 	}
-	for _, path := range []string{"/web/workspaces/" + created.Workspace.ID, "/web/groups/" + g.ID} {
-		var res DeleteResult
-		if rec := a.call("DELETE", path, "", &res); rec.Code != 200 || res.FavoritesRemoved != 0 {
-			t.Fatalf("DELETE %s: %d %s", path, rec.Code, rec.Body.String())
-		}
+	var res DeleteResult
+	if rec := a.call("DELETE", "/web/workspaces/"+created.Workspace.ID, "", &res); rec.Code != 200 || res.FavoritesRemoved != 0 {
+		t.Fatalf("DELETE workspace: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -127,8 +122,6 @@ func TestHandlersReportFavoritesThatWentWithADelete(t *testing.T) {
 
 func TestHandlerErrors(t *testing.T) {
 	a := newAPI(t)
-	var g Group
-	a.call("POST", "/web/groups", `{"name":"G"}`, &g)
 	var ws WorkspaceCreated
 	a.call("POST", "/web/workspaces", `{"name":"W","url":"https://a.example"}`, &ws)
 	cases := []struct {
@@ -136,15 +129,12 @@ func TestHandlerErrors(t *testing.T) {
 		status             int
 		code               string
 	}{
-		{"POST", "/web/groups", `{"name":""}`, 400, CodeInvalidRequest},
-		{"POST", "/web/groups", `{"name":"` + strings.Repeat("x", 81) + `"}`, 400, CodeInvalidRequest},
-		{"POST", "/web/groups", `{"name":"x","extra":1}`, 400, CodeInvalidRequest},
-		{"POST", "/web/groups", ``, 400, CodeInvalidRequest},
-		{"POST", "/web/groups", `not json`, 400, CodeInvalidRequest},
-		{"PATCH", "/web/groups/" + g.ID, `{}`, 400, CodeInvalidRequest},
-		{"PATCH", "/web/groups/g-00000000", `{"name":"x"}`, 404, CodeNotFound},
-		{"DELETE", "/web/groups/g-00000000", ``, 404, CodeNotFound},
-		{"POST", "/web/workspaces", `{"name":"x","group_id":"g-00000000"}`, 404, CodeNotFound},
+		{"POST", "/web/workspaces", `{"name":"x","group_id":"g-00000000"}`, 400, CodeInvalidRequest},
+		{"POST", "/web/workspaces", `{"name":""}`, 400, CodeInvalidRequest},
+		{"POST", "/web/workspaces", `{"name":"` + strings.Repeat("x", 81) + `"}`, 400, CodeInvalidRequest},
+		{"POST", "/web/workspaces", `{"name":"x","extra":1}`, 400, CodeInvalidRequest},
+		{"POST", "/web/workspaces", ``, 400, CodeInvalidRequest},
+		{"POST", "/web/workspaces", `not json`, 400, CodeInvalidRequest},
 		{"POST", "/web/workspaces", `{"name":"x","url":"ftp://a"}`, 400, CodeInvalidRequest},
 		{"POST", "/web/workspaces", `{}`, 400, CodeInvalidRequest},
 		{"PATCH", "/web/workspaces/w-00000000", `{"name":"x"}`, 404, CodeNotFound},
@@ -181,5 +171,61 @@ func TestAboutBlankIsAllowed(t *testing.T) {
 	}
 	if rec := a.call("POST", "/web/workspaces/"+ws.Workspace.ID+"/tabs", `{"url":"about:blank"}`, nil); rec.Code != 201 {
 		t.Fatalf("about:blank: %d", rec.Code)
+	}
+}
+
+func TestUserAPIRefusesAgentWorkspacesAndTheirTabs(t *testing.T) {
+	a := newAPI(t)
+	agentWS, err := a.h.store.EnsureAgentWorkspace("finance", "finance")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentTab, err := a.h.CreateTabBy(context.Background(), agentWS, TabCreate{URL: "https://bank.example/"}, "agent:finance")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var user WorkspaceCreated
+	a.call("POST", "/web/workspaces", `{"name":"Mine","url":"https://a.example"}`, &user)
+	rev := a.h.store.Tree().Rev
+	for _, c := range []struct{ method, path, body string }{
+		{"PATCH", "/web/workspaces/" + agentWS, `{"name":"renamed"}`},
+		{"PATCH", "/web/workspaces/" + agentWS, `{"order":0}`},
+		{"PATCH", "/web/workspaces/" + agentWS, `{"permissions":{"geolocation":"granted"}}`},
+		{"DELETE", "/web/workspaces/" + agentWS, ``},
+		{"POST", "/web/workspaces/" + agentWS + "/tabs", `{"url":"https://a.example"}`},
+		{"PATCH", "/web/tabs/" + agentTab.ID, `{"favorite":true}`},
+		{"PATCH", "/web/tabs/" + agentTab.ID, `{"pinned":true}`},
+		{"PATCH", "/web/tabs/" + agentTab.ID, `{"workspace_id":"` + user.Workspace.ID + `"}`},
+		{"PATCH", "/web/tabs/" + user.Tab.ID, `{"workspace_id":"` + agentWS + `"}`},
+	} {
+		a.expectError(c.method, c.path, c.body, 403, CodeSystemOwned)
+	}
+	if a.h.store.Tree().Rev != rev {
+		t.Fatal("refused requests must not change the tree")
+	}
+	if rec := a.call("DELETE", "/web/tabs/"+agentTab.ID, "", nil); rec.Code != 204 {
+		t.Fatalf("closing an agent's tab from the viewer stays allowed: %d", rec.Code)
+	}
+}
+
+func TestAgentWorkspaceRoutesListAndRemoveIdempotently(t *testing.T) {
+	a := newAPI(t)
+	ws, err := a.h.store.EnsureAgentWorkspace("finance", "finance")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var list AgentWorkspaceList
+	if rec := a.call("GET", "/web/agent-workspaces", "", &list); rec.Code != 200 || len(list.AgentWorkspaces) != 1 || list.AgentWorkspaces[0].WorkspaceID != ws || list.AgentWorkspaces[0].Live {
+		t.Fatalf("%d %+v", rec.Code, list)
+	}
+	var out AgentWorkspaceRemoval
+	if rec := a.call("DELETE", "/web/agent-workspaces/finance", "", &out); rec.Code != 200 || !out.Removed || out.WorkspaceID != ws {
+		t.Fatalf("%d %+v", rec.Code, out)
+	}
+	if rec := a.call("DELETE", "/web/agent-workspaces/finance", "", &out); rec.Code != 200 || out.Removed {
+		t.Fatalf("a second removal is a no-op: %d %+v", rec.Code, out)
+	}
+	if _, ok := a.h.store.Workspace(ws); ok {
+		t.Fatal("the workspace must be gone")
 	}
 }

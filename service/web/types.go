@@ -1,5 +1,4 @@
-// Package web is Nas's browser tree: workspace groups, workspaces (each one a Chromium
-// profile) and tabs, their persistence, expiry and HTTP and event contract. Its types are the
+// Package web is Nas's browser tree: workspaces (each one a Chromium profile) and tabs, their persistence, expiry and HTTP and event contract. Its types are the
 // frozen contract with clients; after the contract commit fields may only be added.
 package web
 
@@ -28,28 +27,36 @@ const WhereBox = "box"
 // shade; the server stores only the token.
 var WorkspaceColors = []string{"red", "orange", "yellow", "green", "teal", "blue", "purple", "pink", "gray"}
 
-// Group holds workspaces. It is flat: groups never contain groups.
-type Group struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	// Order is the group's zero-based position among all groups.
-	Order int `json:"order"`
+// OwnerAgent is the Owner.Kind of a workspace that belongs to an agent.
+const OwnerAgent = "agent"
+
+// Owner says a workspace is system-owned: Nas made it for the agent the first time that agent
+// browsed, and the user's API cannot create, rename, move or delete it.
+type Owner struct {
+	Kind    string `json:"kind"`
+	AgentID string `json:"agent_id"`
 }
 
-// Workspace is a profile: its own Chromium folder, cookies, sign-ins and tabs.
+// Workspace is a profile: its own Chromium folder, cookies, sign-ins and tabs. A user workspace
+// is ordinary and flat; an agent workspace carries Owner.
 type Workspace struct {
-	ID string `json:"id"`
-	// GroupID is null for a workspace that sits at the top level.
-	GroupID *string `json:"group_id"`
-	Name    string  `json:"name"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
 	// Icon is an emoji (up to 8 characters, no letters or digits) or a symbol name (lowercase
 	// letters, digits and hyphens, up to 32 characters). Omitted when none is set: the client
 	// derives a neutral look.
 	Icon string `json:"icon,omitempty"`
 	// Color is one of WorkspaceColors. Omitted when none is set.
 	Color string `json:"color,omitempty"`
-	// Order is the zero-based position among the workspaces of the same group (or among the
-	// top-level ones).
+	// Owner is present only on an agent's workspace.
+	Owner *Owner `json:"owner,omitempty"`
+	// Live is present only on an agent's workspace and says whether to show it: the agent has a
+	// browser task that is working, paused, idle or asking, or the workspace has a tab. An agent
+	// workspace that is not live still exists and keeps its sign-ins. Nas maintains it and
+	// publishes a change as a web_changed event.
+	Live *bool `json:"live,omitempty"`
+	// Order is the zero-based position among the user workspaces, or among the agent workspaces
+	// for those with an Owner.
 	Order     int       `json:"order"`
 	CreatedAt time.Time `json:"created_at"`
 	// Permissions is the workspace's permission policy: permission name to granted or denied,
@@ -106,13 +113,12 @@ type Tab struct {
 	Attached  []Attachment `json:"attached"`
 }
 
-// Tree is GET /web/tree. Groups are sorted by Order, workspaces by group then Order, tabs by
-// workspace, pinned first, then Order.
+// Tree is GET /web/tree. User workspaces come first by Order, then agent workspaces by Order;
+// tabs are sorted by workspace, pinned first, then Order.
 type Tree struct {
 	// Rev increases by one on every committed structural change and never decreases, also
 	// across restarts.
 	Rev        int64       `json:"rev"`
-	Groups     []Group     `json:"groups"`
 	Workspaces []Workspace `json:"workspaces"`
 	// Favorites lists the ids of the tabs with Favorite set, in display order across workspaces.
 	Favorites []string `json:"favorites"`
@@ -123,18 +129,6 @@ type Tree struct {
 type TabDetail struct {
 	Tab
 	Prompts []Prompt `json:"prompts"`
-}
-
-// GroupCreate is the body of POST /web/groups.
-type GroupCreate struct {
-	Name string `json:"name"`
-}
-
-// GroupPatch is the body of PATCH /web/groups/{id}; absent fields are unchanged. Order is the
-// new zero-based position among the groups.
-type GroupPatch struct {
-	Name  *string `json:"name,omitempty"`
-	Order *int    `json:"order,omitempty"`
 }
 
 // NullableString tells an absent JSON field from an explicit null.
@@ -158,19 +152,18 @@ func (n *NullableString) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// WorkspaceCreate is the body of POST /web/workspaces. Name is required. GroupID null or absent
-// puts the workspace at the top level. URL, when present, opens the workspace's first tab. Icon
-// and Color are validated as on Workspace.
+// WorkspaceCreate is the body of POST /web/workspaces, which makes a user workspace. Name is
+// required. URL, when present, opens the workspace's first tab. Icon and Color are validated as
+// on Workspace.
 type WorkspaceCreate struct {
-	Name    string  `json:"name"`
-	GroupID *string `json:"group_id,omitempty"`
-	URL     string  `json:"url,omitempty"`
-	Icon    string  `json:"icon,omitempty"`
-	Color   string  `json:"color,omitempty"`
+	Name  string `json:"name"`
+	URL   string `json:"url,omitempty"`
+	Icon  string `json:"icon,omitempty"`
+	Color string `json:"color,omitempty"`
 }
 
-// DeleteResult is the body of the 200 answer to DELETE /web/workspaces/{id} and
-// DELETE /web/groups/{id}: how many favorites went with what was deleted.
+// DeleteResult is the body of the 200 answer to DELETE /web/workspaces/{id}: how many favorites
+// went with the workspace.
 type DeleteResult struct {
 	FavoritesRemoved int `json:"favorites_removed"`
 }
@@ -181,13 +174,11 @@ type WorkspaceCreated struct {
 	Tab       *Tab      `json:"tab,omitempty"`
 }
 
-// WorkspacePatch is the body of PATCH /web/workspaces/{id}; absent fields are unchanged and
-// "group_id": null moves the workspace to the top level. Order is the position in the
-// destination group; when the group changes and Order is absent the workspace goes last.
+// WorkspacePatch is the body of PATCH /web/workspaces/{id}; absent fields are unchanged. Order
+// is the new zero-based position among the user workspaces.
 type WorkspacePatch struct {
-	Name    *string        `json:"name,omitempty"`
-	GroupID NullableString `json:"group_id"`
-	Order   *int           `json:"order,omitempty"`
+	Name  *string `json:"name,omitempty"`
+	Order *int    `json:"order,omitempty"`
 	// Icon and Color replace the workspace's; an empty string clears them.
 	Icon  *string `json:"icon,omitempty"`
 	Color *string `json:"color,omitempty"`
@@ -264,4 +255,23 @@ type ErrorBody struct {
 		Type    string `json:"type"`
 		Message string `json:"message"`
 	} `json:"error"`
+}
+
+// AgentWorkspaceRef is one entry of GET /web/agent-workspaces.
+type AgentWorkspaceRef struct {
+	AgentID     string `json:"agent_id"`
+	WorkspaceID string `json:"workspace_id"`
+	Live        bool   `json:"live"`
+}
+
+// AgentWorkspaceList is GET /web/agent-workspaces: every agent workspace, live or not.
+type AgentWorkspaceList struct {
+	AgentWorkspaces []AgentWorkspaceRef `json:"agent_workspaces"`
+}
+
+// AgentWorkspaceRemoval is the response of DELETE /web/agent-workspaces/{agent_id}: whether the
+// agent had a workspace, which is now gone with its tabs, favorites and profile folder.
+type AgentWorkspaceRemoval struct {
+	Removed     bool   `json:"removed"`
+	WorkspaceID string `json:"workspace_id,omitempty"`
 }

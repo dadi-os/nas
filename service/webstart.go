@@ -24,7 +24,7 @@ type webSubsystem struct {
 
 // startWeb opens the browser tree, starts its background loops and mounts its routes on gate. A
 // damaged tree.json is reported with its path and left untouched for its owner.
-func startWeb(webDir, browserCgroup string, host *hostRuntime, changes *changeBus, drive web.TabDriver, gate *web.Gate, rtcPort int, rtcInterfaces []string, stop <-chan struct{}) (*webSubsystem, error) {
+func startWeb(webDir, browserCgroup string, host *hostRuntime, changes *changeBus, drive web.TabDriver, haltAgent func(agent string), gate *web.Gate, rtcPort int, rtcInterfaces []string, stop <-chan struct{}) (*webSubsystem, error) {
 	profiles := filepath.Join(webDir, "profiles")
 	store, err := web.Open(web.Options{Dir: webDir, Profiles: web.NewDirProfiles(profiles), Sink: changes, Now: time.Now})
 	if err != nil {
@@ -49,14 +49,17 @@ func startWeb(webDir, browserCgroup string, host *hostRuntime, changes *changeBu
 	}
 	manager, err := web.NewManager(web.ManagerConfig{Store: store, Processes: supervisor, Memory: web.CgroupMemory(browserCgroup), Sink: changes,
 		DownloadsDir: filepath.Join(host.homeDir, helpers.DownloadsDir), SnapshotDir: filepath.Join(webDir, "snapshots"), FaviconDir: filepath.Join(webDir, "favicons"), Now: time.Now,
-		FFmpeg: "ffmpeg", Encoder: encoder, Driver: drive, ResolveFile: host.resolveUploadFile})
+		FFmpeg: "ffmpeg", Encoder: encoder, Driver: drive, HaltAgent: haltAgent, ResolveFile: host.resolveUploadFile})
 	if err != nil {
 		_ = store.Close()
 		return nil, fmt.Errorf("browser manager: %w", err)
 	}
 	manager.StartRTC(web.RTCConfig{UDPPort: rtcPort, Interfaces: rtcInterfaces}, stop)
-	agents := browser.NewAgents(manager, filepath.Join(webDir, "agents.json"))
-	if err := browser.MigrateLegacyProfiles(context.Background(), agents, web.NewDirProfiles(profiles), host.browsersDir, webDir); err != nil {
+	agents := browser.NewAgents(manager)
+	if err := agents.AdoptLegacyOwners(filepath.Join(webDir, "agents.json")); err != nil {
+		slog.Error("legacy agent workspaces were not given their owner; the next start tries again", "code", web.LogAgentOwnersAdopted, "err", err)
+	}
+	if err := browser.MigrateLegacyProfiles(agents, web.NewDirProfiles(profiles), host.browsersDir, webDir); err != nil {
 		slog.Error("some legacy browser folders were not moved; each is logged above", "code", browser.LogLegacyFailed, "err", err)
 	}
 	go manager.RunSweeper(stop, time.Minute)

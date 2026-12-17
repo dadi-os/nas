@@ -674,46 +674,6 @@ func TestDeleteWorkspaceStopsTheProcessBeforeRemovingTheFolder(t *testing.T) {
 	}
 }
 
-func TestDeleteGroupStopsEveryWorkspaceBeforeAnyFolderGoes(t *testing.T) {
-	g := newMgr(t)
-	grp, err := g.store.CreateGroup(GroupCreate{Name: "G"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ids []string
-	for _, n := range []string{"a", "b"} {
-		c, err := g.CreateWorkspace(context.Background(), WorkspaceCreate{Name: n, GroupID: &grp.ID, URL: "https://a.example/"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		ids = append(ids, c.Workspace.ID)
-	}
-	g.order.mu.Lock()
-	g.order.events = nil
-	g.order.mu.Unlock()
-	if _, err := g.store.DeleteGroup(grp.ID); err != nil {
-		t.Fatal(err)
-	}
-	events := g.order.list()
-	if len(events) != 4 {
-		t.Fatalf("events %v", events)
-	}
-	lastStop, firstRemove := -1, len(events)
-	for i, e := range events {
-		for _, id := range ids {
-			if e == "stop "+id {
-				lastStop = i
-			}
-			if e == "remove "+id && i < firstRemove {
-				firstRemove = i
-			}
-		}
-	}
-	if lastStop < 0 || lastStop > firstRemove {
-		t.Fatalf("every Chromium must stop before any folder goes: %v", events)
-	}
-}
-
 func TestFailedStopKeepsTheWorkspaceAndItsFolder(t *testing.T) {
 	g := newMgr(t)
 	ws := g.workspace(t, "W")

@@ -1,7 +1,6 @@
 package browser
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,71 +10,77 @@ import (
 	"github.com/dadi-os/nas/service/web"
 )
 
-func groupNamed(t *testing.T, h *harness, name string) web.Group {
-	t.Helper()
-	for _, g := range h.store.Tree().Groups {
-		if g.Name == name {
-			return g
-		}
-	}
-	t.Fatalf("no group named %q in %+v", name, h.store.Tree().Groups)
-	return web.Group{}
-}
-
-func TestAgentWorkspaceIsMadeOnFirstUseInTheAgentsGroupAndKeptByIdentity(t *testing.T) {
+func TestAgentWorkspaceIsMadeOnFirstUseOwnedByItsAgentAndKeptByIdentity(t *testing.T) {
 	h := newTree(t, "unused")
-	ctx := context.Background()
-	agents := NewAgents(h.m, filepath.Join(h.dir, "agents.json"))
-	a, err := agents.Workspace(ctx, "agent-a")
+	agents := NewAgents(h.m)
+	a, err := agents.Workspace("agent-a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again, err := agents.Workspace(ctx, "agent-a"); err != nil || again != a {
+	if again, err := agents.Workspace("agent-a"); err != nil || again != a {
 		t.Fatalf("a second look-up made %q, want %q: %v", again, a, err)
 	}
-	b, err := agents.Workspace(ctx, "agent-b")
+	b, err := agents.Workspace("agent-b")
 	if err != nil || b == a {
 		t.Fatalf("another agent got %q: %v", b, err)
 	}
-	group := groupNamed(t, h, agentsGroup)
-	for _, id := range []string{a, b} {
+	for id, agent := range map[string]string{a: "agent-a", b: "agent-b"} {
 		ws, ok := h.store.Workspace(id)
-		if !ok || ws.GroupID == nil || *ws.GroupID != group.ID {
-			t.Fatalf("workspace %s is not filed in the Agents group: %+v", id, ws)
+		if !ok || ws.Owner == nil || ws.Owner.Kind != web.OwnerAgent || ws.Owner.AgentID != agent || ws.Name != agent {
+			t.Fatalf("workspace %s is not agent-owned: %+v", id, ws)
 		}
 	}
-	if len(h.store.Tree().Groups) != 1 {
-		t.Fatalf("one group for every agent: %+v", h.store.Tree().Groups)
+	if len(h.store.Tree().Workspaces) != 2 {
+		t.Fatalf("one workspace per agent and nothing else: %+v", h.store.Tree().Workspaces)
 	}
-
-	renamed, other := "Helpers", "Research"
-	if _, err := h.store.UpdateGroup(group.ID, web.GroupPatch{Name: &renamed}); err != nil {
-		t.Fatal(err)
+	if got, ok := NewAgents(h.m).existing("agent-a"); !ok || got != a {
+		t.Fatalf("the owner is the identity, so a new registry finds it: %q %v", got, ok)
 	}
-	if _, err := h.store.UpdateWorkspace(a, web.WorkspacePatch{Name: &other}); err != nil {
-		t.Fatal(err)
-	}
-	reopened := NewAgents(h.m, filepath.Join(h.dir, "agents.json"))
-	if got, err := reopened.Workspace(ctx, "agent-a"); err != nil || got != a {
-		t.Fatalf("a renamed workspace stays the agent's, across a restart: %q %v", got, err)
-	}
-	if c, err := reopened.Workspace(ctx, "agent-c"); err != nil || len(h.store.Tree().Groups) != 1 {
-		t.Fatalf("a renamed group stays the group of new workspaces: %q %v %+v", c, err, h.store.Tree().Groups)
+	if _, ok := agents.existing("agent-z"); ok {
+		t.Fatal("looking up an agent without a workspace makes none")
 	}
 
 	if _, err := h.store.DeleteWorkspace(a); err != nil {
 		t.Fatal(err)
 	}
-	made, err := reopened.Workspace(ctx, "agent-a")
+	made, err := agents.Workspace("agent-a")
 	if err != nil || made == a {
 		t.Fatalf("a deleted workspace is made again: %q %v", made, err)
 	}
-	if _, err := h.store.DeleteGroup(group.ID); err != nil {
+}
+
+func TestLegacyAgentRecordGivesWorkspacesTheirOwnerOnceAndTouchesNoProfile(t *testing.T) {
+	h := newTree(t, "unused")
+	user, err := h.store.CreateWorkspace(web.WorkspaceCreate{Name: "agent-a"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	again, err := reopened.Workspace(ctx, "agent-b")
-	if err != nil || again == b || len(h.store.Tree().Groups) != 1 {
-		t.Fatalf("deleting the group deleted its workspaces; the next use makes both again: %q %v %+v", again, err, h.store.Tree().Groups)
+	other, err := h.store.CreateWorkspace(web.WorkspaceCreate{Name: "agent-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, _ := h.profiles.Dir(user.Workspace.ID)
+	writeFile(t, filepath.Join(dir, "Default", "Cookies"), "sign-in")
+	record := filepath.Join(h.dir, "agents.json")
+	writeFile(t, record, `{"group":"g-00000001","workspaces":{"agent-a":"`+user.Workspace.ID+`","agent-b":"`+other.Workspace.ID+`","agent-gone":"w-deadbeef"}}`)
+	agents := NewAgents(h.m)
+	if err := agents.AdoptLegacyOwners(record); err != nil {
+		t.Fatal(err)
+	}
+	for ws, agent := range map[string]string{user.Workspace.ID: "agent-a", other.Workspace.ID: "agent-b"} {
+		if got, ok := agents.existing(agent); !ok || got != ws {
+			t.Fatalf("%s did not take its owner: %q %v", agent, got, ok)
+		}
+	}
+	if _, err := os.Stat(record); !os.IsNotExist(err) {
+		t.Fatal("the record goes once it is settled")
+	}
+	if raw, err := os.ReadFile(filepath.Join(dir, "Default", "Cookies")); err != nil || string(raw) != "sign-in" {
+		t.Fatalf("the profile is untouched: %q %v", raw, err)
+	}
+	rev := h.store.Tree().Rev
+	if err := agents.AdoptLegacyOwners(record); err != nil || h.store.Tree().Rev != rev {
+		t.Fatalf("a second run does nothing: %v", err)
 	}
 }
 
@@ -91,13 +96,12 @@ func writeFile(t *testing.T, path, text string) {
 
 func TestAnAgentIdLongerThanAWorkspaceNameStillGetsItsWorkspace(t *testing.T) {
 	h := newTree(t, "unused")
-	ctx := context.Background()
-	agents := NewAgents(h.m, filepath.Join(h.dir, "agents.json"))
+	agents := NewAgents(h.m)
 	long := "application-bot-" + strings.Repeat("a-long-company-and-role-", 4) + "2027"
 	if len([]rune(long)) <= 80 {
 		t.Fatalf("test id is only %d characters", len([]rune(long)))
 	}
-	id, err := agents.Workspace(ctx, long)
+	id, err := agents.Workspace(long)
 	if err != nil {
 		t.Fatalf("a long agent id has no workspace: %v", err)
 	}
@@ -105,14 +109,13 @@ func TestAnAgentIdLongerThanAWorkspaceNameStillGetsItsWorkspace(t *testing.T) {
 	if !ok || len([]rune(ws.Name)) > 80 || !strings.HasPrefix(long, ws.Name) {
 		t.Fatalf("workspace label %q does not cut the agent id", ws.Name)
 	}
-	if again, err := agents.Workspace(ctx, long); err != nil || again != id {
+	if again, err := agents.Workspace(long); err != nil || again != id {
 		t.Fatalf("a second look-up made %q, want %q: %v", again, id, err)
 	}
 }
 
 func TestLegacyFoldersBecomeWorkspaceProfilesOnceAndOthersStayUntouched(t *testing.T) {
 	h := newTree(t, "unused")
-	ctx := context.Background()
 	old := filepath.Join(h.dir, "browsers")
 	for _, f := range []string{"1", "2", "3"} {
 		writeFile(t, filepath.Join(old, "agent-a", f, "Default", "Cookies"), "cookies of "+f)
@@ -122,20 +125,19 @@ func TestLegacyFoldersBecomeWorkspaceProfilesOnceAndOthersStayUntouched(t *testi
 		writeFile(t, filepath.Join(old, "agent-b", f, "Default", "Cookies"), "b cookies of "+f)
 	}
 	writeFile(t, filepath.Join(old, "agent-c", "notes.txt"), "no folders")
-	agents := NewAgents(h.m, filepath.Join(h.dir, "agents.json"))
-	if err := MigrateLegacyProfiles(ctx, agents, h.profiles, old, h.dir); err != nil {
+	agents := NewAgents(h.m)
+	if err := MigrateLegacyProfiles(agents, h.profiles, old, h.dir); err != nil {
 		t.Fatal(err)
 	}
 
-	group := groupNamed(t, h, agentsGroup)
 	wsOf := func(agent string) string {
 		t.Helper()
-		id, err := agents.Workspace(ctx, agent)
+		id, err := agents.Workspace(agent)
 		if err != nil {
 			t.Fatal(err)
 		}
 		ws, _ := h.store.Workspace(id)
-		if ws.GroupID == nil || *ws.GroupID != group.ID || ws.Name != agent {
+		if ws.Owner == nil || ws.Owner.AgentID != agent || ws.Name != agent {
 			t.Fatalf("workspace of %s: %+v", agent, ws)
 		}
 		return id
@@ -168,7 +170,7 @@ func TestLegacyFoldersBecomeWorkspaceProfilesOnceAndOthersStayUntouched(t *testi
 	}
 
 	before := h.store.Tree()
-	if err := MigrateLegacyProfiles(ctx, NewAgents(h.m, filepath.Join(h.dir, "agents.json")), h.profiles, old, h.dir); err != nil {
+	if err := MigrateLegacyProfiles(NewAgents(h.m), h.profiles, old, h.dir); err != nil {
 		t.Fatal(err)
 	}
 	after := h.store.Tree()
@@ -182,18 +184,17 @@ func TestLegacyFoldersBecomeWorkspaceProfilesOnceAndOthersStayUntouched(t *testi
 
 func TestLegacyMoveInterruptedAfterTheWorkspaceWasMadeIsFinishedNotRepeated(t *testing.T) {
 	h := newTree(t, "unused")
-	ctx := context.Background()
 	old := filepath.Join(h.dir, "browsers")
 	writeFile(t, filepath.Join(old, "agent-a", "1", "Default", "Cookies"), "kept sign-in")
-	agents := NewAgents(h.m, filepath.Join(h.dir, "agents.json"))
-	ws, err := agents.Workspace(ctx, "agent-a")
+	agents := NewAgents(h.m)
+	ws, err := agents.Workspace("agent-a")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := writeRecord(h.dir, legacyPendingFile, map[string]string{"agent-a": filepath.Join(old, "agent-a", "1")}); err != nil {
 		t.Fatal(err)
 	}
-	if err := MigrateLegacyProfiles(ctx, NewAgents(h.m, filepath.Join(h.dir, "agents.json")), h.profiles, old, h.dir); err != nil {
+	if err := MigrateLegacyProfiles(NewAgents(h.m), h.profiles, old, h.dir); err != nil {
 		t.Fatal(err)
 	}
 	dir, _ := h.profiles.Dir(ws)
@@ -207,23 +208,22 @@ func TestLegacyMoveInterruptedAfterTheWorkspaceWasMadeIsFinishedNotRepeated(t *t
 
 func TestLegacyFolderIsNeverMovedOverAProfileThatHoldsData(t *testing.T) {
 	h := newTree(t, "unused")
-	ctx := context.Background()
 	old := filepath.Join(h.dir, "browsers")
 	writeFile(t, filepath.Join(old, "agent-a", "1", "Default", "Cookies"), "old")
-	agents := NewAgents(h.m, filepath.Join(h.dir, "agents.json"))
-	ws, err := agents.Workspace(ctx, "agent-a")
+	agents := NewAgents(h.m)
+	ws, err := agents.Workspace("agent-a")
 	if err != nil {
 		t.Fatal(err)
 	}
 	dir, _ := h.profiles.Dir(ws)
 	writeFile(t, filepath.Join(dir, "Default", "Cookies"), "in use")
-	if err := MigrateLegacyProfiles(ctx, agents, h.profiles, old, h.dir); err != nil {
+	if err := MigrateLegacyProfiles(agents, h.profiles, old, h.dir); err != nil {
 		t.Fatalf("an agent with a workspace is left alone: %v", err)
 	}
 	if err := writeRecord(h.dir, legacyPendingFile, map[string]string{"agent-a": filepath.Join(old, "agent-a", "1")}); err != nil {
 		t.Fatal(err)
 	}
-	if err := MigrateLegacyProfiles(ctx, agents, h.profiles, old, h.dir); err == nil {
+	if err := MigrateLegacyProfiles(agents, h.profiles, old, h.dir); err == nil {
 		t.Fatal("a profile that holds data was replaced")
 	}
 	if raw, _ := os.ReadFile(filepath.Join(dir, "Default", "Cookies")); string(raw) != "in use" {
@@ -254,7 +254,7 @@ func TestChooseLegacyFallsBackToFolderOneThenTheLowest(t *testing.T) {
 
 func legacyCookies(t *testing.T, h *harness, agents *Agents, agent string) string {
 	t.Helper()
-	ws, err := agents.Workspace(context.Background(), agent)
+	ws, err := agents.Workspace(agent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,13 +269,12 @@ func legacyCookies(t *testing.T, h *harness, agents *Agents, agent string) strin
 func TestLegacyOneAgentFailingDoesNotStopTheOthersAndIsRetried(t *testing.T) {
 	logs := captureLogs(t)
 	h := newTree(t, "unused")
-	ctx := context.Background()
 	old := filepath.Join(h.dir, "browsers")
 	writeFile(t, filepath.Join(old, "agent-a", "1", "Default", "Cookies"), "a")
 	writeFile(t, filepath.Join(old, "agent-a", legacySitesFile), "{not json")
 	writeFile(t, filepath.Join(old, "agent-b", "1", "Default", "Cookies"), "b")
-	agents := NewAgents(h.m, filepath.Join(h.dir, "agents.json"))
-	err := MigrateLegacyProfiles(ctx, agents, h.profiles, old, h.dir)
+	agents := NewAgents(h.m)
+	err := MigrateLegacyProfiles(agents, h.profiles, old, h.dir)
 	if err == nil || !strings.Contains(err.Error(), "agent-a") {
 		t.Fatalf("the failing agent is reported: %v", err)
 	}
@@ -286,8 +285,8 @@ func TestLegacyOneAgentFailingDoesNotStopTheOthersAndIsRetried(t *testing.T) {
 		t.Fatalf("log: %s", logs.String())
 	}
 	writeFile(t, filepath.Join(old, "agent-a", legacySitesFile), "{}")
-	agents = NewAgents(h.m, filepath.Join(h.dir, "agents.json"))
-	if err := MigrateLegacyProfiles(ctx, agents, h.profiles, old, h.dir); err != nil {
+	agents = NewAgents(h.m)
+	if err := MigrateLegacyProfiles(agents, h.profiles, old, h.dir); err != nil {
 		t.Fatal(err)
 	}
 	if got := legacyCookies(t, h, agents, "agent-a"); got != "a" {
@@ -297,21 +296,20 @@ func TestLegacyOneAgentFailingDoesNotStopTheOthersAndIsRetried(t *testing.T) {
 
 func TestLegacyMovesIntoAnEmptyWorkspaceTheHelperAlreadyMade(t *testing.T) {
 	h := newTree(t, "unused")
-	ctx := context.Background()
 	old := filepath.Join(h.dir, "browsers")
 	writeFile(t, filepath.Join(old, "agent-a", "1", "Default", "Cookies"), "sign-in")
-	agents := NewAgents(h.m, filepath.Join(h.dir, "agents.json"))
-	made, err := agents.Workspace(ctx, "agent-a")
+	agents := NewAgents(h.m)
+	made, err := agents.Workspace("agent-a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := MigrateLegacyProfiles(ctx, agents, h.profiles, old, h.dir); err != nil {
+	if err := MigrateLegacyProfiles(agents, h.profiles, old, h.dir); err != nil {
 		t.Fatal(err)
 	}
 	if got := legacyCookies(t, h, agents, "agent-a"); got != "sign-in" {
 		t.Fatalf("%q", got)
 	}
-	if ws, _ := agents.Workspace(ctx, "agent-a"); ws != made || len(h.store.Tree().Workspaces) != 1 {
+	if ws, _ := agents.Workspace("agent-a"); ws != made || len(h.store.Tree().Workspaces) != 1 {
 		t.Fatalf("the workspace the helper made is the one migrated into: %q %+v", ws, h.store.Tree().Workspaces)
 	}
 }
@@ -334,12 +332,11 @@ func TestLegacyCrashMidwayIsFinishedAndRerunChangesNothing(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newTree(t, "unused")
-			ctx := context.Background()
 			old := filepath.Join(h.dir, "browsers")
 			from := filepath.Join(old, "agent-a", "1")
 			writeFile(t, filepath.Join(from, "Default", "Cookies"), "sign-in")
-			agents := NewAgents(h.m, filepath.Join(h.dir, "agents.json"))
-			ws, err := agents.Workspace(ctx, "agent-a")
+			agents := NewAgents(h.m)
+			ws, err := agents.Workspace("agent-a")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -348,15 +345,15 @@ func TestLegacyCrashMidwayIsFinishedAndRerunChangesNothing(t *testing.T) {
 				t.Fatal(err)
 			}
 			crash(t, dest, from)
-			agents = NewAgents(h.m, filepath.Join(h.dir, "agents.json"))
-			if err := MigrateLegacyProfiles(ctx, agents, h.profiles, old, h.dir); err != nil {
+			agents = NewAgents(h.m)
+			if err := MigrateLegacyProfiles(agents, h.profiles, old, h.dir); err != nil {
 				t.Fatal(err)
 			}
 			if got := legacyCookies(t, h, agents, "agent-a"); got != "sign-in" {
 				t.Fatalf("%q", got)
 			}
 			before := h.store.Tree().Rev
-			if err := MigrateLegacyProfiles(ctx, NewAgents(h.m, filepath.Join(h.dir, "agents.json")), h.profiles, old, h.dir); err != nil || h.store.Tree().Rev != before {
+			if err := MigrateLegacyProfiles(NewAgents(h.m), h.profiles, old, h.dir); err != nil || h.store.Tree().Rev != before {
 				t.Fatalf("a re-run changes nothing: %v", err)
 			}
 			if _, err := os.Stat(filepath.Join(h.dir, legacyPendingFile)); !os.IsNotExist(err) {
@@ -369,18 +366,17 @@ func TestLegacyCrashMidwayIsFinishedAndRerunChangesNothing(t *testing.T) {
 func TestLegacyBlockedAgentBlocksOnlyItselfAndSaysItWillNotBeRetriedBlindly(t *testing.T) {
 	logs := captureLogs(t)
 	h := newTree(t, "unused")
-	ctx := context.Background()
 	old := filepath.Join(h.dir, "browsers")
 	writeFile(t, filepath.Join(old, "agent-a", "1", "Default", "Cookies"), "old")
 	writeFile(t, filepath.Join(old, "agent-b", "1", "Default", "Cookies"), "b")
-	agents := NewAgents(h.m, filepath.Join(h.dir, "agents.json"))
-	ws, _ := agents.Workspace(ctx, "agent-a")
+	agents := NewAgents(h.m)
+	ws, _ := agents.Workspace("agent-a")
 	dir, _ := h.profiles.Dir(ws)
 	writeFile(t, filepath.Join(dir, "Default", "Cookies"), "in use")
 	if err := writeRecord(h.dir, legacyPendingFile, map[string]string{"agent-a": filepath.Join(old, "agent-a", "1")}); err != nil {
 		t.Fatal(err)
 	}
-	err := MigrateLegacyProfiles(ctx, agents, h.profiles, old, h.dir)
+	err := MigrateLegacyProfiles(agents, h.profiles, old, h.dir)
 	if !errors.Is(err, errLegacyBlocked) {
 		t.Fatalf("%v", err)
 	}
@@ -389,5 +385,35 @@ func TestLegacyBlockedAgentBlocksOnlyItselfAndSaysItWillNotBeRetriedBlindly(t *t
 	}
 	if !strings.Contains(logs.String(), "will_retry_next_start=false") {
 		t.Fatalf("a blocked agent is not told it will be retried: %s", logs.String())
+	}
+}
+
+func TestTaskStatusKeepsItsAgentsWorkspaceLiveOnlyWhileItIsAwake(t *testing.T) {
+	h := newTree(t, "unused")
+	k := kitOn(t, h)
+	ws, err := k.agents.Workspace("agent-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := func() bool {
+		t.Helper()
+		w, _ := h.store.Workspace(ws)
+		return w.Live != nil && *w.Live
+	}
+	task := newTask("1", "agent-a", "look")
+	for status, want := range map[string]bool{"working": true, "paused": true, "idle": true, "asking": true, "asleep": false, "stopped": false, "": false} {
+		k.StatusChanged(task, "working")
+		if !live() {
+			t.Fatal("a working task makes the workspace live")
+		}
+		k.StatusChanged(task, status)
+		if live() != want {
+			t.Errorf("status %q: live %v, want %v", status, live(), want)
+		}
+	}
+	other := newTask("2", "agent-b", "look")
+	k.StatusChanged(other, "working")
+	if live() {
+		t.Fatal("another agent's task must not light this workspace")
 	}
 }

@@ -24,7 +24,7 @@ var first = NullableString{Set: true}
 
 func TestFavoritesKeepDisplayOrderAcrossWorkspaces(t *testing.T) {
 	h := newHarness(t)
-	one, two := h.workspace(t, "one", nil), h.workspace(t, "two", nil)
+	one, two := h.workspace(t, "one"), h.workspace(t, "two")
 	a, b, c, d := h.tab(t, one.ID, "https://a.example"), h.tab(t, one.ID, "https://b.example"),
 		h.tab(t, two.ID, "https://c.example"), h.tab(t, two.ID, "https://d.example")
 	h.favorite(t, a.ID, NullableString{})
@@ -52,7 +52,7 @@ func TestFavoritesKeepDisplayOrderAcrossWorkspaces(t *testing.T) {
 
 func TestFavoriteRules(t *testing.T) {
 	h := newHarness(t)
-	ws := h.workspace(t, "w", nil)
+	ws := h.workspace(t, "w")
 	a, b := h.tab(t, ws.ID, "https://a.example"), h.tab(t, ws.ID, "https://b.example")
 	_, err := h.PatchTab(a.ID, TabPatch{Favorite: ptr(true), Pinned: ptr(false)})
 	wantCode(t, err, 400, CodeInvalidRequest)
@@ -72,7 +72,7 @@ func TestFavoriteRules(t *testing.T) {
 
 func TestFavoritingPinsAndUnpinningClearsIt(t *testing.T) {
 	h := newHarness(t)
-	ws := h.workspace(t, "w", nil)
+	ws := h.workspace(t, "w")
 	a := h.tab(t, ws.ID, "https://a.example")
 	patched := h.favorite(t, a.ID, NullableString{})
 	if !patched.Tab.Favorite || !patched.Tab.Pinned || patched.Tab.ExpiresAt != nil {
@@ -89,7 +89,7 @@ func TestFavoritingPinsAndUnpinningClearsIt(t *testing.T) {
 
 func TestUnfavoriteReturnsToTheStoredPinnedPosition(t *testing.T) {
 	h := newHarness(t)
-	ws := h.workspace(t, "w", nil)
+	ws := h.workspace(t, "w")
 	a, b, c := h.tab(t, ws.ID, "https://a.example"), h.tab(t, ws.ID, "https://b.example"), h.tab(t, ws.ID, "https://c.example")
 	for _, id := range []string{a.ID, b.ID, c.ID} {
 		if _, err := h.PatchTab(id, TabPatch{Pinned: ptr(true)}); err != nil {
@@ -111,7 +111,7 @@ func TestUnfavoriteReturnsToTheStoredPinnedPosition(t *testing.T) {
 
 func TestFavoriteChangesCommitOnceAndNoOpsDoNot(t *testing.T) {
 	h := newHarness(t)
-	ws := h.workspace(t, "w", nil)
+	ws := h.workspace(t, "w")
 	a := h.tab(t, ws.ID, "https://a.example")
 	rev := h.Tree().Rev
 	h.favorite(t, a.ID, NullableString{})
@@ -128,7 +128,7 @@ func TestFavoriteChangesCommitOnceAndNoOpsDoNot(t *testing.T) {
 
 func TestMovingAFavoriteKeepsItAndItsPlace(t *testing.T) {
 	h := newHarness(t)
-	one, two := h.workspace(t, "one", nil), h.workspace(t, "two", nil)
+	one, two := h.workspace(t, "one"), h.workspace(t, "two")
 	a, b, c := h.tab(t, one.ID, "https://a.example"), h.tab(t, one.ID, "https://b.example"), h.tab(t, two.ID, "https://c.example")
 	for _, id := range []string{a.ID, b.ID, c.ID} {
 		h.favorite(t, id, NullableString{})
@@ -155,44 +155,30 @@ func TestMovingAFavoriteKeepsItAndItsPlace(t *testing.T) {
 	}
 }
 
-func TestDeletingAWorkspaceOrGroupRemovesAndCountsItsFavorites(t *testing.T) {
+func TestDeletingAWorkspaceRemovesAndCountsItsFavorites(t *testing.T) {
 	h := newHarness(t)
-	g, err := h.CreateGroup(GroupCreate{Name: "g"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	in1, in2, out := h.workspace(t, "in1", &g.ID), h.workspace(t, "in2", &g.ID), h.workspace(t, "out", nil)
-	a1, a2, b1, k := h.tab(t, in1.ID, "https://a1.example"), h.tab(t, in1.ID, "https://a2.example"),
-		h.tab(t, in2.ID, "https://b1.example"), h.tab(t, out.ID, "https://k.example")
-	h.tab(t, in1.ID, "https://plain.example")
-	for _, id := range []string{a1.ID, k.ID, a2.ID, b1.ID} {
+	in, out := h.workspace(t, "in"), h.workspace(t, "out")
+	a1, a2, k := h.tab(t, in.ID, "https://a1.example"), h.tab(t, in.ID, "https://a2.example"), h.tab(t, out.ID, "https://k.example")
+	h.tab(t, in.ID, "https://plain.example")
+	for _, id := range []string{a1.ID, k.ID, a2.ID} {
 		h.favorite(t, id, NullableString{})
 	}
-	n, err := h.DeleteWorkspace(in1.ID)
+	n, err := h.DeleteWorkspace(in.ID)
 	if err != nil || n != 2 {
 		t.Fatalf("deleted %d favorites, %v", n, err)
-	}
-	if got := favoriteIDs(h); !equalIDs(got, []string{k.ID, b1.ID}) {
-		t.Fatalf("favorites %v", got)
-	}
-	ev := h.sink.events[len(h.sink.events)-1].(WebDeletedEvent)
-	if ev.Kind != "workspace" || ev.ID != in1.ID || ev.FavoritesRemoved != 2 || ev.Rev != h.Tree().Rev || ev.Type != EventWebDeleted {
-		t.Fatalf("event %+v", ev)
-	}
-	if n, err = h.DeleteGroup(g.ID); err != nil || n != 1 {
-		t.Fatalf("group deleted %d favorites, %v", n, err)
 	}
 	if got := favoriteIDs(h); !equalIDs(got, []string{k.ID}) {
 		t.Fatalf("favorites %v", got)
 	}
-	if ev = h.sink.events[len(h.sink.events)-1].(WebDeletedEvent); ev.Kind != "group" || ev.FavoritesRemoved != 1 {
+	ev := h.sink.events[len(h.sink.events)-1].(WebDeletedEvent)
+	if ev.Kind != "workspace" || ev.ID != in.ID || ev.FavoritesRemoved != 2 || ev.Rev != h.Tree().Rev || ev.Type != EventWebDeleted {
 		t.Fatalf("event %+v", ev)
 	}
 }
 
 func TestDeletingAFavoriteTabRemovesItFromTheList(t *testing.T) {
 	h := newHarness(t)
-	ws := h.workspace(t, "w", nil)
+	ws := h.workspace(t, "w")
 	a, b := h.tab(t, ws.ID, "https://a.example"), h.tab(t, ws.ID, "https://b.example")
 	h.favorite(t, a.ID, NullableString{})
 	h.favorite(t, b.ID, NullableString{})
@@ -206,7 +192,7 @@ func TestDeletingAFavoriteTabRemovesItFromTheList(t *testing.T) {
 
 func TestFavoritesNeverExpire(t *testing.T) {
 	h := newHarness(t)
-	ws := h.workspace(t, "w", nil)
+	ws := h.workspace(t, "w")
 	fav, plain := h.tab(t, ws.ID, "https://fav.example"), h.tab(t, ws.ID, "https://plain.example")
 	h.favorite(t, fav.ID, NullableString{})
 	h.clock.advance(1000 * time.Hour)
@@ -223,7 +209,7 @@ func TestFavoritesSurviveARestart(t *testing.T) {
 	dir := t.TempDir()
 	clock := &fakeClock{t: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)}
 	h := openHarness(t, dir, clock)
-	ws := h.workspace(t, "w", nil)
+	ws := h.workspace(t, "w")
 	a, b := h.tab(t, ws.ID, "https://a.example"), h.tab(t, ws.ID, "https://b.example")
 	h.favorite(t, b.ID, NullableString{})
 	h.favorite(t, a.ID, first)
@@ -239,7 +225,7 @@ func TestFavoritesSurviveARestart(t *testing.T) {
 func TestTreeWhereTheListAndTheFlagsDisagreeIsRejected(t *testing.T) {
 	dir := t.TempDir()
 	h := openHarness(t, dir, &fakeClock{t: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)})
-	ws := h.workspace(t, "w", nil)
+	ws := h.workspace(t, "w")
 	a := h.tab(t, ws.ID, "https://a.example")
 	h.favorite(t, a.ID, NullableString{})
 	if err := h.Close(); err != nil {
@@ -264,7 +250,7 @@ func TestWorkspaceIdentity(t *testing.T) {
 	if err != nil || created.Workspace.Icon != "🧪" || created.Workspace.Color != "green" {
 		t.Fatalf("%+v %v", created, err)
 	}
-	plain := h.workspace(t, "plain", nil)
+	plain := h.workspace(t, "plain")
 	if plain.Icon != "" || plain.Color != "" {
 		t.Fatalf("no default is invented: %+v", plain)
 	}

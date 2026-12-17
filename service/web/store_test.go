@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -92,9 +93,9 @@ func openHarness(t *testing.T, dir string, clock *fakeClock) *harness {
 	return &harness{Store: s, dir: dir, clock: clock, sink: sink}
 }
 
-func (h *harness) workspace(t *testing.T, name string, group *string) Workspace {
+func (h *harness) workspace(t *testing.T, name string) Workspace {
 	t.Helper()
-	created, err := h.CreateWorkspace(WorkspaceCreate{Name: name, GroupID: group})
+	created, err := h.CreateWorkspace(WorkspaceCreate{Name: name})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,46 +146,39 @@ func wantCode(t *testing.T, err error, status int, code string) {
 	}
 }
 
-func TestGroupsAndWorkspacesStayTwoLevelsAndOrdered(t *testing.T) {
+func TestUserAndAgentWorkspacesAreOrderedApart(t *testing.T) {
 	h := newHarness(t)
-	school, _ := h.CreateGroup(GroupCreate{Name: "School"})
-	agents, _ := h.CreateGroup(GroupCreate{Name: "Agents"})
-	if _, err := h.UpdateGroup(agents.ID, GroupPatch{Order: ptr(0)}); err != nil {
+	a, b, c := h.workspace(t, "a"), h.workspace(t, "b"), h.workspace(t, "c")
+	agent, err := h.EnsureAgentWorkspace("finance", "finance")
+	if err != nil {
 		t.Fatal(err)
 	}
-	tree := h.Tree()
-	if tree.Groups[0].ID != agents.ID || tree.Groups[1].ID != school.ID || tree.Groups[0].Order != 0 || tree.Groups[1].Order != 1 {
-		t.Fatalf("groups %+v", tree.Groups)
+	if a.Order != 0 || b.Order != 1 || c.Order != 2 {
+		t.Fatalf("orders %d %d %d", a.Order, b.Order, c.Order)
 	}
-	a := h.workspace(t, "a", &school.ID)
-	b := h.workspace(t, "b", &school.ID)
-	top := h.workspace(t, "top", nil)
-	if a.Order != 0 || b.Order != 1 || top.Order != 0 || top.GroupID != nil {
-		t.Fatalf("orders a=%d b=%d top=%d", a.Order, b.Order, top.Order)
-	}
-	moved, err := h.UpdateWorkspace(top.ID, WorkspacePatch{GroupID: NullableString{Set: true, Value: &school.ID}, Order: ptr(0)})
-	if err != nil || moved.Order != 0 || *moved.GroupID != school.ID {
+	if moved, err := h.UpdateWorkspace(c.ID, WorkspacePatch{Order: ptr(0)}); err != nil || moved.Order != 0 {
 		t.Fatalf("move: %+v %v", moved, err)
 	}
-	tree = h.Tree()
-	if tree.Workspaces[0].ID != top.ID || tree.Workspaces[1].ID != a.ID || tree.Workspaces[2].ID != b.ID {
-		t.Fatalf("workspaces %+v", tree.Workspaces)
+	var got []string
+	for _, w := range h.Tree().Workspaces {
+		got = append(got, w.ID)
 	}
-	out, err := h.UpdateWorkspace(b.ID, WorkspacePatch{GroupID: NullableString{Set: true}})
-	if err != nil || out.GroupID != nil || out.Order != 0 {
-		t.Fatalf("to top level: %+v %v", out, err)
+	if !equalIDs(got, []string{c.ID, a.ID, b.ID, agent}) {
+		t.Fatalf("user workspaces by order, then agents: %v", got)
 	}
-	_, err = h.UpdateWorkspace(a.ID, WorkspacePatch{GroupID: NullableString{Set: true, Value: ptr("g-deadbeef")}})
-	wantCode(t, err, 404, CodeNotFound)
-	_, err = h.UpdateGroup(school.ID, GroupPatch{Order: ptr(5)})
+	_, err = h.UpdateWorkspace(a.ID, WorkspacePatch{Order: ptr(5)})
 	wantCode(t, err, 400, CodeInvalidRequest)
+	again, err := h.EnsureAgentWorkspace("finance", "other name")
+	if err != nil || again != agent {
+		t.Fatalf("an agent gets one workspace: %s %v", again, err)
+	}
 }
 
 func ptr[T any](v T) *T { return &v }
 
 func TestPinAndUnpinOrdering(t *testing.T) {
 	h := newHarness(t)
-	ws := h.workspace(t, "w", nil)
+	ws := h.workspace(t, "w")
 	a, b, c := h.tab(t, ws.ID, "https://a.example"), h.tab(t, ws.ID, "https://b.example"), h.tab(t, ws.ID, "https://c.example")
 	for _, id := range []string{c.ID, a.ID} {
 		if _, err := h.PatchTab(id, TabPatch{Pinned: ptr(true)}); err != nil {
@@ -233,7 +227,7 @@ func TestPinAndUnpinOrdering(t *testing.T) {
 
 func TestNoOpPatchDoesNotBumpRev(t *testing.T) {
 	h := newHarness(t)
-	ws := h.workspace(t, "w", nil)
+	ws := h.workspace(t, "w")
 	tab := h.tab(t, ws.ID, "https://a.example")
 	rev := h.Tree().Rev
 	if _, err := h.PatchTab(tab.ID, TabPatch{Pinned: ptr(false), WorkspaceID: &ws.ID}); err != nil {
@@ -246,7 +240,7 @@ func TestNoOpPatchDoesNotBumpRev(t *testing.T) {
 
 func TestMovingATabReopensItUnderANewID(t *testing.T) {
 	h := newHarness(t)
-	one, two := h.workspace(t, "one", nil), h.workspace(t, "two", nil)
+	one, two := h.workspace(t, "one"), h.workspace(t, "two")
 	keep := h.tab(t, one.ID, "https://keep.example")
 	moving := h.tab(t, one.ID, "https://moving.example")
 	if _, err := h.PatchTab(moving.ID, TabPatch{Pinned: ptr(true)}); err != nil {
@@ -282,7 +276,7 @@ func TestMovingATabReopensItUnderANewID(t *testing.T) {
 
 func TestDeleteWorkspaceRemovesTabsAndProfile(t *testing.T) {
 	h := newHarness(t)
-	ws, other := h.workspace(t, "w", nil), h.workspace(t, "other", nil)
+	ws, other := h.workspace(t, "w"), h.workspace(t, "other")
 	h.tab(t, ws.ID, "https://a.example")
 	h.tab(t, other.ID, "https://b.example")
 	if !h.profileExists(ws.ID) || !h.profileExists(other.ID) {
@@ -305,26 +299,6 @@ func TestDeleteWorkspaceRemovesTabsAndProfile(t *testing.T) {
 	wantCode(t, deleteErr(h.DeleteWorkspace(ws.ID)), 404, CodeNotFound)
 }
 
-func TestDeleteGroupDeletesEveryWorkspaceInIt(t *testing.T) {
-	h := newHarness(t)
-	g, _ := h.CreateGroup(GroupCreate{Name: "Agents"})
-	other, _ := h.CreateGroup(GroupCreate{Name: "School"})
-	a, b := h.workspace(t, "a", &g.ID), h.workspace(t, "b", &g.ID)
-	keep := h.workspace(t, "keep", &other.ID)
-	h.tab(t, a.ID, "https://a.example")
-	h.tab(t, keep.ID, "https://k.example")
-	if _, err := h.DeleteGroup(g.ID); err != nil {
-		t.Fatal(err)
-	}
-	if h.profileExists(a.ID) || h.profileExists(b.ID) || !h.profileExists(keep.ID) {
-		t.Fatal("group delete must remove every member's profile folder and no other")
-	}
-	tree := h.Tree()
-	if len(tree.Groups) != 1 || tree.Groups[0].ID != other.ID || len(tree.Workspaces) != 1 || len(tree.Tabs) != 1 {
-		t.Fatalf("tree %+v", tree)
-	}
-}
-
 func TestDeleteCommitsBeforeRemovingFoldersAndAFolderLeftBehindIsSweptAtStart(t *testing.T) {
 	dir := t.TempDir()
 	sink := &recordingSink{}
@@ -334,23 +308,18 @@ func TestDeleteCommitsBeforeRemovingFoldersAndAFolderLeftBehindIsSweptAtStart(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	g, _ := s.CreateGroup(GroupCreate{Name: "g"})
-	a, _ := s.CreateWorkspace(WorkspaceCreate{Name: "a", GroupID: &g.ID, URL: "https://a.example"})
-	b, _ := s.CreateWorkspace(WorkspaceCreate{Name: "b", GroupID: &g.ID, URL: "https://b.example"})
+	b, _ := s.CreateWorkspace(WorkspaceCreate{Name: "b", URL: "https://b.example"})
 	profiles.failIDs[b.Workspace.ID] = true
-	_, err = s.DeleteGroup(g.ID)
+	_, err = s.DeleteWorkspace(b.Workspace.ID)
 	wantCode(t, err, 500, CodeInternal)
 	tree := s.Tree()
-	if len(tree.Groups) != 0 || len(tree.Workspaces) != 0 || len(tree.Tabs) != 0 {
+	if len(tree.Workspaces) != 0 || len(tree.Tabs) != 0 {
 		t.Fatalf("the tree change is one commit and must not be half done: %+v", tree)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "profiles", a.Workspace.ID)); !os.IsNotExist(err) {
-		t.Fatal("the folder that could be removed is gone")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "profiles", b.Workspace.ID)); err != nil {
 		t.Fatal("the folder that could not be removed stays for the next start")
 	}
-	if ev := sink.events[len(sink.events)-1].(WebDeletedEvent); ev.Kind != "group" {
+	if ev := sink.events[len(sink.events)-1].(WebDeletedEvent); ev.Kind != "workspace" {
 		t.Fatalf("a delete that left a folder behind is still announced: %+v", ev)
 	}
 	profiles.failIDs = map[string]bool{}
@@ -365,7 +334,7 @@ func TestDeleteCommitsBeforeRemovingFoldersAndAFolderLeftBehindIsSweptAtStart(t 
 
 func TestOrphanScanTouchesOnlyUnownedWorkspaceFolders(t *testing.T) {
 	h := newHarness(t)
-	ws := h.workspace(t, "kept", nil)
+	ws := h.workspace(t, "kept")
 	root := filepath.Join(h.dir, "profiles")
 	for _, name := range []string{"w-0badf00d", "notes", "g-0badf00d", "w-xyz"} {
 		if err := os.MkdirAll(filepath.Join(root, name), 0o700); err != nil {
@@ -385,7 +354,7 @@ func TestOrphanScanTouchesOnlyUnownedWorkspaceFolders(t *testing.T) {
 
 func TestDeleteDoesNotHoldTheStoreLockWhileAProcessIsStopped(t *testing.T) {
 	h := newHarness(t)
-	ws := h.workspace(t, "w", nil)
+	ws := h.workspace(t, "w")
 	h.tab(t, ws.ID, "https://a.example")
 	entered, release := make(chan struct{}), make(chan struct{})
 	h.SetWorkspaceStopper(func(string, []string) error {
@@ -419,7 +388,7 @@ func TestDeleteDoesNotHoldTheStoreLockWhileAProcessIsStopped(t *testing.T) {
 
 func TestWorkspaceStaysWhenItsLastTabGoes(t *testing.T) {
 	h := newHarness(t)
-	ws := h.workspace(t, "w", nil)
+	ws := h.workspace(t, "w")
 	tab := h.tab(t, ws.ID, "https://a.example")
 	if err := h.DeleteTab(tab.ID); err != nil {
 		t.Fatal(err)
@@ -432,7 +401,7 @@ func TestWorkspaceStaysWhenItsLastTabGoes(t *testing.T) {
 
 func TestExpiryRemovesOnlyIdleUnpinnedTabs(t *testing.T) {
 	h := newHarness(t)
-	ws := h.workspace(t, "w", nil)
+	ws := h.workspace(t, "w")
 	old, pinned, held, fresh := h.tab(t, ws.ID, "https://old.example"), h.tab(t, ws.ID, "https://pinned.example"),
 		h.tab(t, ws.ID, "https://held.example"), h.tab(t, ws.ID, "https://fresh.example")
 	h.PatchTab(pinned.ID, TabPatch{Pinned: ptr(true)})
@@ -481,20 +450,21 @@ func TestRevOnlyIncreasesAndOnlyStructureBumpsIt(t *testing.T) {
 		}
 		last++
 	}
-	g, err := h.CreateGroup(GroupCreate{Name: "g"})
-	step("create group", err)
-	ws, err := h.CreateWorkspace(WorkspaceCreate{Name: "w", GroupID: &g.ID, URL: "https://a.example"})
+	ws, err := h.CreateWorkspace(WorkspaceCreate{Name: "w", URL: "https://a.example"})
 	step("create workspace", err)
 	_, err = h.PatchTab(ws.Tab.ID, TabPatch{Pinned: ptr(true)})
 	step("pin", err)
-	step("rename", func() error { _, err := h.UpdateGroup(g.ID, GroupPatch{Name: ptr("renamed")}); return err }())
+	step("rename", func() error {
+		_, err := h.UpdateWorkspace(ws.Workspace.ID, WorkspacePatch{Name: ptr("renamed")})
+		return err
+	}())
 	if err := h.UpdateTab(ws.Tab.ID, TabUpdate{Loading: ptr(true)}); err != nil {
 		t.Fatal(err)
 	}
 	if h.Tree().Rev != last {
 		t.Fatal("tab state changes must not bump rev")
 	}
-	if _, err := h.CreateGroup(GroupCreate{Name: ""}); err == nil || h.Tree().Rev != last {
+	if _, err := h.CreateWorkspace(WorkspaceCreate{Name: ""}); err == nil || h.Tree().Rev != last {
 		t.Fatal("a rejected change must not bump rev")
 	}
 	step("delete", h.DeleteTab(ws.Tab.ID))
@@ -512,8 +482,7 @@ func TestPersistenceRoundTripKeepsRevAndTabs(t *testing.T) {
 	dir := t.TempDir()
 	clock := &fakeClock{t: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)}
 	h := openHarness(t, dir, clock)
-	g, _ := h.CreateGroup(GroupCreate{Name: "School"})
-	ws := h.workspace(t, "Math", &g.ID)
+	ws := h.workspace(t, "Math")
 	tab := h.tab(t, ws.ID, "https://a.example")
 	live := TabLive
 	if err := h.UpdateTab(tab.ID, TabUpdate{State: &live, Loading: ptr(true), Title: ptr("A")}); err != nil {
@@ -526,13 +495,13 @@ func TestPersistenceRoundTripKeepsRevAndTabs(t *testing.T) {
 
 	again := openHarness(t, dir, clock)
 	got := again.Tree()
-	if got.Rev != want.Rev || len(got.Groups) != 1 || len(got.Workspaces) != 1 || len(got.Tabs) != 1 {
+	if got.Rev != want.Rev || len(got.Workspaces) != 1 || len(got.Tabs) != 1 {
 		t.Fatalf("reloaded %+v, want %+v", got, want)
 	}
 	if got.Tabs[0].State != TabFrozen || got.Tabs[0].Loading || got.Tabs[0].Title != "A" {
 		t.Fatalf("a tab that was live when Nas stopped loads frozen: %+v", got.Tabs[0])
 	}
-	if _, err := again.CreateGroup(GroupCreate{Name: "next"}); err != nil || again.Tree().Rev != want.Rev+1 {
+	if _, err := again.CreateWorkspace(WorkspaceCreate{Name: "next"}); err != nil || again.Tree().Rev != want.Rev+1 {
 		t.Fatalf("rev must continue after a restart: %v", err)
 	}
 }
@@ -541,14 +510,14 @@ func TestDebouncedStateWriteReachesDisk(t *testing.T) {
 	dir := t.TempDir()
 	clock := &fakeClock{t: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)}
 	h := openHarness(t, dir, clock)
-	ws := h.workspace(t, "w", nil)
+	ws := h.workspace(t, "w")
 	tab := h.tab(t, ws.ID, "https://a.example")
 	if err := h.UpdateTab(tab.ID, TabUpdate{Title: ptr("later")}); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		tree, err := readTree(filepath.Join(dir, "tree.json"))
+		tree, _, err := readTree(filepath.Join(dir, "tree.json"))
 		if err == nil && tree.Tabs[0].Title == "later" {
 			return
 		}
@@ -560,18 +529,21 @@ func TestDebouncedStateWriteReachesDisk(t *testing.T) {
 }
 
 func TestDamagedTreeFileIsRejected(t *testing.T) {
-	good := `{"schema":1,"rev":3,"groups":[{"id":"g-00000001","name":"G","order":0}],` +
-		`"workspaces":[{"id":"w-00000001","group_id":"g-00000001","name":"W","order":0,"created_at":"2026-12-16T12:00:00Z"}],"tabs":[]}`
+	good := `{"schema":2,"rev":3,` +
+		`"workspaces":[{"id":"w-00000001","name":"W","order":0,"created_at":"2026-12-16T12:00:00Z"}],"favorites":[],"tabs":[]}`
 	cases := map[string]string{
-		"not json":           `{"schema":1,"rev":`,
-		"wrong schema":       `{"schema":2,"rev":0,"groups":[],"workspaces":[],"tabs":[]}`,
-		"unknown field":      `{"schema":1,"rev":0,"groups":[],"workspaces":[],"tabs":[],"extra":1}`,
-		"dangling group":     `{"schema":1,"rev":0,"groups":[],"workspaces":[{"id":"w-00000001","group_id":"g-00000009","name":"W","order":0,"created_at":"2026-12-16T12:00:00Z"}],"tabs":[]}`,
-		"dangling workspace": `{"schema":1,"rev":0,"groups":[],"workspaces":[],"tabs":[{"id":"t-00000001","workspace_id":"w-00000009","state":"frozen","created_by":"user"}]}`,
-		"duplicate order":    `{"schema":1,"rev":0,"groups":[{"id":"g-00000001","name":"A","order":0},{"id":"g-00000002","name":"B","order":0}],"workspaces":[],"tabs":[]}`,
-		"path in id":         `{"schema":1,"rev":0,"groups":[],"workspaces":[{"id":"w-../../etc","name":"W","order":0,"created_at":"2026-12-16T12:00:00Z"}],"tabs":[]}`,
-		"empty name":         `{"schema":1,"rev":0,"groups":[{"id":"g-00000001","name":" ","order":0}],"workspaces":[],"tabs":[]}`,
-		"bad tab state":      good[:len(good)-len(`"tabs":[]}`)] + `"tabs":[{"id":"t-00000001","workspace_id":"w-00000001","state":"asleep","created_by":"user"}]}`,
+		"not json":            `{"schema":2,"rev":`,
+		"wrong schema":        `{"schema":3,"rev":0,"workspaces":[],"tabs":[]}`,
+		"unknown field":       `{"schema":2,"rev":0,"workspaces":[],"tabs":[],"extra":1}`,
+		"groups in schema 2":  `{"schema":2,"rev":0,"groups":[],"workspaces":[],"tabs":[]}`,
+		"dangling workspace":  `{"schema":2,"rev":0,"workspaces":[],"tabs":[{"id":"t-00000001","workspace_id":"w-00000009","state":"frozen","created_by":"user"}]}`,
+		"duplicate order":     `{"schema":2,"rev":0,"workspaces":[{"id":"w-00000001","name":"A","order":0,"created_at":"2026-12-16T12:00:00Z"},{"id":"w-00000002","name":"B","order":0,"created_at":"2026-12-16T12:00:00Z"}],"tabs":[]}`,
+		"path in id":          `{"schema":2,"rev":0,"workspaces":[{"id":"w-../../etc","name":"W","order":0,"created_at":"2026-12-16T12:00:00Z"}],"tabs":[]}`,
+		"empty name":          `{"schema":2,"rev":0,"workspaces":[{"id":"w-00000001","name":" ","order":0,"created_at":"2026-12-16T12:00:00Z"}],"tabs":[]}`,
+		"live without owner":  `{"schema":2,"rev":0,"workspaces":[{"id":"w-00000001","name":"W","live":true,"order":0,"created_at":"2026-12-16T12:00:00Z"}],"tabs":[]}`,
+		"owner without agent": `{"schema":2,"rev":0,"workspaces":[{"id":"w-00000001","name":"W","owner":{"kind":"agent","agent_id":""},"order":0,"created_at":"2026-12-16T12:00:00Z"}],"tabs":[]}`,
+		"one agent twice":     `{"schema":2,"rev":0,"workspaces":[{"id":"w-00000001","name":"A","owner":{"kind":"agent","agent_id":"x"},"order":0,"created_at":"2026-12-16T12:00:00Z"},{"id":"w-00000002","name":"B","owner":{"kind":"agent","agent_id":"x"},"order":1,"created_at":"2026-12-16T12:00:00Z"}],"tabs":[]}`,
+		"bad tab state":       good[:len(good)-len(`"tabs":[]}`)] + `"tabs":[{"id":"t-00000001","workspace_id":"w-00000001","state":"asleep","created_by":"user"}]}`,
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -602,7 +574,7 @@ func TestOpenRequiresItsInputs(t *testing.T) {
 
 func TestFailedWriteLeavesTheTreeAsItWas(t *testing.T) {
 	h := newHarness(t)
-	ws := h.workspace(t, "w", nil)
+	ws := h.workspace(t, "w")
 	rev := h.Tree().Rev
 	if err := os.Chmod(h.dir, 0o500); err != nil {
 		t.Skip("cannot make the directory read-only")
@@ -621,7 +593,7 @@ func TestFailedWriteLeavesTheTreeAsItWas(t *testing.T) {
 
 func TestTabStateEventsAreThrottledAndCarryRev(t *testing.T) {
 	h := newHarness(t)
-	ws := h.workspace(t, "w", nil)
+	ws := h.workspace(t, "w")
 	tab := h.tab(t, ws.ID, "https://a.example")
 	for i, title := range []string{"one", "two", "three"} {
 		if err := h.UpdateTab(tab.ID, TabUpdate{Title: ptr(title), Loading: ptr(i < 2)}); err != nil {
@@ -646,10 +618,10 @@ func TestTabStateEventsAreThrottledAndCarryRev(t *testing.T) {
 
 func TestTabStateRevGapTellsAClientItMissedAChange(t *testing.T) {
 	h := newHarness(t)
-	ws := h.workspace(t, "w", nil)
+	ws := h.workspace(t, "w")
 	tab := h.tab(t, ws.ID, "https://a.example")
 	clientRev := h.Tree().Rev
-	h.workspace(t, "created while the client was away", nil)
+	h.workspace(t, "created while the client was away")
 	if err := h.UpdateTab(tab.ID, TabUpdate{Title: ptr("x")}); err != nil {
 		t.Fatal(err)
 	}
@@ -670,3 +642,114 @@ func TestUpdateTabValidates(t *testing.T) {
 }
 
 func deleteErr(_ int, err error) error { return err }
+
+func TestLegacyTreeWithGroupsIsFlattenedOnce(t *testing.T) {
+	dir := t.TempDir()
+	legacy := `{"schema":1,"rev":7,` +
+		`"groups":[{"id":"g-00000001","name":"School","order":0},{"id":"g-00000002","name":"Agents","order":1}],` +
+		`"workspaces":[` +
+		`{"id":"w-00000001","group_id":"g-00000002","name":"finance","order":0,"created_at":"2026-12-16T12:00:00Z"},` +
+		`{"id":"w-00000002","group_id":"g-00000001","name":"Math","order":0,"created_at":"2026-12-16T12:00:00Z"},` +
+		`{"id":"w-00000003","group_id":null,"name":"Personal","order":0,"created_at":"2026-12-16T12:00:00Z"}],` +
+		`"favorites":[],"tabs":[{"id":"t-00000001","workspace_id":"w-00000001","state":"frozen","created_by":"agent:finance","order":0,"pinned":false,"favorite":false}]}`
+	if err := os.WriteFile(filepath.Join(dir, "tree.json"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sink := &recordingSink{}
+	clock := &fakeClock{t: time.Now()}
+	s, err := Open(Options{Dir: dir, Profiles: NewDirProfiles(filepath.Join(dir, "profiles")), Sink: sink, Now: clock.now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := s.Tree()
+	var names []string
+	for _, w := range tree.Workspaces {
+		names = append(names, w.Name)
+	}
+	if got := strings.Join(names, ","); got != "Personal,Math,finance" || tree.Rev != 8 || len(tree.Tabs) != 1 {
+		t.Fatalf("flattened tree %s rev %d tabs %d", got, tree.Rev, len(tree.Tabs))
+	}
+	raw, _ := os.ReadFile(filepath.Join(dir, "tree.json"))
+	if !strings.Contains(string(raw), `"schema": 2`) || strings.Contains(string(raw), "group") {
+		t.Fatalf("the file is rewritten as schema 2 right away: %s", raw)
+	}
+	adopted, already, missing, err := s.AdoptAgentOwners(map[string]string{"finance": "w-00000001", "ghost": "w-00000099"})
+	if err != nil || adopted != 1 || already != 0 || missing != 1 {
+		t.Fatalf("adopt %d %d %d %v", adopted, already, missing, err)
+	}
+	rev := s.Tree().Rev
+	adopted, already, _, err = s.AdoptAgentOwners(map[string]string{"finance": "w-00000001"})
+	if err != nil || adopted != 0 || already != 1 || s.Tree().Rev != rev {
+		t.Fatalf("a second adoption changes nothing: %d %d %v", adopted, already, err)
+	}
+	if id, ok := s.AgentWorkspace("finance"); !ok || id != "w-00000001" {
+		t.Fatalf("owner lookup: %s %v", id, ok)
+	}
+}
+
+func TestAgentWorkspaceLivenessFollowsTabsAndTasks(t *testing.T) {
+	h := newHarness(t)
+	ws, err := h.EnsureAgentWorkspace("finance", "finance")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := h.workspace(t, "mine")
+	live := func() bool {
+		t.Helper()
+		for _, w := range h.Tree().Workspaces {
+			if w.ID == user.ID && w.Live != nil {
+				t.Fatal("a user workspace has no live field")
+			}
+			if w.ID == ws {
+				return *w.Live
+			}
+		}
+		t.Fatal("workspace missing")
+		return false
+	}
+	rev := h.Tree().Rev
+	if live() {
+		t.Fatal("a new agent workspace with no task and no tab is not live")
+	}
+	if err := h.SetAgentTask("finance", "task/browser/1", true); err != nil || !live() || h.Tree().Rev != rev+1 {
+		t.Fatalf("a working task makes it live and bumps rev once: %v", err)
+	}
+	if err := h.SetAgentTask("finance", "task/browser/2", true); err != nil || h.Tree().Rev != rev+1 {
+		t.Fatalf("a second task changes nothing visible, so nothing is committed: %v", err)
+	}
+	h.SetAgentTask("finance", "task/browser/1", false)
+	if !live() {
+		t.Fatal("one task still keeps it live")
+	}
+	h.SetAgentTask("finance", "task/browser/2", false)
+	if live() {
+		t.Fatal("no tasks and no tabs: not live")
+	}
+	tab, err := h.CreateTabBy(ws, TabCreate{URL: "https://a.example"}, "agent:finance")
+	if err != nil || !live() {
+		t.Fatalf("a tab makes it live: %v", err)
+	}
+	if err := h.DeleteTab(tab.ID); err != nil || live() {
+		t.Fatalf("closing the last tab lets it go: %v", err)
+	}
+}
+
+func TestRemoveAgentWorkspaceDeletesTabsAndProfileAndIsIdempotent(t *testing.T) {
+	h := newHarness(t)
+	ws, _ := h.EnsureAgentWorkspace("finance", "finance")
+	h.tab(t, ws, "https://a.example")
+	h.SetAgentTask("finance", "task/browser/1", true)
+	out, err := h.RemoveAgentWorkspace("finance")
+	if err != nil || !out.Removed || out.WorkspaceID != ws || h.profileExists(ws) || len(h.Tree().Tabs) != 0 || len(h.Tree().Workspaces) != 0 {
+		t.Fatalf("%+v %v", out, err)
+	}
+	if out, err = h.RemoveAgentWorkspace("finance"); err != nil || out.Removed {
+		t.Fatalf("a second removal is a no-op: %+v %v", out, err)
+	}
+	again, _ := h.EnsureAgentWorkspace("finance", "finance")
+	for _, w := range h.Tree().Workspaces {
+		if w.ID == again && *w.Live {
+			t.Fatal("a task forgotten with the workspace must not keep the new one live")
+		}
+	}
+}

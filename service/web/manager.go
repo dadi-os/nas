@@ -56,6 +56,9 @@ type ManagerConfig struct {
 	Masker Masker
 	// Driver is told when the person drives a tab; nil pauses no task.
 	Driver TabDriver
+	// HaltAgent stops the browser tasks of an agent whose workspace is being removed; nil stops
+	// none.
+	HaltAgent func(agent string)
 	// ResolveFile turns a box path a file_chooser answer names into the file to attach, or
 	// refuses it. Required.
 	ResolveFile func(path string) (string, error)
@@ -114,7 +117,8 @@ type Manager struct {
 	iconCalls   map[string]*iconCall
 	iconFailed  map[string]time.Time
 	// resized holds the tabs a viewer sized while a paused task held them, under mu.
-	resized map[string]bool
+	resized   map[string]bool
+	haltAgent func(agent string)
 	// closing is set when Shutdown begins; no Chromium starts after it.
 	closing atomic.Bool
 	streamState
@@ -141,7 +145,7 @@ func NewManager(c ManagerConfig) (*Manager, error) {
 		iconResolve: func(ctx context.Context, host string) ([]net.IP, error) {
 			return net.DefaultResolver.LookupIP(ctx, "ip", host)
 		},
-		iconBackoff: []time.Duration{time.Second, 4 * time.Second}, iconCalls: map[string]*iconCall{}, iconFailed: map[string]time.Time{}, resized: map[string]bool{}}
+		iconBackoff: []time.Duration{time.Second, 4 * time.Second}, iconCalls: map[string]*iconCall{}, iconFailed: map[string]time.Time{}, resized: map[string]bool{}, haltAgent: c.HaltAgent}
 	m.initStreams(c)
 	c.Store.SetHoldObserver(m.holdChanged)
 	m.rtc = rtcState{transport: c.RTC, sessions: map[string]*rtcSession{}, perTab: map[string]int{}}
@@ -444,6 +448,18 @@ func (m *Manager) openNew(ctx context.Context, id string) (Tab, error) {
 		return Tab{}, err
 	}
 	return tab, nil
+}
+
+// RemoveAgentWorkspace deletes an agent's workspace: its browser tasks are halted first so none
+// is left driving a profile that goes away, then the workspace, its tabs and its profile folder.
+func (m *Manager) RemoveAgentWorkspace(agent string) (AgentWorkspaceRemoval, error) {
+	if _, ok := m.store.AgentWorkspace(agent); !ok {
+		return AgentWorkspaceRemoval{}, nil
+	}
+	if m.haltAgent != nil {
+		m.haltAgent(agent)
+	}
+	return m.store.RemoveAgentWorkspace(agent)
 }
 
 // UpdateWorkspace changes a workspace and applies a new permission policy to its running

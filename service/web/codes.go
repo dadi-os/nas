@@ -19,6 +19,9 @@ const (
 	CodeWebUnavailable = "web_unavailable"
 	// CodeFaviconNotFound is 404: the tab has no favicon on the box.
 	CodeFaviconNotFound = "favicon_not_found"
+	// CodeSystemOwned is 403: the user API may not create, change or delete an agent's workspace,
+	// or favorite, pin, reorder or move a tab in one.
+	CodeSystemOwned = "workspace_system_owned"
 	// CodeRTCFailed is 502: the WebRTC session could not be established.
 	CodeRTCFailed = "rtc_failed"
 )
@@ -34,14 +37,16 @@ const (
 
 // Log codes, stable for queries.
 const (
-	LogTreeLoaded       = "web_tree_loaded"
-	LogTreeInvalid      = "web_tree_invalid"
-	LogTreeWriteFailed  = "web_tree_write_failed"
-	LogTabExpired       = "web_tab_expired"
-	LogWorkspaceDeleted = "web_workspace_deleted"
-	LogProfileOrphaned  = "web_profile_orphaned"
-	LogGroupDeleted     = "web_group_deleted"
-	LogEventDropped     = "web_event_dropped"
+	LogTreeLoaded            = "web_tree_loaded"
+	LogTreeInvalid           = "web_tree_invalid"
+	LogTreeWriteFailed       = "web_tree_write_failed"
+	LogTabExpired            = "web_tab_expired"
+	LogWorkspaceDeleted      = "web_workspace_deleted"
+	LogProfileOrphaned       = "web_profile_orphaned"
+	LogAgentWorkspaceRemoved = "web_agent_workspace_removed"
+	LogAgentOwnersAdopted    = "web_agent_owners_adopted"
+	LogTreeMigrated          = "web_tree_migrated"
+	LogEventDropped          = "web_event_dropped"
 
 	LogEncoderSelected = "web_encoder_selected"
 	LogEncoderFailed   = "web_encoder_failed"

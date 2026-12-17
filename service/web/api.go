@@ -59,24 +59,6 @@ func Register(mux *http.ServeMux, m *Manager,
 	mux.HandleFunc("GET /web/tree", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.Tree())
 	})
-	mux.HandleFunc("POST /web/groups", func(w http.ResponseWriter, r *http.Request) {
-		var req GroupCreate
-		if decode(w, r, &req) {
-			g, err := s.CreateGroup(req)
-			reply(w, r, http.StatusCreated, g, err)
-		}
-	})
-	mux.HandleFunc("PATCH /web/groups/{id}", func(w http.ResponseWriter, r *http.Request) {
-		var req GroupPatch
-		if decode(w, r, &req) {
-			g, err := s.UpdateGroup(r.PathValue("id"), req)
-			reply(w, r, http.StatusOK, g, err)
-		}
-	})
-	mux.HandleFunc("DELETE /web/groups/{id}", func(w http.ResponseWriter, r *http.Request) {
-		favorites, err := s.DeleteGroup(r.PathValue("id"))
-		reply(w, r, http.StatusOK, DeleteResult{FavoritesRemoved: favorites}, err)
-	})
 	mux.HandleFunc("POST /web/workspaces", func(w http.ResponseWriter, r *http.Request) {
 		var req WorkspaceCreate
 		if decode(w, r, &req) {
@@ -87,20 +69,39 @@ func Register(mux *http.ServeMux, m *Manager,
 	mux.HandleFunc("PATCH /web/workspaces/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var req WorkspacePatch
 		if decode(w, r, &req) {
+			if err := s.userWorkspace(r.PathValue("id")); err != nil {
+				fail(w, r, err)
+				return
+			}
 			ws, err := m.UpdateWorkspace(r.Context(), r.PathValue("id"), req)
 			reply(w, r, http.StatusOK, ws, err)
 		}
 	})
 	mux.HandleFunc("DELETE /web/workspaces/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.userWorkspace(r.PathValue("id")); err != nil {
+			fail(w, r, err)
+			return
+		}
 		favorites, err := s.DeleteWorkspace(r.PathValue("id"))
 		reply(w, r, http.StatusOK, DeleteResult{FavoritesRemoved: favorites}, err)
 	})
 	mux.HandleFunc("POST /web/workspaces/{id}/tabs", func(w http.ResponseWriter, r *http.Request) {
 		var req TabCreate
 		if decode(w, r, &req) {
+			if err := s.userWorkspace(r.PathValue("id")); err != nil {
+				fail(w, r, err)
+				return
+			}
 			tab, err := m.CreateTab(r.Context(), r.PathValue("id"), req)
 			reply(w, r, http.StatusCreated, tab, err)
 		}
+	})
+	mux.HandleFunc("GET /web/agent-workspaces", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, AgentWorkspaceList{AgentWorkspaces: s.AgentWorkspaces()})
+	})
+	mux.HandleFunc("DELETE /web/agent-workspaces/{agent_id}", func(w http.ResponseWriter, r *http.Request) {
+		removal, err := m.RemoveAgentWorkspace(r.PathValue("agent_id"))
+		reply(w, r, http.StatusOK, removal, err)
 	})
 	mux.HandleFunc("GET /web/tabs/{id}", func(w http.ResponseWriter, r *http.Request) {
 		tab, err := m.Tab(r.PathValue("id"))
@@ -109,6 +110,10 @@ func Register(mux *http.ServeMux, m *Manager,
 	mux.HandleFunc("PATCH /web/tabs/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var req TabPatch
 		if decode(w, r, &req) {
+			if err := s.userTab(r.PathValue("id"), req.WorkspaceID); err != nil {
+				fail(w, r, err)
+				return
+			}
 			patched, err := m.PatchTab(r.Context(), r.PathValue("id"), req)
 			reply(w, r, http.StatusOK, patched, err)
 		}

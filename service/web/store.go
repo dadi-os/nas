@@ -70,7 +70,7 @@ type Options struct {
 	FlushDelay       time.Duration
 }
 
-// Store is the tree of groups, workspaces and tabs. One mutex guards every rule; each
+// Store is the tree of workspaces and tabs. One mutex guards every rule; each
 // structural change is applied to a copy, written to disk, and only then becomes visible, so a
 // failed write leaves the tree as it was.
 type Store struct {
@@ -84,15 +84,19 @@ type Store struct {
 	flushIn  time.Duration
 	dirty    *time.Timer
 	stopper  func(workspaceID string, tabs []string) error
-	// deleting is the ids of the workspaces and groups a delete is working on, under mu.
+	// deleting is the ids of the workspaces a delete is working on, under mu.
 	deleting map[string]bool
+	// agentMu serializes EnsureAgentWorkspace so one agent never gets two workspaces.
+	agentMu sync.Mutex
+	// agentTasks is, per agent, the helper tasks that keep its workspace live, under mu.
+	agentTasks map[string]map[string]bool
 	// holdObserver is told when a tab's attachments change; see SetHoldObserver.
 	holdObserver func(tab string)
 }
 
 // SetWorkspaceStopper installs the function that stops a workspace's Chromium and discards what
-// is kept for its tabs. Deleting a workspace or group calls it for each workspace, with the ids of
-// the tabs that go with it, before the tree changes, and a failure stops the delete. It runs
+// is kept for its tabs. Deleting a workspace calls it with the ids of the tabs that go with it,
+// before the tree changes, and a failure stops the delete. It runs
 // without the store's lock. Set it before the store serves requests.
 func (s *Store) SetWorkspaceStopper(stop func(workspaceID string, tabs []string) error) {
 	s.stopper = stop
@@ -108,10 +112,16 @@ func Open(o Options) (*Store, error) {
 		return nil, fmt.Errorf("create %s: %w", o.Dir, err)
 	}
 	path := filepath.Join(o.Dir, "tree.json")
-	tree, err := readTree(path)
+	tree, migrated, err := readTree(path)
 	if err != nil {
 		slog.Error("web tree invalid", "code", LogTreeInvalid, "err", err)
 		return nil, err
+	}
+	if migrated != nil {
+		if err := writeTree(path, tree); err != nil {
+			return nil, fmt.Errorf("write migrated %s: %w", path, err)
+		}
+		slog.Info("web tree migrated to flat workspaces", "code", LogTreeMigrated, "groups_dropped", migrated.Groups, "workspaces", len(tree.Workspaces))
 	}
 	for i := range tree.Tabs {
 		tab := &tree.Tabs[i]
@@ -127,17 +137,18 @@ func Open(o Options) (*Store, error) {
 		tree.Favorites = []string{}
 	}
 	normalize(&tree)
+	applyLive(&tree, nil)
 	interval := o.TabStateInterval
 	if interval == 0 {
 		interval = tabStateInterval
 	}
-	s := &Store{deleting: map[string]bool{}, path: path, profiles: o.Profiles, sink: o.Sink, now: o.Now, tree: tree, flushIn: o.FlushDelay}
+	s := &Store{deleting: map[string]bool{}, agentTasks: map[string]map[string]bool{}, path: path, profiles: o.Profiles, sink: o.Sink, now: o.Now, tree: tree, flushIn: o.FlushDelay}
 	if s.flushIn == 0 {
 		s.flushIn = flushDelay
 	}
 	s.throttle = newTabThrottle(interval, func(ev TabStateEvent) { o.Sink.Publish(ev) })
 	slog.Info("web tree loaded", "code", LogTreeLoaded, "rev", tree.Rev,
-		"groups", len(tree.Groups), "workspaces", len(tree.Workspaces), "tabs", len(tree.Tabs))
+		"workspaces", len(tree.Workspaces), "tabs", len(tree.Tabs))
 	return s, nil
 }
 
@@ -167,11 +178,6 @@ func newID(prefix string, taken func(string) bool) string {
 }
 
 func (t *Tree) hasID(id string) bool {
-	for _, g := range t.Groups {
-		if g.ID == id {
-			return true
-		}
-	}
 	for _, w := range t.Workspaces {
 		if w.ID == id {
 			return true
@@ -183,15 +189,6 @@ func (t *Tree) hasID(id string) bool {
 		}
 	}
 	return false
-}
-
-func (t *Tree) group(id string) *Group {
-	for i := range t.Groups {
-		if t.Groups[i].ID == id {
-			return &t.Groups[i]
-		}
-	}
-	return nil
 }
 
 func (t *Tree) workspace(id string) *Workspace {
@@ -214,7 +211,6 @@ func (t *Tree) tab(id string) *Tab {
 
 func (t Tree) clone() Tree {
 	c := Tree{Rev: t.Rev,
-		Groups:     append([]Group{}, t.Groups...),
 		Workspaces: append([]Workspace{}, t.Workspaces...),
 		Favorites:  append([]string{}, t.Favorites...),
 		Tabs:       append([]Tab{}, t.Tabs...)}
@@ -224,30 +220,13 @@ func (t Tree) clone() Tree {
 	return c
 }
 
-func sameGroup(a, b *string) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-// siblingGroups, siblingWorkspaces and siblingTabs return the ordered set one item sits in,
-// leaving out the item named skip.
-func (t *Tree) siblingGroups(skip string) []*Group {
-	var out []*Group
-	for i := range t.Groups {
-		if t.Groups[i].ID != skip {
-			out = append(out, &t.Groups[i])
-		}
-	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Order < out[j].Order })
-	return out
-}
-
-func (t *Tree) siblingWorkspaces(group *string, skip string) []*Workspace {
+// siblingWorkspaces and siblingTabs return the ordered set one item sits in, leaving out the
+// item named skip.
+// siblingWorkspaces is the user workspaces, or the agent workspaces when agents is true.
+func (t *Tree) siblingWorkspaces(agents bool, skip string) []*Workspace {
 	var out []*Workspace
 	for i := range t.Workspaces {
-		if w := &t.Workspaces[i]; w.ID != skip && sameGroup(w.GroupID, group) {
+		if w := &t.Workspaces[i]; w.ID != skip && (w.Owner != nil) == agents {
 			out = append(out, w)
 		}
 	}
@@ -285,30 +264,14 @@ func insertAt[T any](siblings []*T, item *T, index int, setOrder func(*T, int)) 
 	}
 }
 
-func setGroupOrder(g *Group, n int)         { g.Order = n }
 func setWorkspaceOrder(w *Workspace, n int) { w.Order = n }
 func setTabOrder(t *Tab, n int)             { t.Order = n }
 
 // normalize renumbers every sibling set 0..n-1 in its current order.
 func normalize(t *Tree) {
-	for i, g := range t.siblingGroups("") {
-		g.Order = i
-	}
-	seen := map[string]bool{}
-	var tops bool
-	for _, w := range t.Workspaces {
-		if w.GroupID == nil {
-			tops = true
-		} else if !seen[*w.GroupID] {
-			seen[*w.GroupID] = true
-			for i, s := range t.siblingWorkspaces(w.GroupID, "") {
-				s.Order = i
-			}
-		}
-	}
-	if tops {
-		for i, s := range t.siblingWorkspaces(nil, "") {
-			s.Order = i
+	for _, agents := range []bool{false, true} {
+		for i, w := range t.siblingWorkspaces(agents, "") {
+			w.Order = i
 		}
 	}
 	for _, w := range t.Workspaces {
@@ -323,21 +286,10 @@ func normalize(t *Tree) {
 // view returns the tree in contract order with expires_at filled in.
 func (s *Store) view(t Tree) Tree {
 	out := t.clone()
-	groupPos := map[string]int{}
-	for i, g := range t.siblingGroups("") {
-		groupPos[g.ID] = i
-	}
-	sort.SliceStable(out.Groups, func(i, j int) bool { return out.Groups[i].Order < out.Groups[j].Order })
-	key := func(w Workspace) int {
-		if w.GroupID == nil {
-			return -1
-		}
-		return groupPos[*w.GroupID]
-	}
 	sort.SliceStable(out.Workspaces, func(i, j int) bool {
 		a, b := out.Workspaces[i], out.Workspaces[j]
-		if key(a) != key(b) {
-			return key(a) < key(b)
+		if (a.Owner != nil) != (b.Owner != nil) {
+			return a.Owner == nil
 		}
 		return a.Order < b.Order
 	})
@@ -385,6 +337,7 @@ func (s *Store) commit(fn func(t *Tree) error) error {
 		return err
 	}
 	normalize(&next)
+	applyLive(&next, s.agentTasks)
 	next.Rev++
 	if err := writeTree(s.path, next); err != nil {
 		slog.Error("write web tree failed", "code", LogTreeWriteFailed, "err", err)
@@ -459,130 +412,46 @@ func cleanURL(raw string) (string, error) {
 	return raw, nil
 }
 
-// CreateGroup adds a group after the existing ones.
-func (s *Store) CreateGroup(req GroupCreate) (Group, error) {
-	name, err := cleanName(req.Name)
-	if err != nil {
-		return Group{}, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var g Group
-	err = s.commit(func(t *Tree) error {
-		g = Group{ID: newID("g", t.hasID), Name: name, Order: len(t.Groups)}
-		t.Groups = append(t.Groups, g)
-		return nil
-	})
-	return g, err
-}
-
-// UpdateGroup renames or reorders a group.
-func (s *Store) UpdateGroup(id string, req GroupPatch) (Group, error) {
-	if req.Name == nil && req.Order == nil {
-		return Group{}, invalid("nothing to change")
-	}
-	var name string
-	if req.Name != nil {
-		var err error
-		if name, err = cleanName(*req.Name); err != nil {
-			return Group{}, err
-		}
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	err := s.commit(func(t *Tree) error {
-		g := t.group(id)
-		if g == nil {
-			return missing("group", id)
-		}
-		if err := s.refuseDeleting(id); err != nil {
-			return err
-		}
-		if req.Name != nil {
-			g.Name = name
-		}
-		if req.Order != nil {
-			sibs := t.siblingGroups(id)
-			if *req.Order < 0 || *req.Order > len(sibs) {
-				return invalid("order must be between 0 and %d", len(sibs))
-			}
-			insertAt(sibs, g, *req.Order, setGroupOrder)
-		}
-		return nil
-	})
-	if err != nil {
-		return Group{}, err
-	}
-	return *s.tree.group(id), nil
-}
-
-// deletion is a delete in progress: the workspaces going, the group when a group goes, and the
-// ids of each workspace's tabs.
+// deletion is a delete in progress: the workspace going and the ids of its tabs.
 type deletion struct {
-	group      string
-	workspaces []string
-	tabs       map[string][]string
-}
-
-// DeleteGroup deletes every workspace in the group, with its tabs, favorites and profile folder,
-// and the group itself. It returns how many favorites went. See deleteAll for the order.
-func (s *Store) DeleteGroup(id string) (int, error) {
-	favorites, err := s.deleteAll(id, "")
-	if err == nil {
-		slog.Info("web group deleted", "code", LogGroupDeleted, "group", id, "favorites", favorites)
-	}
-	return favorites, err
+	workspace string
+	tabs      []string
 }
 
 // DeleteWorkspace deletes the workspace, its tabs, favorites, cookies, sign-ins and profile
-// folder. It returns how many favorites went.
+// folder. It returns how many favorites went. See deleteWorkspace for the order.
 func (s *Store) DeleteWorkspace(id string) (int, error) {
-	favorites, err := s.deleteAll("", id)
+	favorites, err := s.deleteWorkspace(id)
 	if err == nil {
 		slog.Info("web workspace deleted", "code", LogWorkspaceDeleted, "workspace", id, "favorites", favorites)
 	}
 	return favorites, err
 }
 
-// deleteAll removes a group with its workspaces, or one workspace, in this order, never holding
-// the store's lock while a process is killed or a folder removed: every workspace is marked as
-// going (new tabs and moves into it are refused), every Chromium is stopped, the tree change is
-// committed in one write, and only then are the profile folders removed. A failure before the
-// commit leaves everything as it was; a folder that cannot be removed after it is reported, logged
-// web_profile_orphaned, and removed by RemoveOrphanProfiles at the next start.
-func (s *Store) deleteAll(group, workspace string) (int, error) {
-	d, err := s.beginDelete(group, workspace)
+// deleteWorkspace removes a workspace in this order, never holding the store's lock while a
+// process is killed or a folder removed: the workspace is marked as going (new tabs and moves into
+// it are refused), its Chromium is stopped, the tree change is committed in one write, and only
+// then is the profile folder removed. A failure before the commit leaves everything as it was; a
+// folder that cannot be removed after it is reported, logged web_profile_orphaned, and removed by
+// RemoveOrphanProfiles at the next start.
+func (s *Store) deleteWorkspace(workspace string) (int, error) {
+	d, err := s.beginDelete(workspace)
 	if err != nil {
 		return 0, err
 	}
 	defer s.endDelete(d)
 	if s.stopper != nil {
-		for _, id := range d.workspaces {
-			if err := s.stopper(id, d.tabs[id]); err != nil {
-				return 0, internal("stop browser of workspace %s: %v", id, err)
-			}
+		if err := s.stopper(workspace, d.tabs); err != nil {
+			return 0, internal("stop browser of workspace %s: %v", workspace, err)
 		}
 	}
 	s.mu.Lock()
 	var favorites int
 	err = s.commit(func(t *Tree) error {
-		if group != "" {
-			if t.group(group) == nil {
-				return missing("group", group)
-			}
-		} else if t.workspace(workspace) == nil {
+		if t.workspace(workspace) == nil {
 			return missing("workspace", workspace)
 		}
-		favorites = s.dropWorkspaces(t, d.workspaces)
-		if group != "" {
-			groups := t.Groups[:0]
-			for _, g := range t.Groups {
-				if g.ID != group {
-					groups = append(groups, g)
-				}
-			}
-			t.Groups = groups
-		}
+		favorites = s.dropWorkspace(t, workspace)
 		return nil
 	})
 	rev := s.tree.Rev
@@ -591,70 +460,44 @@ func (s *Store) deleteAll(group, workspace string) (int, error) {
 		return 0, err
 	}
 	var removeErr error
-	for _, id := range d.workspaces {
-		if err := s.profiles.Remove(id); err != nil {
-			slog.Error("web profile folder left behind", "code", LogProfileOrphaned, "workspace", id, "err", err)
-			removeErr = err
-		}
+	if err := s.profiles.Remove(workspace); err != nil {
+		slog.Error("web profile folder left behind", "code", LogProfileOrphaned, "workspace", workspace, "err", err)
+		removeErr = err
 	}
-	kind, id := "workspace", workspace
-	if group != "" {
-		kind, id = "group", group
-	}
-	s.sink.Publish(WebDeletedEvent{Type: EventWebDeleted, Kind: kind, ID: id, FavoritesRemoved: favorites, Rev: rev, At: s.now().UTC()})
+	s.sink.Publish(WebDeletedEvent{Type: EventWebDeleted, Kind: "workspace", ID: workspace, FavoritesRemoved: favorites, Rev: rev, At: s.now().UTC()})
 	if removeErr != nil {
 		return favorites, internal("deleted, but a profile folder could not be removed (%v); it is removed at the next start", removeErr)
 	}
 	return favorites, nil
 }
 
-func (s *Store) beginDelete(group, workspace string) (deletion, error) {
+func (s *Store) beginDelete(workspace string) (deletion, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	d := deletion{group: group, tabs: map[string][]string{}}
-	if group != "" {
-		if s.tree.group(group) == nil {
-			return d, missing("group", group)
-		}
-		for _, w := range s.tree.Workspaces {
-			if w.GroupID != nil && *w.GroupID == group {
-				d.workspaces = append(d.workspaces, w.ID)
-			}
-		}
-	} else {
-		if s.tree.workspace(workspace) == nil {
-			return d, missing("workspace", workspace)
-		}
-		d.workspaces = []string{workspace}
+	d := deletion{workspace: workspace}
+	if s.tree.workspace(workspace) == nil {
+		return d, missing("workspace", workspace)
 	}
-	for _, id := range append([]string{group}, d.workspaces...) {
-		if id != "" && s.deleting[id] {
-			return d, Error{409, CodeBusy, id + " is already being deleted"}
-		}
+	if s.deleting[workspace] {
+		return d, Error{409, CodeBusy, workspace + " is already being deleted"}
 	}
 	for _, tab := range s.tree.Tabs {
-		d.tabs[tab.WorkspaceID] = append(d.tabs[tab.WorkspaceID], tab.ID)
+		if tab.WorkspaceID == workspace {
+			d.tabs = append(d.tabs, tab.ID)
+		}
 	}
-	if group != "" {
-		s.deleting[group] = true
-	}
-	for _, id := range d.workspaces {
-		s.deleting[id] = true
-	}
+	s.deleting[workspace] = true
 	return d, nil
 }
 
 func (s *Store) endDelete(d deletion) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.deleting, d.group)
-	for _, id := range d.workspaces {
-		delete(s.deleting, id)
-	}
+	delete(s.deleting, d.workspace)
 }
 
-// Deleting reports whether the workspace or group is being deleted: it takes no new tabs, and
-// nothing may start its Chromium.
+// Deleting reports whether the workspace is being deleted: it takes no new tabs, and nothing may
+// start its Chromium.
 func (s *Store) Deleting(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -700,23 +543,19 @@ func (s *Store) RemoveOrphanProfiles() ([]string, error) {
 	return orphans, first
 }
 
-// dropWorkspaces removes the named workspaces and their tabs from t and returns how many
-// favorites went with the tabs.
-func (s *Store) dropWorkspaces(t *Tree, ids []string) int {
-	drop := map[string]bool{}
-	for _, id := range ids {
-		drop[id] = true
-	}
+// dropWorkspace removes the workspace and its tabs from t and returns how many favorites went
+// with the tabs.
+func (s *Store) dropWorkspace(t *Tree, id string) int {
 	workspaces := t.Workspaces[:0]
 	for _, w := range t.Workspaces {
-		if !drop[w.ID] {
+		if w.ID != id {
 			workspaces = append(workspaces, w)
 		}
 	}
 	t.Workspaces = workspaces
 	tabs := t.Tabs[:0]
 	for _, tab := range t.Tabs {
-		if drop[tab.WorkspaceID] {
+		if tab.WorkspaceID == id {
 			s.throttle.forget(tab.ID)
 		} else {
 			tabs = append(tabs, tab)
@@ -740,16 +579,14 @@ func (t *Tree) dropStaleFavorites() int {
 	return removed
 }
 
-func (t *Tree) requireGroup(id *string) error {
-	if id != nil && t.group(*id) == nil {
-		return missing("group", *id)
-	}
-	return nil
+// CreateWorkspace allocates a profile folder and adds a user workspace last, with a first tab when
+// a URL is given.
+func (s *Store) CreateWorkspace(req WorkspaceCreate) (WorkspaceCreated, error) {
+	return s.createWorkspace(req, nil)
 }
 
-// CreateWorkspace allocates a profile folder and adds a workspace last in its group, with a
-// first tab when a URL is given.
-func (s *Store) CreateWorkspace(req WorkspaceCreate) (WorkspaceCreated, error) {
+// createWorkspace is CreateWorkspace for a workspace that belongs to owner, when one is given.
+func (s *Store) createWorkspace(req WorkspaceCreate, owner *Owner) (WorkspaceCreated, error) {
 	name, err := cleanName(req.Name)
 	if err != nil {
 		return WorkspaceCreated{}, err
@@ -772,17 +609,9 @@ func (s *Store) CreateWorkspace(req WorkspaceCreate) (WorkspaceCreated, error) {
 	var out WorkspaceCreated
 	var allocated string
 	err = s.commit(func(t *Tree) error {
-		if err := t.requireGroup(req.GroupID); err != nil {
-			return err
-		}
-		if req.GroupID != nil {
-			if err := s.refuseDeleting(*req.GroupID); err != nil {
-				return err
-			}
-		}
 		now := s.now().UTC()
-		w := Workspace{ID: newID("w", t.hasID), GroupID: req.GroupID, Name: name, Icon: icon, Color: color, CreatedAt: now,
-			Order: len(t.siblingWorkspaces(req.GroupID, ""))}
+		w := Workspace{ID: newID("w", t.hasID), Name: name, Icon: icon, Color: color, CreatedAt: now, Owner: owner,
+			Order: len(t.siblingWorkspaces(owner != nil, ""))}
 		if err := s.profiles.Allocate(w.ID); err != nil {
 			return internal("allocate profile for workspace %s: %v", w.ID, err)
 		}
@@ -818,9 +647,9 @@ func (s *Store) newTab(t *Tree, workspace, rawURL string, pinned bool, now time.
 		Attached: []Attachment{}}
 }
 
-// UpdateWorkspace renames, regroups or reorders a workspace.
+// UpdateWorkspace renames or reorders a workspace, or changes its look or permission policy.
 func (s *Store) UpdateWorkspace(id string, req WorkspacePatch) (Workspace, error) {
-	if req.Name == nil && !req.GroupID.Set && req.Order == nil && req.Permissions == nil && req.Icon == nil && req.Color == nil {
+	if req.Name == nil && req.Order == nil && req.Permissions == nil && req.Icon == nil && req.Color == nil {
 		return Workspace{}, invalid("nothing to change")
 	}
 	var icon, color string
@@ -856,11 +685,6 @@ func (s *Store) UpdateWorkspace(id string, req WorkspacePatch) (Workspace, error
 		if err := s.refuseDeleting(id); err != nil {
 			return err
 		}
-		if req.GroupID.Set && req.GroupID.Value != nil {
-			if err := s.refuseDeleting(*req.GroupID.Value); err != nil {
-				return err
-			}
-		}
 		if req.Name != nil {
 			w.Name = name
 		}
@@ -879,26 +703,12 @@ func (s *Store) UpdateWorkspace(id string, req WorkspacePatch) (Workspace, error
 				}
 			}
 		}
-		group := w.GroupID
-		if req.GroupID.Set {
-			if err := t.requireGroup(req.GroupID.Value); err != nil {
-				return err
+		if req.Order != nil {
+			sibs := t.siblingWorkspaces(w.Owner != nil, id)
+			if *req.Order < 0 || *req.Order > len(sibs) {
+				return invalid("order must be between 0 and %d", len(sibs))
 			}
-			group = req.GroupID.Value
-		}
-		if req.GroupID.Set || req.Order != nil {
-			sibs := t.siblingWorkspaces(group, id)
-			index := len(sibs)
-			if req.Order != nil {
-				index = *req.Order
-				if index < 0 || index > len(sibs) {
-					return invalid("order must be between 0 and %d", len(sibs))
-				}
-			} else if sameGroup(group, w.GroupID) {
-				index = w.Order
-			}
-			w.GroupID = group
-			insertAt(sibs, w, index, setWorkspaceOrder)
+			insertAt(sibs, w, *req.Order, setWorkspaceOrder)
 		}
 		return nil
 	})
@@ -1387,4 +1197,192 @@ func (s *Store) RunSweeper(stop <-chan struct{}, every time.Duration) {
 			}
 		}
 	}
+}
+
+// AgentWorkspace is the id of the workspace Nas made for agent.
+func (s *Store) AgentWorkspace(agent string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tree.agentWorkspace(agent)
+}
+
+func (t *Tree) agentWorkspace(agent string) (string, bool) {
+	for _, w := range t.Workspaces {
+		if w.Owner != nil && w.Owner.AgentID == agent {
+			return w.ID, true
+		}
+	}
+	return "", false
+}
+
+// EnsureAgentWorkspace returns the workspace of agent, making it, named name, the first time.
+func (s *Store) EnsureAgentWorkspace(agent, name string) (string, error) {
+	if agent == "" {
+		return "", invalid("an agent workspace needs an agent id")
+	}
+	s.agentMu.Lock()
+	defer s.agentMu.Unlock()
+	if id, ok := s.AgentWorkspace(agent); ok {
+		return id, nil
+	}
+	created, err := s.createWorkspace(WorkspaceCreate{Name: name}, &Owner{Kind: OwnerAgent, AgentID: agent})
+	if err != nil {
+		return "", err
+	}
+	return created.Workspace.ID, nil
+}
+
+// AgentWorkspaces lists every agent workspace.
+func (s *Store) AgentWorkspaces() []AgentWorkspaceRef {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := []AgentWorkspaceRef{}
+	for _, w := range s.tree.Workspaces {
+		if w.Owner != nil {
+			out = append(out, AgentWorkspaceRef{AgentID: w.Owner.AgentID, WorkspaceID: w.ID, Live: w.Live != nil && *w.Live})
+		}
+	}
+	return out
+}
+
+// RemoveAgentWorkspace deletes the workspace of agent with its tabs, favorites, cookies, sign-ins
+// and profile folder, the way DeleteWorkspace does without the user API's guard. A missing
+// workspace is not an error.
+func (s *Store) RemoveAgentWorkspace(agent string) (AgentWorkspaceRemoval, error) {
+	id, ok := s.AgentWorkspace(agent)
+	if !ok {
+		return AgentWorkspaceRemoval{}, nil
+	}
+	if _, err := s.deleteWorkspace(id); err != nil {
+		var e Error
+		if errors.As(err, &e) && e.Status == 404 {
+			return AgentWorkspaceRemoval{}, nil
+		}
+		return AgentWorkspaceRemoval{}, err
+	}
+	s.mu.Lock()
+	delete(s.agentTasks, agent)
+	s.mu.Unlock()
+	slog.Info("web agent workspace removed", "code", LogAgentWorkspaceRemoved, "agent", agent, "workspace", id)
+	return AgentWorkspaceRemoval{Removed: true, WorkspaceID: id}, nil
+}
+
+// SetAgentTask records whether task, a browser task of agent, keeps the agent's workspace live: it
+// does while it is working, paused, idle or asking. Any other status, or "" for a forgotten task,
+// lets go. It commits only when a workspace's Live changes.
+func (s *Store) SetAgentTask(agent, task string, live bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tasks := s.agentTasks[agent]
+	if live {
+		if tasks == nil {
+			tasks = map[string]bool{}
+			s.agentTasks[agent] = tasks
+		}
+		tasks[task] = true
+	} else {
+		delete(tasks, task)
+		if len(tasks) == 0 {
+			delete(s.agentTasks, agent)
+		}
+	}
+	probe := s.tree.clone()
+	if !applyLive(&probe, s.agentTasks) {
+		return nil
+	}
+	return s.commit(func(*Tree) error { return nil })
+}
+
+// applyLive sets Live on every agent workspace of t from its tabs and tasks, and on no other, and
+// reports whether any value changed.
+func applyLive(t *Tree, tasks map[string]map[string]bool) bool {
+	hasTab := map[string]bool{}
+	for _, tab := range t.Tabs {
+		hasTab[tab.WorkspaceID] = true
+	}
+	changed := false
+	for i := range t.Workspaces {
+		w := &t.Workspaces[i]
+		var want *bool
+		if w.Owner != nil {
+			live := hasTab[w.ID] || len(tasks[w.Owner.AgentID]) > 0
+			want = &live
+		}
+		if (want == nil) != (w.Live == nil) || want != nil && *want != *w.Live {
+			changed = true
+		}
+		w.Live = want
+	}
+	return changed
+}
+
+func systemOwned(what string) error {
+	return Error{403, CodeSystemOwned, what + " belongs to an agent; take over its tabs from the tab viewer and hand them back instead"}
+}
+
+// userWorkspace is nil unless id names a workspace the user's API may not change, which are the
+// agents'. A missing workspace is left for the call itself to report.
+func (s *Store) userWorkspace(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if w := s.tree.workspace(id); w != nil && w.Owner != nil {
+		return systemOwned("workspace " + id)
+	}
+	return nil
+}
+
+// userTab is nil unless changing the tab, or moving it to destination, would touch an agent's
+// workspace.
+func (s *Store) userTab(id string, destination *string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if tab := s.tree.tab(id); tab != nil {
+		if w := s.tree.workspace(tab.WorkspaceID); w != nil && w.Owner != nil {
+			return systemOwned("tab " + id)
+		}
+	}
+	if destination != nil {
+		if w := s.tree.workspace(*destination); w != nil && w.Owner != nil {
+			return systemOwned("workspace " + *destination)
+		}
+	}
+	return nil
+}
+
+// AdoptAgentOwners gives each workspace in agentToWorkspace (agent id to workspace id) the agent
+// as its owner, in one commit, and returns how many it changed, how many already had that owner
+// and how many named a workspace that does not exist or that another owner holds.
+//
+// BRIDGE: used only by the one-time conversion of workspaces made before owners existed.
+func (s *Store) AdoptAgentOwners(agentToWorkspace map[string]string) (adopted, already, missing int, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err = s.commit(func(t *Tree) error {
+		for agent, ws := range agentToWorkspace {
+			w := t.workspace(ws)
+			switch {
+			case w == nil || agent == "":
+				missing++
+			case w.Owner != nil && w.Owner.AgentID == agent:
+				already++
+			case w.Owner != nil:
+				missing++
+			default:
+				if _, taken := t.agentWorkspace(agent); taken {
+					missing++
+					continue
+				}
+				w.Owner = &Owner{Kind: OwnerAgent, AgentID: agent}
+				adopted++
+			}
+		}
+		if adopted == 0 {
+			return errNoChange
+		}
+		return nil
+	})
+	if errors.Is(err, errNoChange) {
+		return adopted, already, missing, nil
+	}
+	return adopted, already, missing, err
 }

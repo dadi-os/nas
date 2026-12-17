@@ -59,6 +59,8 @@ func TestFixturesRoundTrip(t *testing.T) {
 		{"event_web_changed.json", &WebChangedEvent{}},
 		{"event_web_deleted.json", &WebDeletedEvent{}},
 		{"workspace_deleted.json", &DeleteResult{}},
+		{"agent_workspaces.json", &AgentWorkspaceList{}},
+		{"agent_workspace_removed.json", &AgentWorkspaceRemoval{}},
 		{"workspace_create_identity.json", &WorkspaceCreate{}},
 		{"event_tab_state.json", &TabStateEvent{}},
 		{"event_tab_prompt_closed.json", &TabPromptClosedEvent{}},
@@ -212,7 +214,7 @@ func TestErrorFixtures(t *testing.T) {
 	}
 	strictDecode(t, fixture(t, "errors.json"), &all)
 	for _, code := range []string{CodeInvalidRequest, CodeNotFound, CodeConflict, CodeBusy, CodeInternal,
-		CodeFrozen, CodePromptClosed, CodeProfileUnavailable, CodeEncoderUnavailable, CodeRTCFailed, CodeStreamLimit, CodeFaviconNotFound} {
+		CodeFrozen, CodePromptClosed, CodeProfileUnavailable, CodeEncoderUnavailable, CodeRTCFailed, CodeStreamLimit, CodeFaviconNotFound, CodeSystemOwned} {
 		e, ok := all[code]
 		if !ok {
 			t.Errorf("no error fixture for %s", code)
@@ -265,5 +267,26 @@ func TestTreeFixtureFavoritesAndIdentity(t *testing.T) {
 	}
 	if err := validateTree(tree); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTreeFixtureHasUserAndAgentWorkspaces(t *testing.T) {
+	var tree Tree
+	strictDecode(t, fixture(t, "tree.json"), &tree)
+	var users, live, idle int
+	for _, w := range tree.Workspaces {
+		switch {
+		case w.Owner == nil && w.Live == nil:
+			users++
+		case w.Owner != nil && w.Owner.Kind == OwnerAgent && w.Live != nil && *w.Live:
+			live++
+		case w.Owner != nil && w.Live != nil:
+			idle++
+		default:
+			t.Errorf("workspace %s: owner %v live %v", w.ID, w.Owner, w.Live)
+		}
+	}
+	if users == 0 || live == 0 || idle == 0 {
+		t.Errorf("fixture needs user, live agent and idle agent workspaces: %d %d %d", users, live, idle)
 	}
 }

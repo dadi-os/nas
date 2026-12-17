@@ -24,9 +24,9 @@ type WebChangedEvent struct {
 	At   time.Time `json:"at"`
 }
 
-// WebDeletedEvent says a workspace or group was deleted and how many favorites went with it,
-// so every client can tell its user. It accompanies the web_changed event of the same commit.
-// Kind is workspace or group.
+// WebDeletedEvent says a workspace was deleted and how many favorites went with it, so every
+// client can tell its user. It accompanies the web_changed event of the same commit. Kind is
+// always workspace.
 type WebDeletedEvent struct {
 	Type             string    `json:"type"`
 	Kind             string    `json:"kind"`

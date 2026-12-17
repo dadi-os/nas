@@ -14,7 +14,7 @@ import (
 // kitOn is a browser kit over the harness's tree with a workspace for agent-a.
 func kitOn(t *testing.T, h *harness) *Kit {
 	t.Helper()
-	agents := NewAgents(h.m, h.dir+"/agents.json")
+	agents := NewAgents(h.m)
 	return New(h.m, agents, func(fn func() error) error { return fn() }, "", h.home, testSites(t))
 }
 
@@ -175,7 +175,7 @@ func TestATaskMayNotAttachToAnotherOwnersOrTheUsersWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, err := k.agents.Workspace(ctx, "agent-b")
+	other, err := k.agents.Workspace("agent-b")
 	if err != nil {
 		t.Fatal(err)
 	}

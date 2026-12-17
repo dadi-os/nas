@@ -24,7 +24,7 @@ func TestDamagedTreeLeavesNasUpAndWebAnswers503WithTheFileUntouched(t *testing.T
 		t.Fatal(err)
 	}
 	gate := web.NewGate(writeError)
-	up, err := startWeb(dir, "", host, newChangeBus(), nil, gate, 40000, []string{"lo"}, make(chan struct{}))
+	up, err := startWeb(dir, "", host, newChangeBus(), nil, nil, gate, 40000, []string{"lo"}, make(chan struct{}))
 	if err == nil || up != nil || !strings.Contains(err.Error(), tree) {
 		t.Fatalf("the error must name the file: %v", err)
 	}

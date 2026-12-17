@@ -1,6 +1,7 @@
 package main
 
 import (
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -20,6 +21,20 @@ func (d *tabDriver) Drive(tab string) {
 	if d.runner.Drive("browser", tab) {
 		d.bus.publish()
 	}
+}
+
+// haltAgent halts every browser task of agent that is awake, so none is left driving the
+// workspace that is about to be removed.
+func (d *tabDriver) haltAgent(agent string) {
+	for _, v := range d.runner.List() {
+		if v.Kind != "browser" || v.Owner != agent || v.Status == helpers.StatusAsleep || v.Status == helpers.StatusStopped {
+			continue
+		}
+		if _, err := d.runner.Halt(v.Kind, v.ID); err != nil {
+			slog.Error("browser task of a removed agent was not halted", "code", CodeInternal, "task", v.Task, "agent", agent, "err", err)
+		}
+	}
+	d.bus.publish()
 }
 
 // takeoverRoutes are the writes Ankur makes into a live terminal, with the kind of task whose
