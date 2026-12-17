@@ -92,6 +92,8 @@ type Supervisor struct {
 	mu    sync.Mutex
 	procs map[string]*proc
 	slots map[int]string
+	// portFree reports whether a debugging port can be bound; tests replace it.
+	portFree func(port int) bool
 	// launches counts starts, so every scope unit has a name no earlier one had.
 	launches int
 }
@@ -106,7 +108,7 @@ func NewSupervisor(cfg ProcessConfig) (*Supervisor, error) {
 	if cfg.Bin == "" || cfg.WebDir == "" {
 		return nil, errors.New("web supervisor needs a Chromium binary and a web directory")
 	}
-	return &Supervisor{cfg: cfg, procs: map[string]*proc{}, slots: map[int]string{}}, nil
+	return &Supervisor{cfg: cfg, procs: map[string]*proc{}, slots: map[int]string{}, portFree: portFree}, nil
 }
 
 // lowerBaseFlags trim Chromium's background work without changing what pages do: no component
@@ -209,7 +211,7 @@ func portFree(port int) bool {
 // allocate claims the lowest free slot whose port can be bound. The caller holds s.mu.
 func (s *Supervisor) allocate(ws string) (int, error) {
 	for slot := slotMin; slot <= slotMax; slot++ {
-		if _, taken := s.slots[slot]; !taken && portFree(cdpPortBase+slot) {
+		if _, taken := s.slots[slot]; !taken && s.portFree(cdpPortBase+slot) {
 			s.slots[slot] = ws
 			return slot, nil
 		}

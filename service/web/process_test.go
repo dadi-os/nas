@@ -52,6 +52,7 @@ func TestScopeUnitNamesAreNeverReusedOnASlot(t *testing.T) {
 
 func TestSlotsAreLowestFree(t *testing.T) {
 	s, _ := NewSupervisor(ProcessConfig{Bin: "c", WebDir: "/w"})
+	s.portFree = func(int) bool { return true }
 	a, _ := s.allocate("w-1")
 	b, _ := s.allocate("w-2")
 	delete(s.slots, a)
