@@ -743,3 +743,29 @@ func TestInputThatOpensADialogIsDeliveredAndInputAtTheDialogIsDropped(t *testing
 		t.Fatalf("input at an open dialog reached Chromium: %d new commands", after-before)
 	}
 }
+
+func TestViewportIsAppliedAgainWhenTheMainFrameCommits(t *testing.T) {
+	g := newMgr(t)
+	ws := g.workspace(t, "W")
+	tab := g.tab(t, ws.ID, "https://a.example/")
+	f := g.chromium(ws.ID)
+	if err := g.SetViewport(context.Background(), tab.ID, Viewport{Width: 700, Height: 500, DPR: 1}); err != nil {
+		t.Fatal(err)
+	}
+	sets := func() int { return len(f.called("Emulation.setDeviceMetricsOverride")) }
+	before := sets()
+	tg := f.targetBySession("SESSION2")
+	f.event(tg.sid, "Page.frameNavigated", map[string]any{"frame": map[string]any{"id": tg.id, "parentId": "x", "url": "https://a.example/frame"}})
+	f.event(tg.sid, "Page.frameNavigated", map[string]any{"frame": map[string]any{"id": tg.id, "url": "https://a.example/next"}})
+	eventually(t, "viewport applied again", func() bool { return sets() == before+1 })
+	calls := f.called("Emulation.setDeviceMetricsOverride")
+	var params map[string]any
+	_ = json.Unmarshal(calls[len(calls)-1].Params, &params)
+	if params["width"] != float64(700) || params["height"] != float64(500) {
+		t.Fatalf("reapplied %v", params)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if sets() != before+1 {
+		t.Fatalf("a subframe's navigation must not reapply the viewport: %d", sets()-before)
+	}
+}

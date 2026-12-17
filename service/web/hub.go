@@ -534,6 +534,20 @@ func (h *Hub) Cursor(target string) string {
 	return t.cursor
 }
 
+// reapplyViewport sets the page's emulated size again after its main frame committed a document.
+// Chromium drops a size set while a navigation was still pending, which is what a viewer's size
+// is when it arrives just after a tab was opened or woken, so the page would stay at the default.
+func (h *Hub) reapplyViewport(t *hubTab) {
+	t.mu.Lock()
+	vp := t.viewport
+	t.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	defer cancel()
+	if err := h.c.send(ctx, t.sid, "Emulation.setDeviceMetricsOverride", metrics(vp), nil); err != nil {
+		slog.Warn("reapply web viewport failed", "code", CodeInternal, "workspace", h.workspace, "target", t.target, "err", err)
+	}
+}
+
 func metrics(vp Viewport) map[string]any {
 	return map[string]any{"width": vp.Width, "height": vp.Height, "deviceScaleFactor": vp.DPR, "mobile": false}
 }
@@ -700,6 +714,16 @@ func (h *Hub) onPageEvent(t *hubTab, method string, raw json.RawMessage) {
 		}
 	case "Page.frameNavigated", "Page.navigatedWithinDocument":
 		h.requestRefresh(t)
+		if method == "Page.frameNavigated" {
+			var p struct {
+				Frame struct {
+					ParentID string `json:"parentId"`
+				} `json:"frame"`
+			}
+			if json.Unmarshal(raw, &p) == nil && p.Frame.ParentID == "" {
+				go h.reapplyViewport(t)
+			}
+		}
 	case "Page.javascriptDialogOpening":
 		var p struct {
 			Type    string `json:"type"`
