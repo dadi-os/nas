@@ -854,13 +854,9 @@ func (h *Hub) register(sid string, info targetInfo) *hubTab {
 
 // initTab sets a page up inside its session while Chromium holds it at start, then lets it run.
 func (h *Hub) initTab(t *hubTab, info targetInfo) {
-	sid := t.sid
 	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
 	defer cancel()
 	err := h.setupPage(ctx, t)
-	if err == nil {
-		err = h.c.send(ctx, sid, "Runtime.runIfWaitingForDebugger", nil, nil)
-	}
 	r := h.readyFor(t.target)
 	if err != nil {
 		slog.Error("web tab setup failed", "code", CodeInternal, "workspace", h.workspace, "target", t.target, "err", err)
@@ -887,11 +883,13 @@ func (h *Hub) initTab(t *hubTab, info targetInfo) {
 	}
 }
 
+// setupPage sets a page up and lets it run, as one batch ending in the resume. A page opened by
+// another page (a popup) is held by Chromium until it is resumed and answers no command before
+// that, so commands waited for one at a time would never be answered; sent together they are
+// handled in order as soon as the page is let go, and a page opened by Nas is set up before its
+// first request all the same.
 func (h *Hub) setupPage(ctx context.Context, t *hubTab) error {
-	for _, step := range []struct {
-		method string
-		params any
-	}{
+	calls := []Command{
 		{"Emulation.setFocusEmulationEnabled", map[string]any{"enabled": true}},
 		{"Emulation.setUserAgentOverride", h.ua},
 		{"Emulation.setDeviceMetricsOverride", metrics(t.viewport)},
@@ -901,12 +899,9 @@ func (h *Hub) setupPage(ctx context.Context, t *hubTab) error {
 		{"Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": cursorScript, "worldName": metaWorld}},
 		{"Runtime.addBinding", map[string]any{"name": metaBinding, "executionContextName": metaWorld}},
 		{"Fetch.enable", map[string]any{"handleAuthRequests": true, "patterns": []map[string]any{authPattern}}},
-	} {
-		if err := h.c.send(ctx, t.sid, step.method, step.params, nil); err != nil {
-			return err
-		}
+		{"Runtime.runIfWaitingForDebugger", nil},
 	}
-	return nil
+	return h.c.sendBatch(ctx, t.sid, calls)
 }
 
 // ReportCursor turns on the page's cursor reports for as long as the page lives. Chromium

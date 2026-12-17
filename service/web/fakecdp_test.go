@@ -56,6 +56,10 @@ type fakeTarget struct {
 	url, title      string
 	history         []string
 	index           int
+	// resumed and held model Chromium's hold on a page opened by another page: it answers no
+	// command until Runtime.runIfWaitingForDebugger, then answers the ones sent meanwhile in order.
+	resumed bool
+	held    []cdpMessage
 }
 
 type fakeCall struct {
@@ -254,6 +258,25 @@ func (f *fakeChromium) handle(msg cdpMessage) {
 	if child {
 		f.reply(msg.ID, msg.SessionID, map[string]any{}, "")
 		return
+	}
+	if tg != nil && tg.opener != "" {
+		f.mu.Lock()
+		if !tg.resumed {
+			if msg.Method != "Runtime.runIfWaitingForDebugger" {
+				tg.held = append(tg.held, msg)
+				f.mu.Unlock()
+				return
+			}
+			tg.resumed = true
+			held := tg.held
+			tg.held = nil
+			f.mu.Unlock()
+			for _, m := range held {
+				f.handle(m)
+			}
+		} else {
+			f.mu.Unlock()
+		}
 	}
 	if msg.SessionID != "" && tg == nil {
 		f.reply(msg.ID, msg.SessionID, nil, "Session with given id not found.")
