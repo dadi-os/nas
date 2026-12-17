@@ -7,6 +7,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 COPY *.go ./
 COPY helpers ./helpers
+COPY web ./web
 RUN CGO_ENABLED=0 go build -o /nas-service .
 
 FROM golang:1.23-bookworm AS test
@@ -22,6 +23,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY *.go ./
 COPY helpers ./helpers
+COPY web ./web
+COPY cmd ./cmd
 CMD ["go", "test", "./..."]
 
 FROM debian:bookworm-slim AS production
@@ -51,6 +54,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 COPY *.go ./
 COPY helpers ./helpers
+COPY web ./web
 COPY .air.toml ./
 EXPOSE 8080
 CMD ["air", "-c", ".air.toml"]
