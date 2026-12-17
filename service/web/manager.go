@@ -266,6 +266,11 @@ func (m *Manager) ensureHub(ctx context.Context, ws string, permissions map[stri
 			h.Close()
 		}
 	}
+	if err == nil {
+		if cookieErr := m.restoreSessionCookies(ctx, h, ws, dir); cookieErr != nil {
+			slog.Warn("restore web session cookies failed", "code", LogSessionCookies, "workspace", ws, "err", cookieErr)
+		}
+	}
 	if err != nil {
 		if stopErr := m.procs.Stop(ws); stopErr != nil {
 			slog.Error("stop web profile after failed start failed", "code", CodeInternal, "workspace", ws, "err", stopErr)
@@ -293,9 +298,17 @@ func (m *Manager) stopProcess(ws string) error {
 	delete(m.hubs, ws)
 	m.mu.Unlock()
 	if h != nil {
-		h.Quit()
+		m.quitHub(h, ws)
 	}
 	return m.procs.Stop(ws)
+}
+
+// quitHub keeps the workspace's session cookies and then shuts its Chromium down.
+func (m *Manager) quitHub(h *Hub, ws string) {
+	ctx, cancel := context.WithTimeout(context.Background(), captureTimeout)
+	m.saveSessionCookies(ctx, h, ws)
+	cancel()
+	h.Quit()
 }
 
 // stopIfIdle stops the workspace's Chromium when it has no live tab and none is opening.
@@ -311,7 +324,7 @@ func (m *Manager) stopIfIdle(ws string) {
 	delete(m.hubs, ws)
 	m.mu.Unlock()
 	if h != nil {
-		h.Quit()
+		m.quitHub(h, ws)
 	}
 	if err := m.procs.Stop(ws); err != nil {
 		slog.Error("stop idle web profile failed", "code", CodeInternal, "workspace", ws, "err", err)

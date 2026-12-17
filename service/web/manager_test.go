@@ -772,3 +772,39 @@ func TestViewportIsHeldWhenSomethingResizesThePage(t *testing.T) {
 		t.Fatalf("reapplied %v", params)
 	}
 }
+
+func TestSessionCookiesSurviveTheProcessStopping(t *testing.T) {
+	g := newMgr(t)
+	ws := g.workspace(t, "W")
+	tab := g.tab(t, ws.ID, "https://a.example/")
+	f := g.chromium(ws.ID)
+	f.mu.Lock()
+	f.cookies = []map[string]any{
+		{"name": "sid", "value": "s3cret", "domain": "a.example", "path": "/", "session": true, "secure": true, "httpOnly": true, "size": 9},
+		{"name": "keep", "value": "1", "domain": "a.example", "path": "/", "session": false, "expires": 2000000000.0},
+	}
+	f.mu.Unlock()
+	if _, err := g.Freeze(context.Background(), tab.ID); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "chromium stopped", func() bool { return len(g.procs.Running()) == 0 })
+	if _, err := g.Wake(context.Background(), tab.ID); err != nil {
+		t.Fatal(err)
+	}
+	calls := g.chromium(ws.ID).called("Storage.setCookies")
+	if len(calls) != 1 {
+		t.Fatalf("setCookies called %d times", len(calls))
+	}
+	var params struct {
+		Cookies []map[string]any `json:"cookies"`
+	}
+	if err := json.Unmarshal(calls[0].Params, &params); err != nil {
+		t.Fatal(err)
+	}
+	if len(params.Cookies) != 1 || params.Cookies[0]["name"] != "sid" || params.Cookies[0]["value"] != "s3cret" || params.Cookies[0]["httpOnly"] != true {
+		t.Fatalf("restored %v", params.Cookies)
+	}
+	if _, ok := params.Cookies[0]["size"]; ok {
+		t.Fatal("a field the protocol does not take was sent back")
+	}
+}

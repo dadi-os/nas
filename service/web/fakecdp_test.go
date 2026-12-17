@@ -40,6 +40,8 @@ type fakeChromium struct {
 	// metrics is each page's emulated size, as Emulation.setDeviceMetricsOverride last set it;
 	// a page without one is 1920x1080.
 	metrics map[string][2]float64
+	// cookies is what Storage.getCookies answers.
+	cookies []map[string]any
 	dialog  map[string]string
 	closing map[string]bool
 	// frameJPEG, when set, is what a started screencast sends first and what a screenshot returns.
@@ -267,6 +269,11 @@ func (f *fakeChromium) handle(msg cdpMessage) {
 		}
 	}
 	switch msg.Method {
+	case "Storage.getCookies":
+		f.mu.Lock()
+		list := append([]map[string]any{}, f.cookies...)
+		f.mu.Unlock()
+		f.reply(msg.ID, msg.SessionID, map[string]any{"cookies": list}, "")
 	case "Emulation.setDeviceMetricsOverride":
 		if tg != nil {
 			w, _ := p["width"].(float64)
