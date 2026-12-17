@@ -11,12 +11,12 @@ func TestTakeoverResourceNamesOnlyAnkursWrites(t *testing.T) {
 		method, path, kind, resource string
 		ok                           bool
 	}{
-		{http.MethodPost, "/browsers/3/input", "browser", "3", true},
 		{http.MethodPost, "/terminals/t7/keys", "terminal", "t7", true},
 		{http.MethodPost, "/terminals/t7/exec", "", "", false},
-		{http.MethodGet, "/browsers/3/input", "", "", false},
-		{http.MethodPost, "/browsers//input", "", "", false},
-		{http.MethodPost, "/browsers/3/x/input", "", "", false},
+		{http.MethodGet, "/terminals/t7/keys", "", "", false},
+		{http.MethodPost, "/terminals//keys", "", "", false},
+		{http.MethodPost, "/terminals/t7/x/keys", "", "", false},
+		{http.MethodPost, "/browsers/3/input", "", "", false},
 		{http.MethodPost, "/tasks/terminal/ab12/steer", "", "", false},
 	}
 	for _, c := range cases {

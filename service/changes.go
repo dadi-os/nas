@@ -166,9 +166,9 @@ func (b *changeBus) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// affectsSessions reports whether r can change what GET /browsers, GET /terminals or
-// GET /tasks return: starting or steering a task, and any write to a terminal (running a
-// command flips busy, keys move the working directory). Browser input is left out: it fires
+// affectsSessions reports whether r can change what GET /terminals or GET /tasks return:
+// starting or steering a task, and any write to a terminal (running a command flips busy, keys
+// move the working directory). Browser input is left out: it fires
 // constantly while someone drives a browser and changes no list.
 func affectsSessions(r *http.Request) bool {
 	if r.Method == http.MethodGet {

@@ -1,5 +1,5 @@
 [Unit]
-Description=Nas-managed Chromium and Xvfb, capped as one pool so browsers slow down or die before any Dadi module does
+Description=Nas-managed Chromium, capped as one pool so browsers slow down or die before any Dadi module does
 
 [Slice]
 MemoryHigh=50%

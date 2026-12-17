@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -28,4 +29,16 @@ func requireSeconds(key string) (time.Duration, error) {
 		return 0, fmt.Errorf("%s must be a positive whole number of seconds", key)
 	}
 	return time.Duration(n) * time.Second, nil
+}
+
+// defaultChromium is the product's Chromium binary on dadiOS (Fedora's chromium-browser).
+const defaultChromium = "chromium-browser"
+
+// chromiumBin is the Chromium to run: CHROMIUM_BIN, an optional override the Compose and dev
+// images set to chromium, else defaultChromium.
+func chromiumBin() string {
+	if bin := strings.TrimSpace(os.Getenv("CHROMIUM_BIN")); bin != "" {
+		return bin
+	}
+	return defaultChromium
 }

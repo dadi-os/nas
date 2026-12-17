@@ -74,7 +74,7 @@ func (el element) ready(ctx context.Context, ref string, need actionability) (fl
 	steady := false
 	reason := "not visible"
 	for {
-		if err := el.t.b.c.send(ctx, el.f.sess, "DOM.scrollIntoViewIfNeeded", map[string]any{"objectId": el.oid}, nil); err != nil {
+		if err := el.t.send(ctx, el.f.sess, "DOM.scrollIntoViewIfNeeded", map[string]any{"objectId": el.oid}, nil); err != nil {
 			reason = err.Error()
 		} else {
 			var st checkState
@@ -125,7 +125,7 @@ func (el element) box(ctx context.Context) (x, y, w, h float64, err error) {
 	var quads struct {
 		Quads [][]float64 `json:"quads"`
 	}
-	if err := el.t.b.c.send(ctx, el.f.sess, "DOM.getContentQuads", map[string]any{"objectId": el.oid}, &quads); err != nil {
+	if err := el.t.send(ctx, el.f.sess, "DOM.getContentQuads", map[string]any{"objectId": el.oid}, &quads); err != nil {
 		return 0, 0, 0, 0, err
 	}
 	found := false
@@ -151,7 +151,7 @@ func (el element) box(ctx context.Context) (x, y, w, h float64, err error) {
 		var owner struct {
 			BackendNodeID int64 `json:"backendNodeId"`
 		}
-		if err := el.t.b.c.send(ctx, parent.sess, "DOM.getFrameOwner", map[string]any{"frameId": cur.id}, &owner); err != nil {
+		if err := el.t.send(ctx, parent.sess, "DOM.getFrameOwner", map[string]any{"frameId": cur.id}, &owner); err != nil {
 			return 0, 0, 0, 0, err
 		}
 		var model struct {
@@ -159,7 +159,7 @@ func (el element) box(ctx context.Context) (x, y, w, h float64, err error) {
 				Content []float64 `json:"content"`
 			} `json:"model"`
 		}
-		if err := el.t.b.c.send(ctx, parent.sess, "DOM.getBoxModel", map[string]any{"backendNodeId": owner.BackendNodeID}, &model); err != nil {
+		if err := el.t.send(ctx, parent.sess, "DOM.getBoxModel", map[string]any{"backendNodeId": owner.BackendNodeID}, &model); err != nil {
 			return 0, 0, 0, 0, err
 		}
 		if len(model.Model.Content) < 2 {
@@ -321,7 +321,7 @@ func (t *Tab) Type(ctx context.Context, ref, text string, submit bool) (string, 
 			return "", err
 		}
 	default:
-		if err := t.b.c.send(ctx, t.sid, "Input.insertText", map[string]any{"text": text}, nil); err != nil {
+		if err := t.send(ctx, t.sid, "Input.insertText", map[string]any{"text": text}, nil); err != nil {
 			return "", err
 		}
 	}
@@ -413,7 +413,7 @@ func (t *Tab) Scroll(ctx context.Context, ref, direction string, amount int) err
 		if err != nil {
 			return err
 		}
-		return t.b.c.send(ctx, el.f.sess, "DOM.scrollIntoViewIfNeeded", map[string]any{"objectId": el.oid}, nil)
+		return t.send(ctx, el.f.sess, "DOM.scrollIntoViewIfNeeded", map[string]any{"objectId": el.oid}, nil)
 	}
 	frames, err := t.framesInOrder(ctx)
 	if err != nil {
@@ -435,7 +435,7 @@ func (t *Tab) Scroll(ctx context.Context, ref, direction string, amount int) err
 		if err := t.eval(ctx, frames[0], "[innerWidth, innerHeight]", &size); err != nil {
 			return err
 		}
-		return t.b.c.send(ctx, t.sid, "Input.dispatchMouseEvent", map[string]any{"type": "mouseWheel", "x": size[0] / 2, "y": size[1] / 2, "deltaX": 0, "deltaY": amount}, nil)
+		return t.send(ctx, t.sid, "Input.dispatchMouseEvent", map[string]any{"type": "mouseWheel", "x": size[0] / 2, "y": size[1] / 2, "deltaX": 0, "deltaY": amount}, nil)
 	}
 	return fmt.Errorf("scroll needs a ref, or direction up, down, top or bottom (got %q)", direction)
 }
@@ -656,7 +656,7 @@ func (t *Tab) Navigate(ctx context.Context, url, state string) (*Download, error
 	var out struct {
 		ErrorText string `json:"errorText"`
 	}
-	if err := t.b.c.send(ctx, t.sid, "Page.navigate", map[string]any{"url": url}, &out); err != nil {
+	if err := t.send(ctx, t.sid, "Page.navigate", map[string]any{"url": url}, &out); err != nil {
 		return nil, err
 	}
 	if out.ErrorText != "" {

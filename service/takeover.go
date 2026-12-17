@@ -7,12 +7,25 @@ import (
 	"github.com/dadi-os/nas/service/helpers"
 )
 
-// takeoverRoutes are the writes Ankur makes into a live view, with the kind of task whose
-// resource each one reaches. The helpers use CDP and /terminals/{id}/exec instead, so these
-// routes are his alone.
+// tabDriver is the browser tree's takeover hook: when Ankur drives a tab, every awake browser
+// task holding it is paused and the change is announced on bus. A task on another tab of the
+// same workspace keeps working.
+type tabDriver struct {
+	runner *helpers.Runner
+	bus    *changeBus
+}
+
+// Drive implements web.TabDriver.
+func (d *tabDriver) Drive(tab string) {
+	if d.runner.Drive("browser", tab) {
+		d.bus.publish()
+	}
+}
+
+// takeoverRoutes are the writes Ankur makes into a live terminal, with the kind of task whose
+// resource each one reaches. The helpers use /terminals/{id}/exec instead, so these routes are
+// his alone. Browser tabs reach the runner through tabDriver.
 var takeoverRoutes = []struct{ prefix, suffix, kind string }{
-	{"/browsers/", "/input", "browser"},
-	{"/browsers/", "/navigate", "browser"},
 	{"/terminals/", "/keys", "terminal"},
 }
 
@@ -35,10 +48,9 @@ func takeoverResource(r *http.Request) (kind, resource string, ok bool) {
 	return "", "", false
 }
 
-// withTakeover pauses a helper, whether working, idle or asking, the first time Ankur acts on
-// the browser or terminal it holds, before the input reaches the resource, and announces the
-// change on bus. Every later input only counts as activity, which keeps the task awake while
-// he drives.
+// withTakeover pauses a helper, whether working, idle or asking, the first time Ankur types
+// into the terminal it holds, before the input reaches the shell, and announces the change on
+// bus. Every later input only counts as activity, which keeps the task awake while he drives.
 func withTakeover(runner *helpers.Runner, bus *changeBus, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if kind, resource, ok := takeoverResource(r); ok && runner.Drive(kind, resource) {

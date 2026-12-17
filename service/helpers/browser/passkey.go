@@ -27,13 +27,13 @@ func (t *Tab) AddPasskey(ctx context.Context, p Passkey) error {
 	auth := t.authID
 	t.mu.Unlock()
 	if auth == "" {
-		if err := t.b.c.send(ctx, t.sid, "WebAuthn.enable", nil, nil); err != nil {
+		if err := t.send(ctx, t.sid, "WebAuthn.enable", nil, nil); err != nil {
 			return err
 		}
 		var added struct {
 			AuthenticatorID string `json:"authenticatorId"`
 		}
-		err := t.b.c.send(ctx, t.sid, "WebAuthn.addVirtualAuthenticator", map[string]any{"options": map[string]any{
+		err := t.send(ctx, t.sid, "WebAuthn.addVirtualAuthenticator", map[string]any{"options": map[string]any{
 			"protocol": "ctap2", "transport": "internal", "hasResidentKey": true, "hasUserVerification": true,
 			"isUserVerified": true, "automaticPresenceSimulation": true,
 		}}, &added)
@@ -45,17 +45,17 @@ func (t *Tab) AddPasskey(ctx context.Context, p Passkey) error {
 		t.authID = auth
 		t.mu.Unlock()
 	}
-	if err := t.b.c.send(ctx, t.sid, "WebAuthn.clearCredentials", map[string]any{"authenticatorId": auth}, nil); err != nil {
+	if err := t.send(ctx, t.sid, "WebAuthn.clearCredentials", map[string]any{"authenticatorId": auth}, nil); err != nil {
 		return err
 	}
-	err := t.b.c.send(ctx, t.sid, "WebAuthn.addCredential", map[string]any{"authenticatorId": auth, "credential": map[string]any{
+	err := t.send(ctx, t.sid, "WebAuthn.addCredential", map[string]any{"authenticatorId": auth, "credential": map[string]any{
 		"credentialId": p.CredentialID, "isResidentCredential": p.Resident, "rpId": p.RPID,
 		"privateKey": p.PrivateKey, "userHandle": p.UserHandle, "signCount": p.SignCount,
 	}}, nil)
 	if err != nil {
 		return fmt.Errorf("load passkey: %w", scrub(err, p.PrivateKey, p.CredentialID))
 	}
-	if err := t.b.c.send(ctx, t.sid, "Page.reload", nil, nil); err != nil {
+	if err := t.send(ctx, t.sid, "Page.reload", nil, nil); err != nil {
 		return err
 	}
 	return t.waitLoad(ctx, "load")

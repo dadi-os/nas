@@ -29,7 +29,6 @@ RUN dnf -y install \
     ripgrep \
     util-linux \
     procps-ng \
-    xorg-x11-server-Xvfb \
     chromium \
     dejavu-sans-fonts \
     liberation-fonts \
@@ -46,7 +45,6 @@ RUN dnf -y install \
     google-noto-sans-mono-fonts \
     librsvg2-tools \
     qrencode \
-    ImageMagick \
     ffmpeg-free \
     nftables \
     openssl \

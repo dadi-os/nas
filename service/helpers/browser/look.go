@@ -38,7 +38,7 @@ func (t *Tab) frameVisible(ctx context.Context, f *frame) (bool, error) {
 	var owner struct {
 		BackendNodeID int64 `json:"backendNodeId"`
 	}
-	if err := t.b.c.send(ctx, parent.sess, "DOM.getFrameOwner", map[string]any{"frameId": f.id}, &owner); err != nil {
+	if err := t.send(ctx, parent.sess, "DOM.getFrameOwner", map[string]any{"frameId": f.id}, &owner); err != nil {
 		return false, nil
 	}
 	var box struct {
@@ -47,7 +47,7 @@ func (t *Tab) frameVisible(ctx context.Context, f *frame) (bool, error) {
 			Height float64 `json:"height"`
 		} `json:"model"`
 	}
-	if err := t.b.c.send(ctx, parent.sess, "DOM.getBoxModel", map[string]any{"backendNodeId": owner.BackendNodeID}, &box); err != nil {
+	if err := t.send(ctx, parent.sess, "DOM.getBoxModel", map[string]any{"backendNodeId": owner.BackendNodeID}, &box); err != nil {
 		if strings.Contains(err.Error(), "box model") || strings.Contains(err.Error(), "layout object") {
 			return false, nil
 		}

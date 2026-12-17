@@ -80,7 +80,7 @@ func (t *Tab) sendPage(ctx context.Context, sess, method string, params, out any
 		case <-pctx.Done():
 		}
 	}()
-	err := t.b.c.send(pctx, sess, method, params, out)
+	err := t.send(pctx, sess, method, params, out)
 	if err != nil && ctx.Err() == nil && t.dialogNow() != nil {
 		return errDialogOpen
 	}

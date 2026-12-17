@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/dadi-os/nas/service/web"
 )
 
 const (
@@ -66,9 +68,10 @@ func (t *Tab) Upload(ctx context.Context, ref string, paths []string) (string, e
 	if len(paths) > 1 && !info.Multiple {
 		return "", fmt.Errorf("the file input behind %s accepts one file; %d were given", ref, len(paths))
 	}
-	if err := t.b.c.send(ctx, target.f.sess, "DOM.setFileInputFiles", map[string]any{"files": paths, "objectId": target.oid}, nil); err != nil {
+	if err := t.send(ctx, target.f.sess, "DOM.setFileInputFiles", map[string]any{"files": paths, "objectId": target.oid}, nil); err != nil {
 		return "", err
 	}
+	t.b.m.TaskHandled(t.id, web.PromptFileChooser)
 	if err := target.call(ctx, fileInfoFn, &info); err != nil {
 		return "", err
 	}
@@ -111,14 +114,6 @@ func (t *Tab) inputFromClick(ctx context.Context, ref string) (element, error) {
 	case <-t.chooser:
 	default:
 	}
-	if err := t.b.c.send(ctx, t.sid, "Page.setInterceptFileChooserDialog", map[string]any{"enabled": true}, nil); err != nil {
-		return element{}, err
-	}
-	defer func() {
-		off, cancel := context.WithTimeout(context.Background(), commandTimeout)
-		defer cancel()
-		_ = t.b.c.send(off, t.sid, "Page.setInterceptFileChooserDialog", map[string]any{"enabled": false}, nil)
-	}()
 	if err := t.Click(ctx, ref, false); err != nil {
 		return element{}, err
 	}
@@ -135,7 +130,7 @@ func (t *Tab) inputFromClick(ctx context.Context, ref string) (element, error) {
 					ObjectID string `json:"objectId"`
 				} `json:"object"`
 			}
-			if err := t.b.c.send(ctx, f.sess, "DOM.resolveNode", map[string]any{"backendNodeId": opened.node}, &node); err != nil {
+			if err := t.send(ctx, f.sess, "DOM.resolveNode", map[string]any{"backendNodeId": opened.node}, &node); err != nil {
 				return element{}, err
 			}
 			return element{t: t, f: f, oid: node.Object.ObjectID}, nil

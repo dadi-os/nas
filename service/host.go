@@ -20,8 +20,9 @@ const (
 )
 
 type hostRuntime struct {
-	stateDir    string
-	homeDir     string
+	stateDir string
+	homeDir  string
+	// browsersDir holds the old per-agent Chromium folders; BRIDGE: dropped with browser.MigrateLegacyProfiles.
 	browsersDir string
 	runDir      string
 	tmuxSocket  string
@@ -107,15 +108,6 @@ func (h *hostRuntime) ensureDirs() error {
 		h.tmuxSocket = filepath.Join(h.runDir, tmuxSocketName)
 	}
 
-	if err := os.MkdirAll(h.browsersDir, 0o755); err != nil {
-		return fmt.Errorf("mkdir browsers: %w", err)
-	}
-	if resolved, err := filepath.EvalSymlinks(h.browsersDir); err == nil {
-		h.browsersDir = resolved
-	}
-	if err := h.chownDadi(h.browsersDir); err != nil {
-		return err
-	}
 	if h.switchUser {
 		if err := os.Chown(h.runDir, h.dadiUID, h.dadiGID); err != nil {
 			return fmt.Errorf("chown run dir: %w", err)

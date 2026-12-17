@@ -1,6 +1,7 @@
 // Package browser is the browser helper's kit: its charter (charter.md), its tools, and the
-// Chromium it drives over the DevTools protocol on a per-agent Chromium folder. Nothing else
-// in Dadi opens or drives a browser.
+// tabs it drives over the DevTools protocol in a workspace of the browser tree. A helper owns
+// no browser: it holds tabs, and the hub of the workspace's Chromium gives it the one session
+// each page has.
 package browser
 
 import (
@@ -13,12 +14,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,19 +27,19 @@ import (
 	"github.com/dadi-os/nas/service/helpers"
 	"github.com/dadi-os/nas/service/helpers/sites"
 	"github.com/dadi-os/nas/service/helpers/vault"
+	"github.com/dadi-os/nas/service/web"
 )
 
 //go:embed charter.md
 var charter string
 
 const (
-	// idleSleep is how long a browser task may sit idle before its Chromium is stopped. Waking
-	// reopens the saved tabs, so a form filled and not yet saved is lost; it is long enough for
-	// an agent to wait on an emailed code, and the memory sweep sleeps the longest-idle browser
-	// sooner when the pool is short.
+	// idleSleep is how long a browser task may sit idle before it sleeps. Sleeping keeps its
+	// history and the tabs it holds; waking attaches to them again.
 	idleSleep = 30 * time.Minute
-	// stateTimeout bounds reading the open tabs for a task listing, which the runner does for
-	// each browser concurrently and outside its lock.
+	// wakeTimeout bounds attaching a task to its tabs, which may start a Chromium.
+	wakeTimeout = 90 * time.Second
+	// stateTimeout bounds reading the open tabs for a task listing.
 	stateTimeout = 3 * time.Second
 	// callTimeout bounds one tool call; downloadCallTimeout bounds the download tool, which waits for a file.
 	callTimeout         = 90 * time.Second
@@ -57,8 +57,8 @@ const (
 	extractMaxChars = 8_000
 	// downloadWait is how long a download started by a click or a URL may take to finish.
 	downloadWait = 120 * time.Second
-	// tabsNote is the memo key holding the URLs of the tabs a sleeping task reopens.
-	tabsNote = "tabs"
+	// createdNote is the memo key holding the ids of the tabs the task opened, as a JSON list.
+	createdNote = "created"
 	// profiledNote is the prefix of the memo keys marking the hosts whose site profile the task
 	// has already been shown.
 	profiledNote = "profiled:"
@@ -69,34 +69,16 @@ const (
 	toolNoteSite = "note_site"
 )
 
-// Launch is a Chromium that a Host started: its slot number and its DevTools websocket URL.
-type Launch struct {
-	ID     int
-	CDPURL string
-}
-
-// Host starts and stops Chromium (with its X display) for the kit.
-type Host interface {
-	// StartBrowser starts a browser on the Chromium folder at profileDir.
-	StartBrowser(profileDir string) (Launch, error)
-	// StopBrowser stops the browser started as id.
-	StopBrowser(id int)
-	// AsDadi runs fn with the filesystem identity of the user the terminal helper's shell runs
-	// as, so what fn creates in the dadi home belongs to that user.
-	AsDadi(fn func() error) error
-}
-
 // Kit is the browser helper kind.
 type Kit struct {
-	host        Host
-	chaavi      *vault.Client
-	home        string
-	browsersDir string
-	cgroup      string
-	profiles    *sites.Store
-	mu          sync.Mutex
-	sessions    map[string]*session
-	busy        map[string]bool
+	web      *web.Manager
+	agents   *Agents
+	asDadi   func(fn func() error) error
+	chaavi   *vault.Client
+	home     string
+	profiles *sites.Store
+	mu       sync.Mutex
+	sessions map[string]*session
 }
 
 // session is one task's running browser.
@@ -106,10 +88,8 @@ type session struct {
 	tabsErrAt      atomic.Int64
 	tabsErrSkipped atomic.Int64
 	mu             sync.Mutex
-	id             int
 	b              *Browser
 	agent          string
-	folder         string
 	// chaavi is the vault client acting as this task's helper.
 	chaavi *vault.Client
 	// failures lists the errors of the calls in a row that failed on each site.
@@ -122,19 +102,12 @@ type session struct {
 	shot *helpers.Image
 }
 
-// New builds the browser kit. browsersDir holds the per-agent Chromium folders
-// (<browsersDir>/<agent>/1..n), cgroup is the cgroup whose memory limits how many browsers
-// run, and home is the dadi home (downloads land in <home>/Inbox/Downloads). profiles holds what is
-// known of each site. It fails when the cgroup's memory cannot be read.
-func New(host Host, chaaviURL, home, browsersDir, cgroup string, profiles *sites.Store) (*Kit, error) {
-	if _, err := readCgroup(cgroup); err != nil {
-		return nil, fmt.Errorf("BROWSER_CGROUP %s: %w", cgroup, err)
-	}
-	return &Kit{
-		host: host, chaavi: vault.New(chaaviURL),
-		home: home, browsersDir: browsersDir, cgroup: cgroup, profiles: profiles,
-		sessions: map[string]*session{}, busy: map[string]bool{},
-	}, nil
+// New builds the browser kit. Its tasks work in the workspaces of m's tree, those of their
+// agents unless a steer names another (agents finds them). asDadi runs a function as the user
+// the terminal helper's shell runs as, so that files the browser helper makes belong to that
+// user; downloads land in <home>/Inbox/Downloads. profiles holds what is known of each site.
+func New(m *web.Manager, agents *Agents, asDadi func(fn func() error) error, chaaviURL, home string, profiles *sites.Store) *Kit {
+	return &Kit{web: m, agents: agents, asDadi: asDadi, chaavi: vault.New(chaaviURL), home: home, profiles: profiles, sessions: map[string]*session{}}
 }
 
 // Kind is "browser".
@@ -146,187 +119,235 @@ func (k *Kit) Charter() string { return charter }
 // IdleSleep is 30 minutes.
 func (k *Kit) IdleSleep() time.Duration { return idleSleep }
 
-// Room reports whether the browser cgroup has memory for one more browser.
-func (k *Kit) Room() (bool, error) {
-	m, err := readCgroup(k.cgroup)
-	if err != nil {
-		return false, err
-	}
-	return m.hasRoom(browserReserve), nil
-}
+// Room is always true: the browser tree admits each tab against the browsers' memory when it
+// opens or wakes, freezing the tabs nobody is using, and answers busy when nothing can yield.
+func (k *Kit) Room() (bool, error) { return true, nil }
 
 // downloadsDir is where downloads land.
 func (k *Kit) downloadsDir() string { return filepath.Join(k.home, helpers.DownloadsDir) }
 
-// Wake starts a browser for t on one of its owner's Chromium folders and reopens the tabs
-// it had when it slept.
+func label(t *helpers.Task) string { return "task/browser/" + t.ID }
+
+// failure turns an error of the browser tree into the runner's error with its status and code.
+func failure(err error) error {
+	var e web.Error
+	if errors.As(err, &e) {
+		return helpers.Error{Status: e.Status, Code: e.Code, Message: e.Message}
+	}
+	return err
+}
+
+// Wake attaches t to its tabs: the one its steer named, else the ones it already held, else a
+// new tab in its workspace, which is the steer's, else its agent's.
 func (k *Kit) Wake(t *helpers.Task) error {
 	if err := k.Sleep(t); err != nil {
 		return err
 	}
-	sites := sitesIn(t.Purpose)
-	var urls []string
-	if raw := t.Notes()[tabsNote]; raw != "" {
-		if err := json.Unmarshal([]byte(raw), &urls); err != nil {
-			return fmt.Errorf("saved tabs of task/browser/%s: %w", t.ID, err)
-		}
-		for _, u := range urls {
-			sites = append(sites, siteOf(u))
-		}
-	}
-	folder, err := k.takeFolder(t.Owner, t.Folder, sites)
-	if err != nil {
-		return err
-	}
-	launch, err := k.host.StartBrowser(filepath.Join(k.browsersDir, t.Owner, folder))
-	if err != nil {
-		k.release(t.Owner, folder)
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), wakeTimeout)
 	defer cancel()
-	b, err := Connect(ctx, launch.CDPURL, k.downloadsDir())
+	workspace, err := k.workspaceOf(t)
 	if err != nil {
-		k.host.StopBrowser(launch.ID)
-		k.release(t.Owner, folder)
 		return err
 	}
-	s := &session{id: launch.ID, b: b, agent: t.Owner, folder: folder, chaavi: k.chaavi.As("browser-helper:" + t.Owner)}
-	k.mu.Lock()
-	k.sessions[t.ID] = s
-	k.mu.Unlock()
-	t.Resource, t.Folder = strconv.Itoa(launch.ID), folder
-	t.Note("restore", "")
-	if failed := k.restoreTabs(ctx, b, urls); failed != "" {
-		t.Note("restore", failed)
+	b := Open(k.web, label(t), t.Owner, workspace, k.downloadsDir(), createdOf(t))
+	held := k.web.Store().TabsOf(label(t))
+	front := ""
+	switch {
+	case t.Tab != "" && k.exists(t.Tab):
+		if err := b.Hold(t.Tab, "idle"); err != nil {
+			return failure(err)
+		}
+		front = t.Tab
+	case len(held) > 0:
+		front = held[len(held)-1].ID
+	case t.Tab != "" && len(t.History) == 0:
+		return helpers.Error{Status: http.StatusNotFound, Code: "not_found", Message: fmt.Sprintf("tab %s does not exist", t.Tab)}
+	default:
+		tab, err := b.NewTab(ctx, "about:blank")
+		if err != nil {
+			_ = b.Close()
+			return failure(err)
+		}
+		front = tab.ID()
 	}
+	b.mu.Lock()
+	b.front = front
+	b.mu.Unlock()
+	k.mu.Lock()
+	k.sessions[t.ID] = &session{b: b, agent: t.Owner, chaavi: k.chaavi.As("browser-helper:" + t.Owner)}
+	k.mu.Unlock()
+	t.Resource = front
+	k.noteCreated(t, b)
 	return nil
 }
 
-// takeFolder reserves the Chromium folder a new browser of agent runs on and creates it when
-// it is new.
-func (k *Kit) takeFolder(agent, own string, sites []string) (string, error) {
-	if agent == "" || strings.ContainsAny(agent, "/\\") || agent == "." || agent == ".." {
-		return "", fmt.Errorf("owner %q cannot name a browser folder", agent)
+// exists reports whether the tab is in the tree.
+func (k *Kit) exists(id string) bool {
+	_, err := k.web.Store().Tab(id)
+	return err == nil
+}
+
+// workspaceOf is the workspace t works in: the one its steer named, the one of the tab its steer
+// named, else its agent's own.
+func (k *Kit) workspaceOf(t *helpers.Task) (string, error) {
+	if t.Tab != "" {
+		if d, err := k.web.Store().Tab(t.Tab); err == nil {
+			return d.WorkspaceID, nil
+		}
 	}
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	folders, err := agentFolders(k.browsersDir, agent, func(f string) bool { return k.busy[agent+"/"+f] })
+	if t.Workspace != "" {
+		if _, ok := k.web.Store().Workspace(t.Workspace); !ok {
+			return "", helpers.Error{Status: http.StatusNotFound, Code: "not_found", Message: fmt.Sprintf("workspace %s does not exist", t.Workspace)}
+		}
+		return t.Workspace, nil
+	}
+	ws, err := k.agents.Workspace(context.Background(), t.Owner)
+	return ws, failure(err)
+}
+
+// createdOf is the tabs t opened, as its notes say.
+func createdOf(t *helpers.Task) []string {
+	var ids []string
+	if raw := t.Notes()[createdNote]; raw != "" {
+		_ = json.Unmarshal([]byte(raw), &ids)
+	}
+	return ids
+}
+
+// noteCreated keeps the ids of the tabs b opened in t's notes.
+func (k *Kit) noteCreated(t *helpers.Task, b *Browser) {
+	raw, err := json.Marshal(b.Created())
 	if err != nil {
-		return "", err
+		return
 	}
-	name, create := chooseFolder(folders, own, sites)
-	if create {
-		if err := os.MkdirAll(filepath.Join(k.browsersDir, agent, name), 0o755); err != nil {
-			return "", err
-		}
-	}
-	k.busy[agent+"/"+name] = true
-	return name, nil
+	t.Note(createdNote, string(raw))
 }
 
-// release frees a Chromium folder for the next browser.
-func (k *Kit) release(agent, folder string) {
-	k.mu.Lock()
-	delete(k.busy, agent+"/"+folder)
-	k.mu.Unlock()
-}
-
-// restoreTabs reopens urls in the fresh browser and returns a note naming those that did
-// not load.
-func (k *Kit) restoreTabs(ctx context.Context, b *Browser, urls []string) string {
-	var failed []string
-	for i, u := range urls {
-		var tab *Tab
-		var err error
-		if i == 0 {
-			tab, err = b.Tab(ctx, "")
-		} else {
-			tab, err = b.NewTab(ctx, "about:blank")
-		}
-		if err == nil {
-			_, err = tab.Navigate(ctx, u, "domcontentloaded")
-		}
-		if err != nil {
-			failed = append(failed, fmt.Sprintf("%s (%v)", u, err))
-		}
-	}
-	if len(failed) == 0 {
-		return ""
-	}
-	return "tabs that did not reopen: " + strings.Join(failed, "; ")
-}
-
-// Sleep records t's open tabs and the sites its folder held, then stops its browser. The
-// Chromium folder stays with the agent.
+// Sleep lets go of t's tabs. They stay in their workspace, held by the task, until it wakes.
 func (k *Kit) Sleep(t *helpers.Task) error {
-	k.mu.Lock()
-	s := k.sessions[t.ID]
-	delete(k.sessions, t.ID)
-	k.mu.Unlock()
+	s := k.take(t)
 	if s == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
-	defer cancel()
-	if err := k.saveTabs(ctx, t, s); err != nil && !s.b.Closed() {
-		slog.Error("browser tabs not saved at sleep", "code", "internal_error", "task", "browser/"+t.ID, "err", err)
-	}
+	k.noteCreated(t, s.b)
 	if err := s.b.Close(); err != nil {
-		slog.Error("browser connection close failed", "code", "internal_error", "task", "browser/"+t.ID, "err", err)
+		slog.Error("browser close failed", "code", "internal_error", "task", "browser/"+t.ID, "err", err)
 	}
-	k.host.StopBrowser(s.id)
-	k.release(s.agent, s.folder)
 	t.Resource = ""
 	return nil
 }
 
-// Halt stops t's browser as Sleep does; Chromium and its child processes end with it.
-func (k *Kit) Halt(t *helpers.Task) error { return k.Sleep(t) }
+// take removes and returns t's session.
+func (k *Kit) take(t *helpers.Task) *session {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	s := k.sessions[t.ID]
+	delete(k.sessions, t.ID)
+	return s
+}
 
-// State lists the open tabs with their URL and title, or the tabs a sleeping task reopens.
+// Park freezes the tabs t holds, which a paused task left for long enough. Waking one is the
+// next call that needs it.
+func (k *Kit) Park(t *helpers.Task) error {
+	if err := k.Sleep(t); err != nil {
+		return err
+	}
+	var first error
+	for _, tab := range k.web.Store().TabsOf(label(t)) {
+		ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+		_, err := k.web.Freeze(ctx, tab.ID)
+		cancel()
+		if err != nil && first == nil {
+			first = failure(err)
+		}
+	}
+	return first
+}
+
+// Halt cuts short the commands t has running and closes the tabs it opened that are unpinned
+// and that nobody else has driven; the rest stay where they are, no longer held.
+func (k *Kit) Halt(t *helpers.Task) error {
+	created := createdOf(t)
+	if s := k.take(t); s != nil {
+		created = append(created, s.b.Created()...)
+		_ = s.b.Close()
+	}
+	var first error
+	for _, id := range created {
+		d, err := k.web.Store().Tab(id)
+		if err != nil || d.Pinned || d.UserTouchedAt != nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+		err = k.web.ForceClose(ctx, id)
+		cancel()
+		if err != nil && first == nil {
+			first = failure(err)
+		}
+	}
+	t.Note(createdNote, "")
+	t.Resource = ""
+	return first
+}
+
+// Holds reports whether t holds the tab resource.
+func (k *Kit) Holds(t *helpers.Task, resource string) bool {
+	return k.web.Store().HeldBy(label(t), resource)
+}
+
+// StatusChanged shows t's status on the tabs it holds, where the browser tree reads it to keep
+// working and paused tabs from being frozen. A forgotten task (status "") is let go of them.
+func (k *Kit) StatusChanged(t *helpers.Task, status string) {
+	if err := k.web.Store().SetTaskStatus(label(t), status); err != nil {
+		slog.Error("browser task status not shown on its tabs", "code", "internal_error", "task", "browser/"+t.ID, "err", err)
+	}
+}
+
+// Tabs lists the tabs t holds.
+func (k *Kit) Tabs(t *helpers.Task) []helpers.TabView {
+	var out []helpers.TabView
+	for _, tab := range k.web.Store().TabsOf(label(t)) {
+		out = append(out, helpers.TabView{ID: tab.ID, WorkspaceID: tab.WorkspaceID, URL: tab.URL, Title: tab.Title, State: string(tab.State)})
+	}
+	return out
+}
+
+// State lists the tabs t holds with their URL and title.
 func (k *Kit) State(t *helpers.Task) string {
 	k.mu.Lock()
 	s := k.sessions[t.ID]
 	k.mu.Unlock()
-	var lines []string
+	var tabs []TabInfo
+	heading := "Tabs (* is in front):"
 	if s == nil {
-		var urls []string
-		if raw := t.Notes()[tabsNote]; raw != "" {
-			if err := json.Unmarshal([]byte(raw), &urls); err != nil {
-				return "Saved tabs unreadable: " + err.Error()
-			}
+		heading = "Tabs (still open when it wakes):"
+		for _, tab := range k.web.Store().TabsOf(label(t)) {
+			tabs = append(tabs, TabInfo{ID: tab.ID, URL: tab.URL, Title: tab.Title})
 		}
-		for _, u := range urls {
-			lines = append(lines, "  "+u)
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
+		defer cancel()
+		var err error
+		if tabs, err = s.b.Tabs(ctx); err != nil {
+			return "Tabs unknown: " + err.Error()
 		}
-		if len(lines) == 0 {
-			return "No tabs open."
-		}
-		return "Tabs (reopened on wake):\n" + strings.Join(lines, "\n")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
-	defer cancel()
-	tabs, err := s.b.Tabs(ctx)
-	if err != nil {
-		return "Tabs unknown: " + err.Error()
+	if len(tabs) == 0 {
+		return "No tabs open."
 	}
+	var lines []string
 	for _, tab := range tabs {
 		mark := " "
 		if tab.Front {
 			mark = "*"
 		}
-		lines = append(lines, fmt.Sprintf("%s %s %s %s", mark, tab.ID[:min(8, len(tab.ID))], tab.URL, jsonString(tab.Title)))
+		lines = append(lines, fmt.Sprintf("%s %s %s %s", mark, tab.ID, tab.URL, jsonString(tab.Title)))
 	}
-	out := "Tabs (* is in front):\n" + strings.Join(lines, "\n")
-	if note := t.Notes()["restore"]; note != "" {
-		out += "\n" + note
-	}
-	return out
+	return heading + "\n" + strings.Join(lines, "\n")
 }
 
-// FrontURL is the URL of the tab in front, which is the page the browser's screen shows; it is
-// empty while the browser is asleep or no tab is in front.
+// FrontURL is the URL of the tab in front; it is empty while the task is asleep or no tab is in
+// front.
 func (k *Kit) FrontURL(t *helpers.Task) string {
 	k.mu.Lock()
 	s := k.sessions[t.ID]
@@ -348,8 +369,7 @@ func (k *Kit) FrontURL(t *helpers.Task) string {
 const tabsErrLogEvery = time.Minute
 
 // logTabsUnread logs a failed tab read at most once a minute per browser, with how many were
-// skipped since the last line. A Chromium that stopped answering fails every task listing, and
-// hundreds of identical lines would bury the rest of the log.
+// skipped since the last line, so a stuck browser does not bury the log in identical lines.
 func (s *session) logTabsUnread(t *helpers.Task, err error) {
 	now := time.Now().UnixNano()
 	last := s.tabsErrAt.Load()
@@ -370,8 +390,9 @@ func frontURL(tabs []TabInfo) string {
 	return ""
 }
 
-// session returns t's running browser, starting it again first when its Chromium is gone
-// (killed for memory or crashed). Nothing a tool was asked to do has run yet at that point.
+// session returns t's running browser, attaching it again first when it was let go of (the
+// task slept, was parked or the browser was closed). Nothing a tool was asked to do has run yet
+// at that point.
 func (k *Kit) session(t *helpers.Task) (*session, error) {
 	k.mu.Lock()
 	s := k.sessions[t.ID]
@@ -530,9 +551,7 @@ func (k *Kit) CallImage(t *helpers.Task, name string, raw json.RawMessage) (stri
 	if err != nil && len(s.secrets) > 0 {
 		err = errors.New(vault.Scrub(err.Error(), s.secrets))
 	}
-	if saveErr := k.saveTabs(ctx, t, s); saveErr != nil {
-		slog.Error("browser tabs not saved", "code", "internal_error", "task", "browser/"+t.ID, "err", saveErr)
-	}
+	k.noteCreated(t, s.b)
 	if err != nil {
 		err = fmt.Errorf("%w%s", err, k.noteFailure(ctx, s, in, err))
 	} else {
@@ -679,31 +698,7 @@ func (k *Kit) noteSuccess(ctx context.Context, s *session, in input) {
 	delete(s.failures, callSite(ctx, s, in))
 }
 
-// saveTabs keeps the URLs of t's open tabs, which a wake reopens, and notes the sites they
-// show against the session's Chromium folder.
-func (k *Kit) saveTabs(ctx context.Context, t *helpers.Task, s *session) error {
-	tabs, err := s.b.Tabs(ctx)
-	if err != nil {
-		return err
-	}
-	var urls []string
-	for _, tab := range tabs {
-		if strings.HasPrefix(tab.URL, "http://") || strings.HasPrefix(tab.URL, "https://") {
-			urls = append(urls, tab.URL)
-		}
-	}
-	raw, err := json.Marshal(urls)
-	if err != nil {
-		return err
-	}
-	t.Note(tabsNote, string(raw))
-	if sites := openSites(tabs); len(sites) > 0 {
-		return recordSites(k.browsersDir, s.agent, s.folder, sites, time.Now())
-	}
-	return nil
-}
-
-// tab resolves the tab a call acts on and brings it to the front.
+// tab resolves the tab a call acts on and makes it the one in front.
 func (s *session) tab(ctx context.Context, id string) (*Tab, error) {
 	if id != "" {
 		return s.b.OtherTab(ctx, id)
@@ -928,13 +923,13 @@ func (k *Kit) download(ctx context.Context, s *session, tab *Tab, in input) (str
 // taskDir is the directory for files t's helper makes.
 func (k *Kit) taskDir(t *helpers.Task) (string, error) {
 	dir := filepath.Join(k.home, helpers.WorkDir, t.ID)
-	return dir, k.host.AsDadi(func() error { return os.MkdirAll(dir, 0o755) })
+	return dir, k.asDadi(func() error { return os.MkdirAll(dir, 0o755) })
 }
 
 // writeFile saves data at path, making its folder, as the dadi user so the terminal helper's
 // shell can use what the browser helper made.
 func (k *Kit) writeFile(path string, data []byte) error {
-	return k.host.AsDadi(func() error {
+	return k.asDadi(func() error {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			return err
 		}
@@ -972,7 +967,7 @@ func (k *Kit) screenshot(ctx context.Context, t *helpers.Task, s *session, tab *
 		if err != nil {
 			return "", nil, err
 		}
-		if err := tab.b.c.send(ctx, el.f.sess, "DOM.scrollIntoViewIfNeeded", map[string]any{"objectId": el.oid}, nil); err != nil {
+		if err := tab.send(ctx, el.f.sess, "DOM.scrollIntoViewIfNeeded", map[string]any{"objectId": el.oid}, nil); err != nil {
 			return "", nil, err
 		}
 		x, y, w, h, err := el.box(ctx)
@@ -984,7 +979,7 @@ func (k *Kit) screenshot(ctx context.Context, t *helpers.Task, s *session, tab *
 	var shot struct {
 		Data string `json:"data"`
 	}
-	if err := tab.b.c.send(ctx, tab.sid, "Page.captureScreenshot", params, &shot); err != nil {
+	if err := tab.send(ctx, tab.sid, "Page.captureScreenshot", params, &shot); err != nil {
 		return "", nil, err
 	}
 	png, err := base64.StdEncoding.DecodeString(shot.Data)
@@ -1048,18 +1043,4 @@ func (t *Tab) maskSecrets(ctx context.Context, secrets []string) (restore func()
 		}
 	}
 	return restore, hidden, "", nil
-}
-
-// openSites is the sites of the open tabs, sorted.
-func openSites(tabs []TabInfo) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, tab := range tabs {
-		if site := siteOf(tab.URL); site != "" && !seen[site] {
-			seen[site] = true
-			out = append(out, site)
-		}
-	}
-	sort.Strings(out)
-	return out
 }

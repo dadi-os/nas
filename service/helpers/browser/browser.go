@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/dadi-os/nas/service/web"
 )
 
 const (
@@ -23,17 +25,25 @@ const (
 	contextWait = 3 * time.Second
 )
 
-// Browser is one Chromium reached over one DevTools connection. Pages are attached through
-// flattened sessions, and frames in other processes get sessions of their own.
+// Browser is a helper task's view of the browser tree: the tabs it holds in one workspace,
+// each reached through the hub's kept session on its page. It opens, switches and closes only
+// within what the task holds, and ends every command still running when it is closed.
 type Browser struct {
-	c            *conn
+	m            *web.Manager
+	label        string
+	creator      string
+	workspace    string
 	downloadsDir string
+	ctx          context.Context
+	cancel       context.CancelFunc
 	mu           sync.Mutex
 	tabs         map[string]*Tab
-	bySession    map[string]*Tab
-	attaching    map[string]bool
+	created      map[string]bool
+	hub          *web.Hub
+	unlisten     func()
 	downloads    []*Download
 	front        string
+	closed       bool
 	changed      chan struct{}
 }
 
@@ -63,26 +73,29 @@ type dialog struct {
 	Default string
 }
 
-// Tab is one page: its persistent session (kept for the tab's life so the WebAuthn virtual
-// authenticator stays on), its frames and what it has reported.
+// Tab is one page of the browser tree: the hub's kept session on it (shared with every other
+// consumer of the page, so the WebAuthn virtual authenticator stays on), its frames and what it
+// has reported.
 type Tab struct {
-	b       *Browser
-	id      string
-	sid     string
-	ready   chan struct{}
-	mu      sync.Mutex
-	frames  map[string]*frame
-	main    string
-	navs    int
-	idles   int
-	dlg     *dialog
-	dlgCh   chan struct{}
-	chooser chan fileChooser
-	authID  string
-	nextRef int
-	last    map[string]int
-	mouseX  float64
-	mouseY  float64
+	b        *Browser
+	id       string
+	target   string
+	hub      *web.Hub
+	sid      string
+	unlisten func()
+	mu       sync.Mutex
+	frames   map[string]*frame
+	main     string
+	navs     int
+	idles    int
+	dlg      *dialog
+	dlgCh    chan struct{}
+	chooser  chan fileChooser
+	authID   string
+	nextRef  int
+	last     map[string]int
+	mouseX   float64
+	mouseY   float64
 }
 
 type fileChooser struct {
@@ -90,59 +103,65 @@ type fileChooser struct {
 	node    int64
 }
 
-// Connect connects to the DevTools websocket at url, points downloads at downloadsDir, and
-// attaches to every page already open.
-func Connect(ctx context.Context, url, downloadsDir string) (*Browser, error) {
-	b := &Browser{
-		downloadsDir: downloadsDir, tabs: map[string]*Tab{}, bySession: map[string]*Tab{},
-		attaching: map[string]bool{}, changed: make(chan struct{}),
+// Open returns the browser of the task labelled label (task/browser/<id>) working in workspace
+// for agent. Tabs the task already holds stay held; created are the ids of those it opened
+// itself, which it alone may close. Downloads go to downloadsDir.
+func Open(m *web.Manager, label, agent, workspace, downloadsDir string, created []string) *Browser {
+	ctx, cancel := context.WithCancel(context.Background())
+	b := &Browser{m: m, label: label, creator: "agent:" + agent, workspace: workspace, downloadsDir: downloadsDir,
+		ctx: ctx, cancel: cancel, tabs: map[string]*Tab{}, created: map[string]bool{}, changed: make(chan struct{})}
+	for _, id := range created {
+		b.created[id] = true
 	}
-	c, err := dial(url, b.onEvent)
-	if err != nil {
-		return nil, err
-	}
-	b.c = c
-	if err := c.send(ctx, "", "Browser.setDownloadBehavior", map[string]any{"behavior": "allowAndName", "downloadPath": downloadsDir, "eventsEnabled": true}, nil); err != nil {
-		_ = c.close()
-		return nil, err
-	}
-	if err := c.send(ctx, "", "Target.setDiscoverTargets", map[string]any{"discover": true}, nil); err != nil {
-		_ = c.close()
-		return nil, err
-	}
-	var targets struct {
-		TargetInfos []targetInfo `json:"targetInfos"`
-	}
-	if err := c.send(ctx, "", "Target.getTargets", nil, &targets); err != nil {
-		_ = c.close()
-		return nil, err
-	}
-	for _, info := range targets.TargetInfos {
-		if info.Type == "page" {
-			if _, err := b.attach(ctx, info.TargetID); err != nil {
-				_ = c.close()
-				return nil, err
-			}
-		}
-	}
-	return b, nil
+	return b
 }
 
-type targetInfo struct {
-	TargetID string `json:"targetId"`
-	Type     string `json:"type"`
-	URL      string `json:"url"`
-	Title    string `json:"title"`
-}
-
-// Close ends the connection; the browser process is stopped by its host.
+// Close lets go of the tabs: commands still running end, and the pages stay in the tree.
 func (b *Browser) Close() error {
-	return b.c.close()
+	b.mu.Lock()
+	b.closed = true
+	tabs := b.tabs
+	b.tabs = map[string]*Tab{}
+	stop := b.unlisten
+	b.unlisten = nil
+	b.mu.Unlock()
+	b.cancel()
+	for _, t := range tabs {
+		t.unlisten()
+	}
+	if stop != nil {
+		stop()
+	}
+	return nil
 }
 
-// Closed reports whether the connection to Chromium has ended.
+// Closed reports whether the browser was closed.
 func (b *Browser) Closed() bool {
-	return b.c.closed()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.closed
+}
+
+// Created lists the tabs the task opened itself, including popups they opened.
+func (b *Browser) Created() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]string, 0, len(b.created))
+	for id := range b.created {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// bound is ctx that also ends when the browser is closed.
+func (b *Browser) bound(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(b.ctx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 // signal wakes everything waiting on a browser change (a download, a new tab).
@@ -153,72 +172,95 @@ func (b *Browser) signal() {
 	b.mu.Unlock()
 }
 
-// attach opens the persistent session for page target id and prepares it. A target attached
-// twice (by Connect and by its targetCreated event) is attached once.
+// holds is the tab in the tree when the task holds it.
+func (b *Browser) holds(id string) (web.Tab, bool) {
+	for _, tab := range b.m.Store().TabsOf(b.label) {
+		if tab.ID == id {
+			return tab, true
+		}
+	}
+	return web.Tab{}, false
+}
+
+// attach returns the tab's page, waking the tab first when it was frozen or its browser died.
+// A page that was replaced since the last call gets a fresh Tab on the hub's session for it.
 func (b *Browser) attach(ctx context.Context, id string) (*Tab, error) {
+	if _, ok := b.holds(id); !ok {
+		return nil, fmt.Errorf("the tab %s was closed", id)
+	}
+	h, target, ok := b.m.Target(id)
+	if !ok {
+		if _, err := b.m.Wake(ctx, id); err != nil {
+			return nil, err
+		}
+		if h, target, ok = b.m.Target(id); !ok {
+			return nil, fmt.Errorf("the tab %s was closed", id)
+		}
+	}
 	b.mu.Lock()
-	if t, ok := b.tabs[id]; ok {
+	if b.closed {
 		b.mu.Unlock()
-		<-t.ready
+		return nil, errors.New("the task's browser is closed")
+	}
+	if t := b.tabs[id]; t != nil && t.target == target && t.hub == h {
+		b.mu.Unlock()
 		return t, nil
 	}
-	if b.attaching[id] {
-		b.mu.Unlock()
-		return b.waitTab(ctx, id)
+	old := b.tabs[id]
+	delete(b.tabs, id)
+	if b.hub != h {
+		if b.unlisten != nil {
+			b.unlisten()
+		}
+		b.hub, b.unlisten = h, h.ListenBrowser(b.onBrowserEvent)
 	}
-	b.attaching[id] = true
 	b.mu.Unlock()
-	var out struct {
-		SessionID string `json:"sessionId"`
+	if old != nil {
+		old.unlisten()
 	}
-	if err := b.c.send(ctx, "", "Target.attachToTarget", map[string]any{"targetId": id, "flatten": true}, &out); err != nil {
-		b.mu.Lock()
-		delete(b.attaching, id)
-		b.mu.Unlock()
+	sid, ok := h.Session(target)
+	if !ok {
+		return nil, fmt.Errorf("the tab %s lost its page", id)
+	}
+	t := &Tab{b: b, id: id, target: target, hub: h, sid: sid, frames: map[string]*frame{}, dlgCh: make(chan struct{}), chooser: make(chan fileChooser, 1), last: map[string]int{}}
+	unlisten, err := h.ListenSessions(target, t.handle)
+	if err != nil {
 		return nil, err
 	}
-	t := &Tab{b: b, id: id, sid: out.SessionID, ready: make(chan struct{}), frames: map[string]*frame{}, dlgCh: make(chan struct{}), chooser: make(chan fileChooser, 1), last: map[string]int{}}
-	b.mu.Lock()
-	b.tabs[id] = t
-	b.bySession[t.sid] = t
-	delete(b.attaching, id)
-	b.mu.Unlock()
-	defer close(t.ready)
-	if err := t.initSession(ctx, t.sid); err != nil {
+	t.unlisten = unlisten
+	if err := t.initSession(ctx, sid); err != nil {
+		t.unlisten()
 		return nil, err
 	}
 	var tree struct {
 		FrameTree frameTree `json:"frameTree"`
 	}
-	if err := b.c.send(ctx, t.sid, "Page.getFrameTree", nil, &tree); err != nil {
+	if err := t.send(ctx, sid, "Page.getFrameTree", nil, &tree); err != nil {
+		t.unlisten()
 		return nil, err
 	}
 	t.mu.Lock()
 	t.main = tree.FrameTree.Frame.ID
 	t.mu.Unlock()
-	t.seed(tree.FrameTree, t.sid)
-	b.signal()
-	return t, nil
-}
-
-// waitTab waits for another goroutine's attach of id to finish.
-func (b *Browser) waitTab(ctx context.Context, id string) (*Tab, error) {
-	for {
-		b.mu.Lock()
-		t, ok := b.tabs[id]
-		wait := b.changed
-		b.mu.Unlock()
-		if ok {
-			<-t.ready
-			return t, nil
-		}
-		select {
-		case <-wait:
-		case <-time.After(100 * time.Millisecond):
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	t.seed(tree.FrameTree, sid)
+	if detail, err := b.m.Tab(id); err == nil {
+		for _, p := range detail.Prompts {
+			if p.Kind == web.PromptDialog {
+				var d web.DialogPayload
+				if json.Unmarshal(p.Payload, &d) == nil {
+					t.mu.Lock()
+					t.dlg = &dialog{Type: d.Type, Message: d.Message, Default: d.Default}
+					close(t.dlgCh)
+					t.mu.Unlock()
+				}
+			}
 		}
 	}
+	b.mu.Lock()
+	b.tabs[id] = t
+	b.mu.Unlock()
+	b.signal()
+	return t, nil
 }
 
 type frameTree struct {
@@ -265,56 +307,25 @@ func (t *Tab) initSession(ctx context.Context, sid string) error {
 		{"Page.setLifecycleEventsEnabled", map[string]any{"enabled": true}},
 		{"Target.setAutoAttach", map[string]any{"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}},
 	} {
-		if err := t.b.c.send(ctx, sid, step.method, step.params, nil); err != nil {
+		if err := t.send(ctx, sid, step.method, step.params, nil); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// onEvent routes a protocol event to the browser or the tab owning its session.
-func (b *Browser) onEvent(sid, method string, raw json.RawMessage) {
-	if sid != "" {
-		b.mu.Lock()
-		t := b.bySession[sid]
-		b.mu.Unlock()
-		if t != nil {
-			t.handle(sid, method, raw)
-		}
-		return
-	}
+// onBrowserEvent follows the downloads the task's pages start: Chromium saves each under its
+// GUID in the downloads dir, and a finished one is renamed after the file the page offered.
+func (b *Browser) onBrowserEvent(method string, raw json.RawMessage) {
 	switch method {
-	case "Target.targetCreated":
-		var p struct {
-			TargetInfo targetInfo `json:"targetInfo"`
-		}
-		if json.Unmarshal(raw, &p) == nil && p.TargetInfo.Type == "page" {
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
-				defer cancel()
-				_, _ = b.attach(ctx, p.TargetInfo.TargetID)
-			}()
-		}
-	case "Target.targetDestroyed":
-		var p struct {
-			TargetID string `json:"targetId"`
-		}
-		if json.Unmarshal(raw, &p) == nil {
-			b.mu.Lock()
-			if t, ok := b.tabs[p.TargetID]; ok {
-				delete(b.tabs, p.TargetID)
-				delete(b.bySession, t.sid)
-			}
-			b.mu.Unlock()
-			b.signal()
-		}
 	case "Browser.downloadWillBegin":
 		var p struct {
-			GUID string `json:"guid"`
-			URL  string `json:"url"`
-			Name string `json:"suggestedFilename"`
+			GUID    string `json:"guid"`
+			FrameID string `json:"frameId"`
+			URL     string `json:"url"`
+			Name    string `json:"suggestedFilename"`
 		}
-		if json.Unmarshal(raw, &p) == nil {
+		if json.Unmarshal(raw, &p) == nil && b.ownsFrame(p.FrameID) {
 			b.mu.Lock()
 			b.downloads = append(b.downloads, &Download{GUID: p.GUID, URL: p.URL, Name: p.Name, State: "inProgress"})
 			b.mu.Unlock()
@@ -329,6 +340,22 @@ func (b *Browser) onEvent(sid, method string, raw json.RawMessage) {
 			b.finishDownload(p.GUID, p.State)
 		}
 	}
+}
+
+// ownsFrame reports whether a frame belongs to one of the task's pages.
+func (b *Browser) ownsFrame(id string) bool {
+	b.mu.Lock()
+	tabs := make([]*Tab, 0, len(b.tabs))
+	for _, t := range b.tabs {
+		tabs = append(tabs, t)
+	}
+	b.mu.Unlock()
+	for _, t := range tabs {
+		if _, ok := t.frameByID(id); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // finishDownload gives a finished download its own file name in the downloads dir (Chromium
@@ -537,13 +564,14 @@ func (t *Tab) handle(sid, method string, raw json.RawMessage) {
 		}
 	case "Target.attachedToTarget":
 		var p struct {
-			SessionID  string     `json:"sessionId"`
-			TargetInfo targetInfo `json:"targetInfo"`
+			SessionID  string `json:"sessionId"`
+			TargetInfo struct {
+				TargetID string `json:"targetId"`
+				Type     string `json:"type"`
+				URL      string `json:"url"`
+			} `json:"targetInfo"`
 		}
 		if json.Unmarshal(raw, &p) == nil && p.TargetInfo.Type == "iframe" {
-			t.b.mu.Lock()
-			t.b.bySession[p.SessionID] = t
-			t.b.mu.Unlock()
 			t.mu.Lock()
 			if f := t.frames[p.TargetInfo.TargetID]; f == nil {
 				t.frames[p.TargetInfo.TargetID] = &frame{id: p.TargetInfo.TargetID, sess: p.SessionID, url: p.TargetInfo.URL}
@@ -557,7 +585,7 @@ func (t *Tab) handle(sid, method string, raw json.RawMessage) {
 				}
 				err := t.initSession(ctx, p.SessionID)
 				if err == nil {
-					err = t.b.c.send(ctx, p.SessionID, "Page.getFrameTree", nil, &tree)
+					err = t.send(ctx, p.SessionID, "Page.getFrameTree", nil, &tree)
 				}
 				if err != nil {
 					slog.Error("browser frame session not set up", "code", "internal_error", "frame", p.TargetInfo.TargetID, "err", err)
@@ -571,9 +599,6 @@ func (t *Tab) handle(sid, method string, raw json.RawMessage) {
 			SessionID string `json:"sessionId"`
 		}
 		if json.Unmarshal(raw, &p) == nil {
-			t.b.mu.Lock()
-			delete(t.b.bySession, p.SessionID)
-			t.b.mu.Unlock()
 			t.mu.Lock()
 			for _, f := range t.frames {
 				if f.sess == p.SessionID {
@@ -585,41 +610,60 @@ func (t *Tab) handle(sid, method string, raw json.RawMessage) {
 	}
 }
 
-// Tabs is every open page in the order Chromium lists them, with its URL and title.
+// Tabs is the tabs the task holds, in tree order, with their URL and title.
 func (b *Browser) Tabs(ctx context.Context) ([]TabInfo, error) {
-	var targets struct {
-		TargetInfos []targetInfo `json:"targetInfos"`
-	}
-	if err := b.c.send(ctx, "", "Target.getTargets", nil, &targets); err != nil {
-		return nil, err
-	}
+	store := b.m.Store()
+	tabs := store.TabsOf(b.label)
 	b.mu.Lock()
 	front := b.front
-	b.mu.Unlock()
-	var out []TabInfo
-	for _, info := range targets.TargetInfos {
-		if info.Type == "page" {
-			out = append(out, TabInfo{ID: info.TargetID, URL: info.URL, Title: info.Title, Front: info.TargetID == front})
+	for _, tab := range store.Tree().Tabs {
+		if b.created[tab.OpenedBy] && tab.OpenedBy != "" && !b.created[tab.ID] && heldBy(tab, b.label) {
+			b.created[tab.ID] = true
 		}
+	}
+	b.mu.Unlock()
+	out := make([]TabInfo, 0, len(tabs))
+	for _, tab := range tabs {
+		info := TabInfo{ID: tab.ID, URL: tab.URL, Title: tab.Title, Front: tab.ID == front, State: string(tab.State)}
+		if h, target, ok := b.m.Target(tab.ID); ok {
+			if s, ok := h.State(target); ok {
+				info.URL, info.Title = s.URL, s.Title
+			}
+		}
+		out = append(out, info)
 	}
 	return out, nil
 }
 
-// TabInfo is one open page as the helper lists it.
+// heldBy reports whether the task labelled label holds tab.
+func heldBy(tab web.Tab, label string) bool {
+	for _, a := range tab.Attached {
+		if a.Task == label {
+			return true
+		}
+	}
+	return false
+}
+
+// TabInfo is one tab the task holds as the helper lists it.
 type TabInfo struct {
 	ID    string
 	URL   string
 	Title string
 	Front bool
+	State string
 }
 
-// Tab is the page with target id (any page when id is empty, the front one first), brought
-// to the front: Thaali's live view shows whichever tab Chromium has in front.
+// Tab is the tab with id (the one in front when id is empty, else the last one held, else a new
+// blank one), made the tab being driven.
 func (b *Browser) Tab(ctx context.Context, id string) (*Tab, error) {
 	if id == "" {
 		b.mu.Lock()
 		id = b.front
 		b.mu.Unlock()
+		if _, ok := b.holds(id); id != "" && !ok {
+			return nil, fmt.Errorf("the tab %s was closed; list the tabs and pick another", id)
+		}
 	}
 	if id == "" {
 		tabs, err := b.Tabs(ctx)
@@ -635,13 +679,11 @@ func (b *Browser) Tab(ctx context.Context, id string) (*Tab, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := t.Front(ctx); err != nil {
-		return nil, err
-	}
+	t.Front()
 	return t, nil
 }
 
-// OtherTab resolves a tab given by a full target id or a unique prefix of at least 4 characters.
+// OtherTab resolves a tab given by a full id or a unique prefix of at least 4 characters.
 func (b *Browser) OtherTab(ctx context.Context, id string) (*Tab, error) {
 	tabs, err := b.Tabs(ctx)
 	if err != nil {
@@ -659,57 +701,83 @@ func (b *Browser) OtherTab(ctx context.Context, id string) (*Tab, error) {
 	return b.Tab(ctx, found[0])
 }
 
-// NewTab opens url in a new tab and makes it the front tab.
+// NewTab opens url in a new tab of the task's workspace and makes it the front tab.
 func (b *Browser) NewTab(ctx context.Context, url string) (*Tab, error) {
-	var out struct {
-		TargetID string `json:"targetId"`
-	}
-	if err := b.c.send(ctx, "", "Target.createTarget", map[string]any{"url": url}, &out); err != nil {
-		return nil, err
-	}
-	t, err := b.attach(ctx, out.TargetID)
+	ctx, cancel := b.bound(ctx)
+	defer cancel()
+	tab, err := b.m.CreateTabBy(ctx, b.workspace, web.TabCreate{URL: url}, b.creator)
 	if err != nil {
 		return nil, err
 	}
-	return t, t.Front(ctx)
+	if err := b.m.Store().Attach(tab.ID, web.Attachment{Task: b.label, Status: "working"}); err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	b.created[tab.ID] = true
+	b.mu.Unlock()
+	t, err := b.attach(ctx, tab.ID)
+	if err != nil {
+		return nil, err
+	}
+	t.Front()
+	return t, nil
 }
 
-// CloseTab closes the page with target id.
+// Hold makes the tab one the task holds.
+func (b *Browser) Hold(id, status string) error {
+	return b.m.Store().Attach(id, web.Attachment{Task: b.label, Status: status})
+}
+
+// CloseTab closes a tab the task opened. A tab it did not open is forbidden.
 func (b *Browser) CloseTab(ctx context.Context, id string) error {
-	var out struct {
-		Success bool `json:"success"`
+	b.mu.Lock()
+	own := b.created[id]
+	b.mu.Unlock()
+	if !own {
+		return fmt.Errorf("forbidden: tab %s was not opened by this task, so it cannot be closed", id)
 	}
-	if err := b.c.send(ctx, "", "Target.closeTarget", map[string]any{"targetId": id}, &out); err != nil {
+	ctx, cancel := b.bound(ctx)
+	defer cancel()
+	if _, err := b.m.Close(ctx, id); err != nil {
 		return err
 	}
 	b.mu.Lock()
 	if b.front == id {
 		b.front = ""
 	}
+	delete(b.created, id)
+	if t := b.tabs[id]; t != nil {
+		delete(b.tabs, id)
+		defer t.unlisten()
+	}
 	b.mu.Unlock()
 	return nil
 }
 
-// Front brings the tab to the front and remembers it as the one being driven.
-func (t *Tab) Front(ctx context.Context) error {
-	if err := t.b.c.send(ctx, t.sid, "Page.bringToFront", nil, nil); err != nil {
-		return err
-	}
+// Front makes the tab the one being driven.
+func (t *Tab) Front() {
 	t.b.mu.Lock()
 	t.b.front = t.id
 	t.b.mu.Unlock()
-	return nil
 }
 
-// FrontID is the target id of the tab last brought to the front.
+// FrontID is the id of the tab last driven.
 func (b *Browser) FrontID() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.front
 }
 
-// ID is the tab's target id.
+// ID is the tab's id.
 func (t *Tab) ID() string { return t.id }
+
+// send runs a command in a session of the tab: its own or that of a frame in another process.
+// It ends when the command's context or the browser does.
+func (t *Tab) send(ctx context.Context, sid, method string, params, out any) error {
+	ctx, cancel := t.b.bound(ctx)
+	defer cancel()
+	return t.hub.Send(ctx, sid, method, params, out)
+}
 
 // framesInOrder is the tab's frames with a script context, the main frame first and each
 // frame before its children, in the order they were attached.
@@ -771,7 +839,8 @@ func (t *Tab) HandleDialog(ctx context.Context, accept bool, text string) error 
 	if t.dialogNow() == nil {
 		return errors.New("no dialog is open")
 	}
-	return t.b.c.send(ctx, t.sid, "Page.handleJavaScriptDialog", map[string]any{"accept": accept, "promptText": text}, nil)
+	t.b.m.TaskHandled(t.id, web.PromptDialog, web.PromptBeforeUnload)
+	return t.send(ctx, t.sid, "Page.handleJavaScriptDialog", map[string]any{"accept": accept, "promptText": text}, nil)
 }
 
 // sendOrDialog runs a command that a dialog opened by it would hold up (a click's mouse
@@ -782,7 +851,7 @@ func (t *Tab) sendOrDialog(ctx context.Context, method string, params any) error
 	go func() {
 		cctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
 		defer cancel()
-		done <- t.b.c.send(cctx, t.sid, method, params, nil)
+		done <- t.send(cctx, t.sid, method, params, nil)
 	}()
 	select {
 	case err := <-done:

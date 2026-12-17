@@ -87,7 +87,6 @@ func main() {
 	}
 	terminals := newTerminalHost(host, killGrace)
 	files := newFSHost(host)
-	browsers := newBrowserHost(host)
 
 	started := time.Now()
 	startMetricsSampler()
@@ -116,15 +115,6 @@ func main() {
 		handleLogServices(w, r, lokiURL, state.runtime)
 	})
 	changes := newChangeBus()
-	ids, err := browsers.scanIDs()
-	if err != nil {
-		slog.Error(err.Error(), "code", CodeInternal)
-		os.Exit(1)
-	}
-	for _, id := range ids {
-		slog.Info("closing browser left from before this start", "browser", id)
-		browsers.killBrowser(id)
-	}
 	terminalKit, err := terminal.New(selfURL(listen), chaaviURL, host.homeDir)
 	if err != nil {
 		slog.Error(err.Error(), "code", CodeInternal)
@@ -135,17 +125,7 @@ func main() {
 		slog.Error(err.Error(), "code", CodeInternal)
 		os.Exit(1)
 	}
-	browserKit, err := browser.New(browsers, chaaviURL, host.homeDir, host.browsersDir, browserCgroup, siteProfiles)
-	if err != nil {
-		slog.Error(err.Error(), "code", CodeConfigMissing)
-		os.Exit(1)
-	}
-	runner, err := helpers.NewRunner(filepath.Join(state.dir, "helpers"), dwarURL, helpers.Workspace{Home: host.homeDir, AsDadi: host.asDadi}, []helpers.Kit{terminalKit, browserKit}, changes.publishReport)
-	if err != nil {
-		slog.Error(err.Error(), "code", CodeInternal)
-		os.Exit(1)
-	}
-	go runner.RunSweeper(make(chan struct{}))
+	drive := &tabDriver{bus: changes}
 	webDir := filepath.Join(state.dir, "web")
 	webProfiles := filepath.Join(webDir, "profiles")
 	webStore, err := web.Open(web.Options{Dir: webDir, Profiles: web.NewDirProfiles(webProfiles), Sink: changes, Now: time.Now})
@@ -153,7 +133,7 @@ func main() {
 		slog.Error(err.Error(), "code", CodeInternal)
 		os.Exit(1)
 	}
-	webProcs := web.ProcessConfig{Bin: browsers.chromiumBin, WebDir: webDir, Appliance: host.runtime == "podman", NoSandbox: host.runtime == "compose"}
+	webProcs := web.ProcessConfig{Bin: chromiumBin(), WebDir: webDir, Appliance: host.runtime == "podman", NoSandbox: host.runtime == "compose"}
 	if host.switchUser {
 		webProcs.RunAs = &web.RunAs{User: dadiUsername, UID: host.dadiUID, GID: host.dadiGID}
 	}
@@ -169,11 +149,23 @@ func main() {
 	}
 	webManager, err := web.NewManager(web.ManagerConfig{Store: webStore, Processes: supervisor, Memory: web.CgroupMemory(browserCgroup), Sink: changes,
 		DownloadsDir: filepath.Join(host.homeDir, helpers.DownloadsDir), SnapshotDir: filepath.Join(webDir, "snapshots"), Now: time.Now,
-		FFmpeg: "ffmpeg", Encoder: webEncoder, ResolveFile: host.resolveUploadFile})
+		FFmpeg: "ffmpeg", Encoder: webEncoder, Driver: drive, ResolveFile: host.resolveUploadFile})
 	if err != nil {
 		slog.Error(err.Error(), "code", CodeConfigMissing)
 		os.Exit(1)
 	}
+	agents := browser.NewAgents(webManager, filepath.Join(webDir, "agents.json"))
+	if err := browser.MigrateLegacyProfiles(context.Background(), agents, web.NewDirProfiles(webProfiles), host.browsersDir, webDir); err != nil {
+		slog.Error("legacy browser folders not moved into workspaces; the next start tries again", "code", CodeInternal, "err", err)
+	}
+	browserKit := browser.New(webManager, agents, host.asDadi, chaaviURL, host.homeDir, siteProfiles)
+	runner, err := helpers.NewRunner(filepath.Join(state.dir, "helpers"), dwarURL, helpers.Workspace{Home: host.homeDir, AsDadi: host.asDadi}, []helpers.Kit{terminalKit, browserKit}, changes.publishReport)
+	if err != nil {
+		slog.Error(err.Error(), "code", CodeInternal)
+		os.Exit(1)
+	}
+	drive.runner = runner
+	go runner.RunSweeper(make(chan struct{}))
 	go webManager.RunSweeper(make(chan struct{}), time.Minute)
 	go webManager.RunGovernor(make(chan struct{}))
 	go func() {
@@ -197,7 +189,6 @@ func main() {
 	registerAccessRoutes(mux, state)
 	terminals.register(mux)
 	files.register(mux)
-	browsers.register(mux)
 	runner.Register(mux, writeError, writeJSON)
 
 	slog.Info("nas listening", "addr", listen, "state_dir", state.dir, "home", host.homeDir, "runtime", state.runtime)

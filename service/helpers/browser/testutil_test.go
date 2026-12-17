@@ -1,7 +1,6 @@
 package browser
 
 import (
-	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -12,10 +11,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dadi-os/nas/service/helpers"
+	"github.com/dadi-os/nas/service/web"
 )
 
 // chromiumBin is the Chromium to drive: CHROMIUM_BIN, or the first of the usual names on
@@ -37,69 +40,84 @@ func chromiumBin(t *testing.T) string {
 	return ""
 }
 
-var listening = regexp.MustCompile(`DevTools listening on (ws://\S+)`)
+type unlimitedMemory struct{}
 
-// startChromium runs a headless Chromium on the Chromium folder profile and returns its
-// DevTools websocket URL; it is stopped at cleanup.
-func startChromium(t *testing.T, profile string) string {
-	t.Helper()
-	url, stop := launchChromium(t, profile)
-	t.Cleanup(stop)
-	return url
+func (unlimitedMemory) Read() (web.MemoryUsage, error) { return web.MemoryUsage{Unlimited: true}, nil }
+
+type quietSink struct{}
+
+func (quietSink) TreeChanged(int64, time.Time) {}
+func (quietSink) Publish(any)                  {}
+
+// harness is a real browser tree on a headless Chromium: a store, a supervisor and a manager.
+type harness struct {
+	m         *web.Manager
+	store     *web.Store
+	dir       string
+	home      string
+	downloads string
+	ws        string
+	profiles  web.Profiles
 }
 
-// launchChromium runs a headless Chromium on the Chromium folder profile and returns its
-// DevTools websocket URL and a function that stops it.
-func launchChromium(t *testing.T, profile string) (string, func()) {
+// newTree is a browser tree over the Chromium at bin; nothing starts until a tab opens. Its
+// Chromium is stopped and its folder removed at cleanup.
+func newTree(t *testing.T, bin string) *harness {
 	t.Helper()
-	bin := chromiumBin(t)
-	cmd := exec.Command(bin, "--headless=new", "--remote-debugging-port=0", "--user-data-dir="+profile,
-		"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--no-sandbox", "--disable-dev-shm-usage",
-		"--disable-features=TranslateUI", "--window-size=1280,900", "about:blank")
-	ownProcessGroup(cmd)
-	stderr, err := cmd.StderrPipe()
+	dir := t.TempDir()
+	home := t.TempDir()
+	sup, err := web.NewSupervisor(web.ProcessConfig{Bin: bin, WebDir: dir, NoSandbox: os.Getenv("CHROMIUM_NO_SANDBOX") != "", ExtraArgs: []string{"--use-mock-keychain"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start chromium: %v", err)
+	profiles := filepath.Join(dir, "profiles")
+	store, err := web.Open(web.Options{Dir: dir, Profiles: web.NewDirProfiles(profiles), Sink: quietSink{}, Now: time.Now, TabStateInterval: time.Millisecond, FlushDelay: 10 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
 	}
-	stop := func() {
-		killTree(cmd)
-		_ = cmd.Wait()
+	downloads := filepath.Join(home, helpers.DownloadsDir)
+	if err := os.MkdirAll(downloads, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	found := make(chan string, 1)
-	go func() {
-		sc := bufio.NewScanner(stderr)
-		for sc.Scan() {
-			if m := listening.FindStringSubmatch(sc.Text()); m != nil {
-				found <- m[1]
-			}
-		}
-	}()
-	select {
-	case url := <-found:
-		return url, stop
-	case <-time.After(30 * time.Second):
-		stop()
-		t.Fatal("chromium did not report a DevTools address within 30s")
-		return "", stop
+	m, err := web.NewManager(web.ManagerConfig{Store: store, Processes: sup, Memory: unlimitedMemory{}, Sink: quietSink{},
+		DownloadsDir: downloads, SnapshotDir: filepath.Join(dir, "snapshots"), ResolveFile: func(p string) (string, error) { return p, nil }})
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		m.Shutdown(context.Background())
+		sup.KillLeftovers(profiles)
+		_ = store.Close()
+	})
+	return &harness{m: m, store: store, dir: dir, home: home, downloads: downloads, profiles: web.NewDirProfiles(profiles)}
 }
 
-// newBrowser starts Chromium and connects to it; downloads land in the returned directory.
+// newHarness is a browser tree on the real Chromium, with one workspace.
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	h := newTree(t, chromiumBin(t))
+	created, err := h.m.CreateWorkspace(context.Background(), web.WorkspaceCreate{Name: "tests"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.ws = created.Workspace.ID
+	return h
+}
+
+// browser opens a task's browser in the harness's workspace; it is closed at cleanup.
+func (h *harness) browser(t *testing.T, label string) *Browser {
+	t.Helper()
+	b := Open(h.m, label, "agent-a", h.ws, h.downloads, nil)
+	t.Cleanup(func() { _ = b.Close() })
+	return b
+}
+
+// newBrowser starts a browser tree and opens a task's browser in it; downloads land in the
+// returned directory.
 func newBrowser(t *testing.T) (*Browser, string) {
 	t.Helper()
-	url := startChromium(t, t.TempDir())
-	downloads := t.TempDir()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	b, err := Connect(ctx, url, downloads)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = b.Close() })
-	return b, downloads
+	h := newHarness(t)
+	return h.browser(t, "task/browser/test"), h.downloads
 }
 
 // testCtx is a context that ends with the test or after two minutes.
