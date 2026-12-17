@@ -18,6 +18,7 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/* \
   && useradd --system --create-home --uid 1000 --shell /usr/sbin/nologin dadi
 ENV CHROMIUM_BIN=chromium
+ENV CHROMIUM_NO_SANDBOX=1
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
