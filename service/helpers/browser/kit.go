@@ -187,22 +187,44 @@ func (k *Kit) exists(id string) bool {
 	return err == nil
 }
 
-// workspaceOf is the workspace t works in: the one its steer named, the one of the tab its steer
-// named, else its agent's own.
+// workspaceOf is the workspace t works in: the one of the tab its steer named, the one its steer
+// named, else its agent's own. A task may use only its agent's own workspace, or a workspace
+// where its agent made a tab or where the task already holds one.
 func (k *Kit) workspaceOf(t *helpers.Task) (string, error) {
 	if t.Tab != "" {
 		if d, err := k.web.Store().Tab(t.Tab); err == nil {
-			return d.WorkspaceID, nil
+			return d.WorkspaceID, k.allowed(t, d.WorkspaceID, &d.Tab)
 		}
 	}
 	if t.Workspace != "" {
 		if _, ok := k.web.Store().Workspace(t.Workspace); !ok {
 			return "", helpers.Error{Status: http.StatusNotFound, Code: "not_found", Message: fmt.Sprintf("workspace %s does not exist", t.Workspace)}
 		}
-		return t.Workspace, nil
+		return t.Workspace, k.allowed(t, t.Workspace, nil)
 	}
 	ws, err := k.agents.Workspace(context.Background(), t.Owner)
 	return ws, failure(err)
+}
+
+// allowed reports nil when t may work in workspace (and on tab, when one is named).
+func (k *Kit) allowed(t *helpers.Task, workspace string, tab *web.Tab) error {
+	if own, found, err := k.agents.existing(t.Owner); err == nil && found && own == workspace {
+		return nil
+	}
+	if tab != nil && tab.CreatedBy == "agent:"+t.Owner {
+		return nil
+	}
+	for _, held := range k.web.Store().TabsOf(label(t)) {
+		if held.WorkspaceID == workspace {
+			return nil
+		}
+	}
+	for _, tab := range k.web.Store().Tree().Tabs {
+		if tab.WorkspaceID == workspace && tab.CreatedBy == "agent:"+t.Owner {
+			return nil
+		}
+	}
+	return helpers.Error{Status: http.StatusForbidden, Code: "forbidden", Message: fmt.Sprintf("workspace %s is not one of this agent's workspaces; work in its own or open a tab of its own", workspace)}
 }
 
 // createdOf is the tabs t opened, as its notes say.

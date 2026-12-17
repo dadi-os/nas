@@ -1,7 +1,9 @@
 package browser
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -163,4 +165,41 @@ func TestTwoTasksHoldDifferentTabsOfOneWorkspace(t *testing.T) {
 func mustJSON(v any) []byte {
 	raw, _ := json.Marshal(v)
 	return raw
+}
+
+func TestATaskMayNotAttachToAnotherOwnersOrTheUsersWorkspace(t *testing.T) {
+	h := newTree(t, "unused")
+	k := kitOn(t, h)
+	ctx := context.Background()
+	user, err := h.m.CreateWorkspace(ctx, web.WorkspaceCreate{Name: "mine"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := k.agents.Workspace(ctx, "agent-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherTab, err := h.store.CreateTabBy(other, web.TabCreate{URL: "about:blank"}, "agent:agent-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	userTab, err := h.store.CreateTab(user.Workspace.ID, web.TabCreate{URL: "about:blank"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]func(*helpers.Task){
+		"users workspace":  func(t *helpers.Task) { t.Workspace = user.Workspace.ID },
+		"others workspace": func(t *helpers.Task) { t.Workspace = other },
+		"others tab":       func(t *helpers.Task) { t.Tab = otherTab.ID },
+		"users tab":        func(t *helpers.Task) { t.Tab = userTab.ID },
+	}
+	for name, set := range cases {
+		task := newTask("t-"+strings.ReplaceAll(name, " ", ""), "agent-a", "x")
+		set(task)
+		err := k.Wake(task)
+		var e helpers.Error
+		if !errors.As(err, &e) || e.Code != "forbidden" || strings.Contains(strings.ToLower(e.Message), "ankur") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
 }

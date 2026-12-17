@@ -105,6 +105,21 @@ func (a *Agents) Workspace(ctx context.Context, agent string) (string, error) {
 	return created.Workspace.ID, nil
 }
 
+// existing is the id of agent's workspace when it has one that still exists.
+func (a *Agents) existing(agent string) (string, bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.load(); err != nil {
+		return "", false, err
+	}
+	id, ok := a.rec.Workspaces[agent]
+	if !ok {
+		return "", false, nil
+	}
+	_, found := a.m.Store().Workspace(id)
+	return id, found, nil
+}
+
 // ensureGroup returns the Agents group, making it when it is gone. The caller holds a.mu.
 func (a *Agents) ensureGroup() (string, error) {
 	for _, g := range a.m.Store().Tree().Groups {

@@ -2,8 +2,10 @@ package browser
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/dadi-os/nas/service/web"
@@ -167,7 +169,7 @@ func TestLegacyMoveInterruptedAfterTheWorkspaceWasMadeIsFinishedNotRepeated(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writePending(h.dir, map[string]string{"agent-a": filepath.Join(old, "agent-a", "1")}); err != nil {
+	if err := writeRecord(h.dir, legacyPendingFile, map[string]string{"agent-a": filepath.Join(old, "agent-a", "1")}); err != nil {
 		t.Fatal(err)
 	}
 	if err := MigrateLegacyProfiles(ctx, NewAgents(h.m, filepath.Join(h.dir, "agents.json")), h.profiles, old, h.dir); err != nil {
@@ -197,7 +199,7 @@ func TestLegacyFolderIsNeverMovedOverAProfileThatHoldsData(t *testing.T) {
 	if err := MigrateLegacyProfiles(ctx, agents, h.profiles, old, h.dir); err != nil {
 		t.Fatalf("an agent with a workspace is left alone: %v", err)
 	}
-	if err := writePending(h.dir, map[string]string{"agent-a": filepath.Join(old, "agent-a", "1")}); err != nil {
+	if err := writeRecord(h.dir, legacyPendingFile, map[string]string{"agent-a": filepath.Join(old, "agent-a", "1")}); err != nil {
 		t.Fatal(err)
 	}
 	if err := MigrateLegacyProfiles(ctx, agents, h.profiles, old, h.dir); err == nil {
@@ -226,5 +228,145 @@ func TestChooseLegacyFallsBackToFolderOneThenTheLowest(t *testing.T) {
 	empty := t.TempDir()
 	if got, err := chooseLegacy(empty); err != nil || got != "" {
 		t.Fatalf("no folders: %q %v", got, err)
+	}
+}
+
+func legacyCookies(t *testing.T, h *harness, agents *Agents, agent string) string {
+	t.Helper()
+	ws, err := agents.Workspace(context.Background(), agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, _ := h.profiles.Dir(ws)
+	raw, err := os.ReadFile(filepath.Join(dir, "Default", "Cookies"))
+	if err != nil {
+		t.Fatalf("%s: %v", agent, err)
+	}
+	return string(raw)
+}
+
+func TestLegacyOneAgentFailingDoesNotStopTheOthersAndIsRetried(t *testing.T) {
+	logs := captureLogs(t)
+	h := newTree(t, "unused")
+	ctx := context.Background()
+	old := filepath.Join(h.dir, "browsers")
+	writeFile(t, filepath.Join(old, "agent-a", "1", "Default", "Cookies"), "a")
+	writeFile(t, filepath.Join(old, "agent-a", legacySitesFile), "{not json")
+	writeFile(t, filepath.Join(old, "agent-b", "1", "Default", "Cookies"), "b")
+	agents := NewAgents(h.m, filepath.Join(h.dir, "agents.json"))
+	err := MigrateLegacyProfiles(ctx, agents, h.profiles, old, h.dir)
+	if err == nil || !strings.Contains(err.Error(), "agent-a") {
+		t.Fatalf("the failing agent is reported: %v", err)
+	}
+	if got := legacyCookies(t, h, agents, "agent-b"); got != "b" {
+		t.Fatalf("the agent after the failing one was not migrated: %q", got)
+	}
+	if !strings.Contains(logs.String(), "code=web_legacy_profile_failed") || !strings.Contains(logs.String(), "will_retry_next_start=true") {
+		t.Fatalf("log: %s", logs.String())
+	}
+	writeFile(t, filepath.Join(old, "agent-a", legacySitesFile), "{}")
+	agents = NewAgents(h.m, filepath.Join(h.dir, "agents.json"))
+	if err := MigrateLegacyProfiles(ctx, agents, h.profiles, old, h.dir); err != nil {
+		t.Fatal(err)
+	}
+	if got := legacyCookies(t, h, agents, "agent-a"); got != "a" {
+		t.Fatalf("agent-a is migrated at the next start: %q", got)
+	}
+}
+
+func TestLegacyMovesIntoAnEmptyWorkspaceTheHelperAlreadyMade(t *testing.T) {
+	h := newTree(t, "unused")
+	ctx := context.Background()
+	old := filepath.Join(h.dir, "browsers")
+	writeFile(t, filepath.Join(old, "agent-a", "1", "Default", "Cookies"), "sign-in")
+	agents := NewAgents(h.m, filepath.Join(h.dir, "agents.json"))
+	made, err := agents.Workspace(ctx, "agent-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := MigrateLegacyProfiles(ctx, agents, h.profiles, old, h.dir); err != nil {
+		t.Fatal(err)
+	}
+	if got := legacyCookies(t, h, agents, "agent-a"); got != "sign-in" {
+		t.Fatalf("%q", got)
+	}
+	if ws, _ := agents.Workspace(ctx, "agent-a"); ws != made || len(h.store.Tree().Workspaces) != 1 {
+		t.Fatalf("the workspace the helper made is the one migrated into: %q %+v", ws, h.store.Tree().Workspaces)
+	}
+}
+
+func TestLegacyCrashMidwayIsFinishedAndRerunChangesNothing(t *testing.T) {
+	for name, crash := range map[string]func(t *testing.T, dest, from string){
+		"after the destination was cleared": func(t *testing.T, dest, from string) {
+			if err := os.Remove(dest); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"after the rename": func(t *testing.T, dest, from string) {
+			if err := os.Remove(dest); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(from, dest); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newTree(t, "unused")
+			ctx := context.Background()
+			old := filepath.Join(h.dir, "browsers")
+			from := filepath.Join(old, "agent-a", "1")
+			writeFile(t, filepath.Join(from, "Default", "Cookies"), "sign-in")
+			agents := NewAgents(h.m, filepath.Join(h.dir, "agents.json"))
+			ws, err := agents.Workspace(ctx, "agent-a")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dest, _ := h.profiles.Dir(ws)
+			if err := writeRecord(h.dir, legacyPendingFile, map[string]string{"agent-a": from}); err != nil {
+				t.Fatal(err)
+			}
+			crash(t, dest, from)
+			agents = NewAgents(h.m, filepath.Join(h.dir, "agents.json"))
+			if err := MigrateLegacyProfiles(ctx, agents, h.profiles, old, h.dir); err != nil {
+				t.Fatal(err)
+			}
+			if got := legacyCookies(t, h, agents, "agent-a"); got != "sign-in" {
+				t.Fatalf("%q", got)
+			}
+			before := h.store.Tree().Rev
+			if err := MigrateLegacyProfiles(ctx, NewAgents(h.m, filepath.Join(h.dir, "agents.json")), h.profiles, old, h.dir); err != nil || h.store.Tree().Rev != before {
+				t.Fatalf("a re-run changes nothing: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(h.dir, legacyPendingFile)); !os.IsNotExist(err) {
+				t.Fatal("a finished move is not recorded as under way")
+			}
+		})
+	}
+}
+
+func TestLegacyBlockedAgentBlocksOnlyItselfAndSaysItWillNotBeRetriedBlindly(t *testing.T) {
+	logs := captureLogs(t)
+	h := newTree(t, "unused")
+	ctx := context.Background()
+	old := filepath.Join(h.dir, "browsers")
+	writeFile(t, filepath.Join(old, "agent-a", "1", "Default", "Cookies"), "old")
+	writeFile(t, filepath.Join(old, "agent-b", "1", "Default", "Cookies"), "b")
+	agents := NewAgents(h.m, filepath.Join(h.dir, "agents.json"))
+	ws, _ := agents.Workspace(ctx, "agent-a")
+	dir, _ := h.profiles.Dir(ws)
+	writeFile(t, filepath.Join(dir, "Default", "Cookies"), "in use")
+	if err := writeRecord(h.dir, legacyPendingFile, map[string]string{"agent-a": filepath.Join(old, "agent-a", "1")}); err != nil {
+		t.Fatal(err)
+	}
+	err := MigrateLegacyProfiles(ctx, agents, h.profiles, old, h.dir)
+	if !errors.Is(err, errLegacyBlocked) {
+		t.Fatalf("%v", err)
+	}
+	if got := legacyCookies(t, h, agents, "agent-b"); got != "b" {
+		t.Fatalf("agent-b must still migrate: %q", got)
+	}
+	if !strings.Contains(logs.String(), "will_retry_next_start=false") {
+		t.Fatalf("a blocked agent is not told it will be retried: %s", logs.String())
 	}
 }
