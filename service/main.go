@@ -56,6 +56,16 @@ func main() {
 		slog.Error(err.Error(), "code", CodeConfigMissing)
 		os.Exit(1)
 	}
+	rtcPort, err := requirePort("WEB_RTC_UDP_PORT")
+	if err != nil {
+		slog.Error(err.Error(), "code", CodeConfigMissing)
+		os.Exit(1)
+	}
+	rtcInterfaces, err := requireList("WEB_RTC_INTERFACES")
+	if err != nil {
+		slog.Error(err.Error(), "code", CodeConfigMissing)
+		os.Exit(1)
+	}
 	listen, err := requireEnv("LISTEN_ADDR")
 	if err != nil {
 		slog.Error(err.Error(), "code", CodeConfigMissing)
@@ -147,9 +157,14 @@ func main() {
 	if err != nil {
 		slog.Error("web streams unavailable", "code", web.CodeEncoderUnavailable, "err", err)
 	}
+	rtc, err := web.NewRTCTransport(web.RTCConfig{UDPPort: rtcPort, Interfaces: rtcInterfaces})
+	if err != nil {
+		slog.Error(err.Error(), "code", CodeConfigMissing)
+		os.Exit(1)
+	}
 	webManager, err := web.NewManager(web.ManagerConfig{Store: webStore, Processes: supervisor, Memory: web.CgroupMemory(browserCgroup), Sink: changes,
 		DownloadsDir: filepath.Join(host.homeDir, helpers.DownloadsDir), SnapshotDir: filepath.Join(webDir, "snapshots"), Now: time.Now,
-		FFmpeg: "ffmpeg", Encoder: webEncoder, Driver: drive, ResolveFile: host.resolveUploadFile})
+		FFmpeg: "ffmpeg", Encoder: webEncoder, Driver: drive, ResolveFile: host.resolveUploadFile, RTC: rtc})
 	if err != nil {
 		slog.Error(err.Error(), "code", CodeConfigMissing)
 		os.Exit(1)
@@ -175,6 +190,7 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		webManager.Shutdown(ctx)
+		_ = rtc.Close()
 		_ = webStore.Close()
 		os.Exit(0)
 	}()

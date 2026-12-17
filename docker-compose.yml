@@ -337,6 +337,8 @@ services:
       DWAR_URL: http://dwar:8080
       CHAAVI_URL: http://chaavi:8080
       BROWSER_CGROUP: /sys/fs/cgroup
+      WEB_RTC_UDP_PORT: "40100"
+      WEB_RTC_INTERFACES: eth0
       TERMINAL_KILL_GRACE_SECONDS: "10"
       DADI_STATE_DIR: /var/lib/dadi
       DADI_HOME: /home/dadi
@@ -361,6 +363,7 @@ services:
     # Host publish for curl provision / debugging before mesh DNS.
     ports:
       - "8092:8080"
+      - "40100:40100/udp"
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/health"]
       interval: 2s

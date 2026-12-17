@@ -46,6 +46,8 @@ Required on the control service (fail at startup if missing):
 | `CHAAVI_URL` | Chaavi base URL; the helpers read every item type through it: the terminal helper's `secret` and `vault_find`, the browser helper's `vault_*` tools |
 | `TERMINAL_KILL_GRACE_SECONDS` | Positive whole seconds a shell gets, after the command that outlived its exec timeout is killed, to answer before its session is ended with every process under it |
 | `BROWSER_CGROUP` | Directory of the cgroup whose `memory.max` and `memory.current` limit browsers: `/sys/fs/cgroup/dadi.slice/dadi-browsers.slice` on the appliance, `/sys/fs/cgroup` (the container's own) in Compose. Nas fails at startup if it cannot read both files (`nas.service` requires `dadi-browsers.slice`, which makes systemd create the cgroup) |
+| `WEB_RTC_UDP_PORT` | UDP port of the browser's WebRTC sessions: one port, ICE-lite, bound on the addresses of the interfaces below (`40100`; Compose publishes it on `nas-service`). Nas fails at startup if it cannot bind |
+| `WEB_RTC_INTERFACES` | Comma separated interfaces the WebRTC port listens on (IPv4 only): `tailscale0` on the appliance (already accepted by `nftables`; `nas.service` starts after `tailscaled`), `eth0` in Compose, where candidates carry the container address, so only clients on the Docker network can connect. Nas fails at startup if one does not exist or has no address |
 | `LISTEN_ADDR` | HTTP listen address |
 | `DADI_STATE_DIR` | Persistent state root (dadiOS-owned; agents cannot write it) |
 | `DADI_HOME` | The dadi user's home: agents' default cwd and the SMB share. Must exist. |
@@ -223,6 +225,9 @@ Browsing is organised as workspace groups, which contain workspaces, which conta
 | `POST` | `/web/tabs/{id}/wake` | — | tab (live) | `not_found`, `busy`, `profile_unavailable` |
 | `GET` | `/web/tabs/{id}/snapshot` | — | `image/jpeg`, `ETag` is `snapshot_version` | `not_found` |
 | `POST` | `/web/tabs/{id}/prompts/{pid}` | by kind: `{ accept, text? }` (dialog, beforeunload), `{ username, password }` or `{ cancel }` (auth), `{ paths }` or `{ cancel }` (file_chooser) | `204` | `invalid_request`, `prompt_closed` |
+| `POST` | `/web/tabs/{id}/rtc/offer` | `{ sdp, kbps_max?, fps_max?, width_max?, codecs?, path?: video\|datachannel }` | `200` `{ session, path, sdp, ice, data_channels, limits }` | `invalid_request`, `not_found`, `frozen`, `stream_limit`, `encoder_unavailable`, `rtc_failed` |
+| `GET` | `/web/tabs/{id}/rtc/{session}` | | `200` state, ladder tier, estimate, counters and the last 32 input stage timings | `not_found` |
+| `DELETE` | `/web/tabs/{id}/rtc/{session}` | | `204` | `not_found` |
 | `GET` | `/web/tabs/{id}/stream` | `?fps=1..30 (5)&width=320..1920 (960)&kbps=100..8000 (600)` | `video/h264`, chunked Annex B | `invalid_request`, `not_found`, `frozen`, `stream_limit`, `encoder_unavailable`, `internal_error` |
 | `POST` | `/web/tabs/{id}/input` | `{ events: [...] }`, 1 to 256 | `200` `{ ack_seq }` | `invalid_request`, `not_found`, `frozen` |
 | `PUT` | `/web/tabs/{id}/viewport` | `{ width, height, dpr }` | `204` | `invalid_request`, `not_found`, `frozen` |
@@ -259,6 +264,22 @@ Browsing is organised as workspace groups, which contain workspaces, which conta
 | Masking | A snapshot passes through a `Masker` before it is stored (`ManagerConfig.Masker`; none stores the picture as it is). A masker error stores nothing. |
 | Config | `ManagerConfig.FFmpeg`, `Encoder`, `MaxStreams`, `Masker`, `Driver`, `ResolveFile` (file chooser answers: Nas passes its home-folder path resolver). No environment variables. |
 | Log codes | `web_encoder_selected`, `web_encoder_failed`, `web_stream_started`, `web_stream_failed`, `web_stream_slow`, `web_input_stages`. |
+
+#### Web WebRTC (Phase 5)
+
+| Item | Behaviour |
+| --- | --- |
+| Signalling | Plain HTTP, no trickle. The server is ICE-lite on one UDP port (`WEB_RTC_UDP_PORT`) with fixed host candidates on `WEB_RTC_INTERFACES`, listed in the answer; pion/webrtc v4 (pinned to v4.2.4, the last release whose dependencies keep `go 1.23`, which the `golang:1.23-bookworm` builders need). The wire contract is `service/web/testdata/contract.md`. |
+| Paths | `video`: the tab's encoder output as an RTP H.264 track (constrained baseline, packetization-mode 1, SPS/PPS in band before every keyframe), NACK, transport-wide congestion control, PLI/FIR answered with an encoder restart seeded from the cached frame. `datachannel`: the same access units on the ordered, `maxRetransmits` 0 `video` channel with an 18-byte header (see contract), for a WebCodecs decoder. Both share the tab's one encoder with `/stream`. |
+| Channels | `input` (reliable), `move` (unreliable, newest wins), `meta` (server to client: `frame` with `ack_seq`, `cursor`, `ready`, `error`, `closed`), pre-negotiated at ids 0, 1, 2 (`video` 3). Input goes through `Manager.Input`, so the takeover rule, coalescing and the one-pending-move slot are the REST route's. |
+| Ladder | Three tiers under the viewer's ceilings (100 %, 50 % at 3/4 width, 25 % at 1/2), driven by the congestion controller's estimate (`video`) or by drops on the video channel (`datachannel`); down at once, up after 6 s of headroom. A step restarts the encoder. |
+| Limits | 4 sessions per tab; a session is a viewer of the tab's stream, so `MaxStreamedTabs` applies (`stream_limit`). |
+| Teardown | A session ends on `DELETE`, ICE failure, a viewer too slow, the encoder failing, Nas shutdown, or the tab freezing, crashing or closing; the last cases send `closed` with the reason on `meta` first. Viewer, peer connection, goroutines and, with the last viewer, ffmpeg and the screencast are released. |
+| Stages | Per input of a session: `GET .../rtc/{session}` `inputs` and the `web_input_stages` log (with `session`): written to Chromium, first frame, fed, encoded, first RTP packet or video message out, plus `received_at` and the client's `client_ts`. |
+| Config | `WEB_RTC_UDP_PORT`, `WEB_RTC_INTERFACES` (required). |
+| Log codes | `web_rtc_session` (events `offered`, `state`, `tier`, `closed`, `input_refused`, `media_failed`), `rtc_failed`. |
+
+Measuring click-to-photon: `go run ./cmd/rtcprobe -nas http://127.0.0.1:8092 -path video|datachannel -loopback` (from `service/`) connects as a pion client, opens a page that repaints on every press in a workspace of its own, clicks 20 times and prints p50, p95 and max of uplink, each server stage, downlink, transit and total; `-tab` measures an existing tab and `-url` another page. Uplink and downlink assume one clock; transit and total do not. `TestRealRTCClickToPhoton` (set `CHROMIUM_BIN`) runs it against a real Chromium.
 
 Tests: fake-DevTools tests cover capture and acknowledgement, encoder selection, input order and coalescing, prompts and stream teardown against a fake ffmpeg; `TestRealStreamAndInput` (set `CHROMIUM_BIN`, needs `ffmpeg` with an encoder) drives a real Chromium and ffmpeg and logs the stage timings.
 
