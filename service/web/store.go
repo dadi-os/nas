@@ -399,6 +399,15 @@ func (s *Store) commit(fn func(t *Tree) error) error {
 	return nil
 }
 
+// FitName cuts a label that names something longer than the store accepts (an agent id, say) to
+// the longest name it takes, without surrounding space.
+func FitName(name string) string {
+	if r := []rune(strings.TrimSpace(name)); len(r) > maxNameRunes {
+		return strings.TrimSpace(string(r[:maxNameRunes]))
+	}
+	return strings.TrimSpace(name)
+}
+
 func cleanName(name string) (string, error) {
 	name = strings.TrimSpace(name)
 	if n := len([]rune(name)); n < 1 || n > maxNameRunes {

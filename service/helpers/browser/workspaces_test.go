@@ -89,6 +89,27 @@ func writeFile(t *testing.T, path, text string) {
 	}
 }
 
+func TestAnAgentIdLongerThanAWorkspaceNameStillGetsItsWorkspace(t *testing.T) {
+	h := newTree(t, "unused")
+	ctx := context.Background()
+	agents := NewAgents(h.m, filepath.Join(h.dir, "agents.json"))
+	long := "application-bot-" + strings.Repeat("a-long-company-and-role-", 4) + "2027"
+	if len([]rune(long)) <= 80 {
+		t.Fatalf("test id is only %d characters", len([]rune(long)))
+	}
+	id, err := agents.Workspace(ctx, long)
+	if err != nil {
+		t.Fatalf("a long agent id has no workspace: %v", err)
+	}
+	ws, ok := h.store.Workspace(id)
+	if !ok || len([]rune(ws.Name)) > 80 || !strings.HasPrefix(long, ws.Name) {
+		t.Fatalf("workspace label %q does not cut the agent id", ws.Name)
+	}
+	if again, err := agents.Workspace(ctx, long); err != nil || again != id {
+		t.Fatalf("a second look-up made %q, want %q: %v", again, id, err)
+	}
+}
+
 func TestLegacyFoldersBecomeWorkspaceProfilesOnceAndOthersStayUntouched(t *testing.T) {
 	h := newTree(t, "unused")
 	ctx := context.Background()

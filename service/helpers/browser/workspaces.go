@@ -94,7 +94,7 @@ func (a *Agents) Workspace(ctx context.Context, agent string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	created, err := a.m.CreateWorkspace(ctx, web.WorkspaceCreate{Name: agent, GroupID: &group})
+	created, err := a.m.CreateWorkspace(ctx, web.WorkspaceCreate{Name: web.FitName(agent), GroupID: &group})
 	if err != nil {
 		return "", err
 	}
