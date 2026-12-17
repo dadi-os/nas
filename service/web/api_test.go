@@ -23,13 +23,13 @@ func testWriteJSON(w http.ResponseWriter, status int, v any) {
 type api struct {
 	t   *testing.T
 	mux *http.ServeMux
-	h   *harness
+	h   *mgr
 }
 
 func newAPI(t *testing.T) *api {
-	h := newHarness(t)
+	h := newMgr(t)
 	mux := http.NewServeMux()
-	Register(mux, h.Store, testWriteError, testWriteJSON)
+	Register(mux, h.Manager, testWriteError, testWriteJSON)
 	return &api{t: t, mux: mux, h: h}
 }
 
@@ -63,7 +63,7 @@ func TestHandlersWalkTheContract(t *testing.T) {
 	}
 	var created WorkspaceCreated
 	body := `{"name":"Math","group_id":"` + g.ID + `","url":"https://school.example/"}`
-	if rec := a.call("POST", "/web/workspaces", body, &created); rec.Code != 201 || created.Tab == nil || created.Tab.State != TabFrozen || created.Tab.ExpiresAt == nil {
+	if rec := a.call("POST", "/web/workspaces", body, &created); rec.Code != 201 || created.Tab == nil || created.Tab.State != TabLive || created.Tab.ExpiresAt == nil {
 		t.Fatalf("create workspace: %d %+v", rec.Code, created)
 	}
 	var tab Tab
@@ -130,11 +130,11 @@ func TestHandlerErrors(t *testing.T) {
 		{"PATCH", "/web/tabs/" + ws.Tab.ID, `{}`, 400, CodeInvalidRequest},
 		{"DELETE", "/web/tabs/t-00000000", ``, 404, CodeNotFound},
 	}
-	rev := a.h.Tree().Rev
+	rev := a.h.store.Tree().Rev
 	for _, c := range cases {
 		a.expectError(c.method, c.path, c.body, c.status, c.code)
 	}
-	if a.h.Tree().Rev != rev {
+	if a.h.store.Tree().Rev != rev {
 		t.Fatal("rejected requests must not change the tree")
 	}
 }

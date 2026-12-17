@@ -216,9 +216,31 @@ Browsing is organised as workspace groups, which contain workspaces, which conta
 | `POST` | `/web/workspaces/{id}/tabs` | `{ url, pinned?, after? }` | `201` tab | `invalid_request`, `not_found` |
 | `GET` | `/web/tabs/{id}` | — | tab and `prompts[]` | `not_found` |
 | `PATCH` | `/web/tabs/{id}` | `{ pinned?, after?, workspace_id? }` | `{ tab, reopened, previous_id? }` | `invalid_request`, `not_found` |
-| `DELETE` | `/web/tabs/{id}` | — | `204` | `not_found` |
+| `DELETE` | `/web/tabs/{id}` | — | `204`, forced close of the page and removal | `not_found` |
+| `POST` | `/web/tabs/{id}/navigate` | `{ url }` or `{ action: back\|forward\|reload\|stop }` | `204` | `invalid_request`, `not_found`, `frozen` |
+| `POST` | `/web/tabs/{id}/close` | — | `204`, or `202` tab with a `beforeunload` prompt when the page objects | `not_found` |
+| `POST` | `/web/tabs/{id}/freeze` | — | tab (snapshot taken, page closed) | `not_found` |
+| `POST` | `/web/tabs/{id}/wake` | — | tab (live) | `not_found`, `busy`, `profile_unavailable` |
+| `GET` | `/web/tabs/{id}/snapshot` | — | `image/jpeg`, `ETag` is `snapshot_version` | `not_found` |
+| `POST` | `/web/tabs/{id}/prompts/{pid}` | `{ accept, text? }` (dialog, beforeunload) | `204` | `prompt_closed` |
 
-Web log codes: `web_tree_loaded`, `web_tree_invalid`, `web_tree_write_failed`, `web_tab_expired`, `web_workspace_deleted`, `web_group_deleted`, `web_event_dropped`. The domain error codes reserved for the later phases (`frozen`, `prompt_closed`, `profile_unavailable`, `encoder_unavailable`, `rtc_failed`) are fixed in `service/web/testdata/errors.json`. The web tree needs no configuration beyond `DADI_STATE_DIR`.
+`PATCH /web/workspaces/{id}` also takes `permissions`, the workspace's permission policy (name to `granted` or `denied`; unnamed permissions are denied), applied with `Browser.setPermission` to the running Chromium and again at each start. Creating a tab opens it at once.
+
+#### Web processes
+
+| Item | Behaviour |
+| --- | --- |
+| Process | One `--headless=new` Chromium per workspace on `--user-data-dir=$DADI_STATE_DIR/web/profiles/<workspace id>`, DevTools on `127.0.0.1:9400+slot` (slots 10 to 99, lowest free; the old pool keeps 9310 to 9399). Appliance: `systemd-run --scope --slice=dadi-browsers.slice --unit=dadi-browser-<slot>` under `runuser -u dadi -- setsid`, so each workspace's `memory.current` is at `<BROWSER_CGROUP>/dadi-browser-<slot>.scope`; Compose adds `--no-sandbox --disable-dev-shm-usage`. Chromium's stderr is returned in `profile_unavailable` (502) when a start fails (30 s wait). |
+| Base flags | `--disable-gpu --disable-software-rasterizer --js-flags=--max-old-space-size=1024`, plus no component updater, background networking, sync, default apps, breakpad, phishing detection or domain reliability, and no first-run pages. |
+| Lifetime | A workspace's Chromium starts with its first live tab and stops when its last live tab freezes, closes or expires. Nas start kills any Chromium left on a profile under `web/profiles/`. |
+| Hub | One DevTools websocket per running workspace; one flattened session per page, taken through browser-level auto-attach (waiting for the debugger) so the user agent (HeadlessChrome removed, client hints included), 1920x1080 metrics, focus emulation, hover and pointer media, `Page` and `Network` are set before the first request. Downloads go to `$DADI_HOME/Inbox/Downloads`. Target and page events drive `tab_state`; popups become tabs after their opener with `opened_by`. |
+| Tab lifecycle | create/wake: admission, start, open on the last URL (`waking` then `live`, scroll restored best effort). freeze: jpeg snapshot and scroll saved under `web/snapshots/`, `Target.closeTarget`, `snapshot_version` +1. close: `Page.close` (beforeunload raises a prompt); forced close, freeze, expiry and delete use `Target.closeTarget`. A page that does not close in 5 s restarts the workspace's Chromium after its other tabs are frozen. Chromium dying turns its live tabs `crashed` (`process_exit`); a renderer crash is `crashed` with `oom` or `process_exit`. Nas restart loads live tabs frozen; SIGTERM freezes them first. |
+| Governor | Admission needs `tabReserve` 150 MiB (plus `profileBase` 350 MiB when a Chromium must start) under the lower of the slice's `memory.high` and `memory.max`, and at most 8 running workspaces. When short: freeze the least recently active tab that is not held by a working or paused task, not viewed and not being woken; then stop workspaces with no live tab; then `busy` (409). A 5 s watcher freezes one tab per tick above 90 % of the limit. |
+| Delete | Deleting a workspace or group stops each workspace's Chromium, then removes its snapshots and folder; a Chromium that will not stop stops the delete. |
+| Config | `BROWSER_CGROUP` (as above, read at start; `CHROMIUM_BIN` for the binary). No new variables. |
+| Log codes | `web_profile_started`, `web_profile_stopped`, `web_profile_crashed`, `web_profile_restarted`, `web_leftover_killed`, `web_tab_frozen`, `web_memory_reclaimed`, `web_snapshot_failed`, `web_tab_wake_failed`. |
+
+Tree log codes: `web_tree_loaded`, `web_tree_invalid`, `web_tree_write_failed`, `web_tab_expired`, `web_workspace_deleted`, `web_group_deleted`, `web_event_dropped`. The domain error codes reserved for the later phases (`frozen`, `prompt_closed`, `profile_unavailable`, `encoder_unavailable`, `rtc_failed`) are fixed in `service/web/testdata/errors.json`. The web tree needs no configuration beyond `DADI_STATE_DIR`.
 
 ### Filesystem
 

@@ -2,9 +2,12 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -46,6 +49,16 @@ func nextEvent(t *testing.T, lines chan string) map[string]any {
 	}
 }
 
+// noProcesses is a Processes that never starts a browser: the events test only changes the tree.
+type noProcesses struct{}
+
+func (noProcesses) Start(context.Context, string, string) (web.Process, error) {
+	return web.Process{}, errors.New("no browser in this test")
+}
+func (noProcesses) Stop(string) error { return nil }
+func (noProcesses) Alive(string) bool { return false }
+func (noProcesses) Running() []string { return nil }
+
 func TestWebEventsReachSubscribersAndReconcileOnRev(t *testing.T) {
 	bus := newChangeBus()
 	dir := t.TempDir()
@@ -53,9 +66,20 @@ func TestWebEventsReachSubscribersAndReconcileOnRev(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cgroup := t.TempDir()
+	for name, v := range map[string]string{"memory.current": "1", "memory.high": "max", "memory.max": "max"} {
+		if err := os.WriteFile(filepath.Join(cgroup, name), []byte(v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manager, err := web.NewManager(web.ManagerConfig{Store: store, Processes: noProcesses{}, Memory: web.CgroupMemory(cgroup), Sink: bus,
+		DownloadsDir: dir, SnapshotDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /events", bus.handleEvents)
-	web.Register(mux, store, writeError, writeJSON)
+	web.Register(mux, manager, writeError, writeJSON)
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 

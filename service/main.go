@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -146,13 +147,41 @@ func main() {
 	}
 	go runner.RunSweeper(make(chan struct{}))
 	webDir := filepath.Join(state.dir, "web")
-	webStore, err := web.Open(web.Options{Dir: webDir, Profiles: web.NewDirProfiles(filepath.Join(webDir, "profiles")), Sink: changes, Now: time.Now})
+	webProfiles := filepath.Join(webDir, "profiles")
+	webStore, err := web.Open(web.Options{Dir: webDir, Profiles: web.NewDirProfiles(webProfiles), Sink: changes, Now: time.Now})
 	if err != nil {
 		slog.Error(err.Error(), "code", CodeInternal)
 		os.Exit(1)
 	}
-	go webStore.RunSweeper(make(chan struct{}), time.Minute)
-	web.Register(mux, webStore, writeError, writeJSON)
+	webProcs := web.ProcessConfig{Bin: browsers.chromiumBin, WebDir: webDir, Appliance: host.runtime == "podman", NoSandbox: host.runtime == "compose"}
+	if host.switchUser {
+		webProcs.RunAs = &web.RunAs{User: dadiUsername, UID: host.dadiUID, GID: host.dadiGID}
+	}
+	supervisor, err := web.NewSupervisor(webProcs)
+	if err != nil {
+		slog.Error(err.Error(), "code", CodeInternal)
+		os.Exit(1)
+	}
+	supervisor.KillLeftovers(webProfiles)
+	webManager, err := web.NewManager(web.ManagerConfig{Store: webStore, Processes: supervisor, Memory: web.CgroupMemory(browserCgroup), Sink: changes,
+		DownloadsDir: filepath.Join(host.homeDir, helpers.DownloadsDir), SnapshotDir: filepath.Join(webDir, "snapshots"), Now: time.Now})
+	if err != nil {
+		slog.Error(err.Error(), "code", CodeConfigMissing)
+		os.Exit(1)
+	}
+	go webManager.RunSweeper(make(chan struct{}), time.Minute)
+	go webManager.RunGovernor(make(chan struct{}))
+	go func() {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+		<-sig
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		webManager.Shutdown(ctx)
+		_ = webStore.Close()
+		os.Exit(0)
+	}()
+	web.Register(mux, webManager, writeError, writeJSON)
 	mux.HandleFunc("GET /events", changes.handleEvents)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})

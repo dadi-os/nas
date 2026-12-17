@@ -1,0 +1,901 @@
+package web
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Lifecycle timeouts.
+const (
+	wakeTimeout    = 45 * time.Second
+	freezeTimeout  = 15 * time.Second
+	captureTimeout = 5 * time.Second
+	closeWait      = 2 * time.Second
+	forcedCloseMax = 5 * time.Second
+)
+
+// Log codes of tab lifecycle failures.
+const (
+	LogSnapshotFailed = "web_snapshot_failed"
+	LogTabWakeFailed  = "web_tab_wake_failed"
+)
+
+// ManagerConfig configures a Manager; every field but Now is required.
+type ManagerConfig struct {
+	Store     *Store
+	Processes Processes
+	Memory    MemoryReader
+	// Sink receives prompt events; the store publishes tab_state itself.
+	Sink Sink
+	// DownloadsDir is where Chromium puts downloads (<home>/Inbox/Downloads).
+	DownloadsDir string
+	// SnapshotDir holds the snapshots of frozen tabs.
+	SnapshotDir string
+	Now         func() time.Time
+}
+
+// liveTab is a tab that has a page in a running Chromium.
+type liveTab struct {
+	id, workspace, target string
+	blankOK               bool
+}
+
+type promptRec struct {
+	Prompt
+	tab string
+}
+
+// Manager runs the lifecycle of tabs over the store, the supervisor and the hubs: it opens,
+// navigates, freezes, wakes and closes pages and keeps the tree's tab records true to what
+// Chromium reports. Memory is admitted by the governor before a process starts or a tab wakes.
+type Manager struct {
+	store  *Store
+	procs  Processes
+	mem    MemoryReader
+	sink   Sink
+	dl     string
+	snaps  snapshotStore
+	now    func() time.Time
+	mu     sync.Mutex
+	hubs   map[string]*Hub
+	live   map[string]*liveTab
+	target map[string]string
+	locks  map[string]*sync.Mutex
+	// opening counts wakes in flight per workspace, so a workspace is not stopped as idle under
+	// a tab that is about to open in it.
+	opening map[string]int
+	prompts map[string][]promptRec
+	viewers map[string]int
+	crashed map[string]bool
+}
+
+// NewManager returns a Manager and installs itself as the store's workspace stopper. It reads
+// the memory slice once, so a misconfigured cgroup stops Nas at start.
+func NewManager(c ManagerConfig) (*Manager, error) {
+	if c.Store == nil || c.Processes == nil || c.Memory == nil || c.Sink == nil || c.DownloadsDir == "" || c.SnapshotDir == "" {
+		return nil, errors.New("web manager needs a store, processes, a memory reader, a sink, a downloads directory and a snapshot directory")
+	}
+	if _, err := c.Memory.Read(); err != nil {
+		return nil, fmt.Errorf("browser memory: %w", err)
+	}
+	now := c.Now
+	if now == nil {
+		now = time.Now
+	}
+	m := &Manager{store: c.Store, procs: c.Processes, mem: c.Memory, sink: c.Sink, dl: c.DownloadsDir,
+		snaps: snapshotStore{dir: c.SnapshotDir}, now: now,
+		hubs: map[string]*Hub{}, live: map[string]*liveTab{}, target: map[string]string{}, locks: map[string]*sync.Mutex{},
+		opening: map[string]int{}, prompts: map[string][]promptRec{}, viewers: map[string]int{}, crashed: map[string]bool{}}
+	c.Store.SetWorkspaceStopper(m.removeWorkspace)
+	return m, nil
+}
+
+// Store is the tree the manager keeps true.
+func (m *Manager) Store() *Store { return m.store }
+
+func (m *Manager) lockFor(key string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l := m.locks[key]
+	if l == nil {
+		l = &sync.Mutex{}
+		m.locks[key] = l
+	}
+	return l
+}
+
+func (m *Manager) tabLock(id string) *sync.Mutex { return m.lockFor("tab:" + id) }
+func (m *Manager) wsLock(id string) *sync.Mutex  { return m.lockFor("ws:" + id) }
+
+func targetKey(ws, target string) string { return ws + "/" + target }
+
+func (m *Manager) liveOf(id string) (*liveTab, *Hub) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	lt := m.live[id]
+	if lt == nil {
+		return nil, nil
+	}
+	return lt, m.hubs[lt.workspace]
+}
+
+// Hub returns the hub of a running workspace, for consumers that register listeners.
+func (m *Manager) Hub(workspace string) (*Hub, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	h := m.hubs[workspace]
+	return h, h != nil
+}
+
+// Target returns the hub and page of a live tab.
+func (m *Manager) Target(tab string) (*Hub, string, bool) {
+	lt, h := m.liveOf(tab)
+	if lt == nil || h == nil {
+		return nil, "", false
+	}
+	return h, lt.target, true
+}
+
+func (m *Manager) register(lt *liveTab) {
+	m.mu.Lock()
+	m.live[lt.id] = lt
+	m.target[targetKey(lt.workspace, lt.target)] = lt.id
+	m.mu.Unlock()
+}
+
+// unregister forgets a live tab; events for its page are ignored from then on.
+func (m *Manager) unregister(lt *liveTab) {
+	m.mu.Lock()
+	delete(m.live, lt.id)
+	delete(m.target, targetKey(lt.workspace, lt.target))
+	m.mu.Unlock()
+}
+
+// takeLive unregisters every live tab of ws and returns them.
+func (m *Manager) takeLive(ws string) []*liveTab {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []*liveTab
+	for id, lt := range m.live {
+		if lt.workspace == ws {
+			out = append(out, lt)
+			delete(m.live, id)
+			delete(m.target, targetKey(ws, lt.target))
+		}
+	}
+	return out
+}
+
+func (m *Manager) lookup(h *Hub, target string) *liveTab {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if id, ok := m.target[targetKey(h.workspace, target)]; ok {
+		return m.live[id]
+	}
+	return nil
+}
+
+func (m *Manager) liveCount(ws string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := m.opening[ws]
+	for _, lt := range m.live {
+		if lt.workspace == ws {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *Manager) setState(id string, u TabUpdate) {
+	if err := m.store.UpdateTab(id, u); err != nil {
+		var e Error
+		if !errors.As(err, &e) || e.Code != CodeNotFound {
+			slog.Error("update web tab failed", "code", CodeInternal, "tab", id, "err", err)
+		}
+	}
+}
+
+func to[T any](v T) *T { return &v }
+
+// ensureHub returns the workspace's hub, starting its Chromium when none runs. permissions is
+// the workspace's policy, applied before the first tab opens.
+func (m *Manager) ensureHub(ctx context.Context, ws string, permissions map[string]string) (*Hub, error) {
+	l := m.wsLock(ws)
+	l.Lock()
+	defer l.Unlock()
+	m.mu.Lock()
+	h, restart := m.hubs[ws], m.crashed[ws]
+	m.mu.Unlock()
+	if h != nil {
+		return h, nil
+	}
+	dir, err := m.store.profiles.Dir(ws)
+	if err != nil {
+		return nil, internal("profile folder of workspace %s: %v", ws, err)
+	}
+	proc, err := m.procs.Start(ctx, ws, dir)
+	if err != nil {
+		return nil, err
+	}
+	h, err = NewHub(ctx, ws, proc.CDPURL, m.dl, m)
+	if err == nil {
+		err = h.SetPermissions(ctx, permissions)
+		if err != nil {
+			h.Close()
+		}
+	}
+	if err != nil {
+		if stopErr := m.procs.Stop(ws); stopErr != nil {
+			slog.Error("stop web profile after failed start failed", "code", CodeInternal, "workspace", ws, "err", stopErr)
+		}
+		return nil, profileUnavailable("workspace %s: %v", ws, err)
+	}
+	m.mu.Lock()
+	m.hubs[ws] = h
+	delete(m.crashed, ws)
+	m.mu.Unlock()
+	if restart {
+		slog.Info("web profile restarted", "code", LogProfileRestarted, "workspace", ws)
+	}
+	return h, nil
+}
+
+// stopProcess closes the workspace's hub and stops its Chromium. The caller has already
+// unregistered the workspace's live tabs.
+func (m *Manager) stopProcess(ws string) error {
+	l := m.wsLock(ws)
+	l.Lock()
+	defer l.Unlock()
+	m.mu.Lock()
+	h := m.hubs[ws]
+	delete(m.hubs, ws)
+	m.mu.Unlock()
+	if h != nil {
+		h.Quit()
+	}
+	return m.procs.Stop(ws)
+}
+
+// stopIfIdle stops the workspace's Chromium when it has no live tab and none is opening.
+func (m *Manager) stopIfIdle(ws string) {
+	l := m.wsLock(ws)
+	l.Lock()
+	defer l.Unlock()
+	if m.liveCount(ws) > 0 {
+		return
+	}
+	m.mu.Lock()
+	h := m.hubs[ws]
+	delete(m.hubs, ws)
+	m.mu.Unlock()
+	if h != nil {
+		h.Quit()
+	}
+	if err := m.procs.Stop(ws); err != nil {
+		slog.Error("stop idle web profile failed", "code", CodeInternal, "workspace", ws, "err", err)
+	}
+}
+
+// removeWorkspace is the store's hook for deleting a workspace: its Chromium stops before the
+// profile folder goes, and what is kept for its tabs is discarded.
+func (m *Manager) removeWorkspace(ws string, tabs []string) error {
+	for _, lt := range m.takeLive(ws) {
+		m.dropPrompts(lt.id, "")
+	}
+	if err := m.stopProcess(ws); err != nil {
+		return err
+	}
+	for _, id := range tabs {
+		m.snaps.remove(id)
+		m.dropPrompts(id, "")
+	}
+	m.mu.Lock()
+	delete(m.crashed, ws)
+	m.mu.Unlock()
+	return nil
+}
+
+// abandonWorkspace gives up a workspace whose Chromium is lost or unresponsive: its process is
+// stopped and every live tab becomes state, with crash as the reason when that is crashed.
+func (m *Manager) abandonWorkspace(ws string, state TabState, crash string) {
+	lts := m.takeLive(ws)
+	if err := m.stopProcess(ws); err != nil {
+		slog.Error("stop web profile failed", "code", CodeInternal, "workspace", ws, "err", err)
+	}
+	for _, lt := range lts {
+		m.dropPrompts(lt.id, ClosedByFrozen)
+		u := TabUpdate{State: &state, Loading: to(false)}
+		if state == TabCrashed {
+			u.CrashReason = &crash
+		}
+		m.setState(lt.id, u)
+	}
+}
+
+// CreateWorkspace creates a workspace and, when req carries a URL, opens its first tab. A
+// workspace whose first tab cannot open is deleted again and the error returned.
+func (m *Manager) CreateWorkspace(ctx context.Context, req WorkspaceCreate) (WorkspaceCreated, error) {
+	created, err := m.store.CreateWorkspace(req)
+	if err != nil || created.Tab == nil {
+		return created, err
+	}
+	tab, err := m.openNew(ctx, created.Tab.ID)
+	if err != nil {
+		if delErr := m.store.DeleteWorkspace(created.Workspace.ID); delErr != nil {
+			slog.Error("delete workspace whose first tab failed to open failed", "code", CodeInternal, "workspace", created.Workspace.ID, "err", delErr)
+		}
+		return WorkspaceCreated{}, err
+	}
+	created.Tab = &tab
+	return created, nil
+}
+
+// CreateTab adds a tab to a workspace and opens it, starting the workspace's Chromium when none
+// runs. A tab that cannot open is removed again and the error returned.
+func (m *Manager) CreateTab(ctx context.Context, workspace string, req TabCreate) (Tab, error) {
+	tab, err := m.store.CreateTab(workspace, req)
+	if err != nil {
+		return Tab{}, err
+	}
+	return m.openNew(ctx, tab.ID)
+}
+
+func (m *Manager) openNew(ctx context.Context, id string) (Tab, error) {
+	tab, err := m.Wake(ctx, id)
+	if err != nil {
+		if delErr := m.store.DeleteTab(id); delErr != nil {
+			slog.Error("remove web tab that failed to open failed", "code", CodeInternal, "tab", id, "err", delErr)
+		}
+		return Tab{}, err
+	}
+	return tab, nil
+}
+
+// UpdateWorkspace changes a workspace and applies a new permission policy to its running
+// Chromium.
+func (m *Manager) UpdateWorkspace(ctx context.Context, id string, req WorkspacePatch) (Workspace, error) {
+	ws, err := m.store.UpdateWorkspace(id, req)
+	if err != nil || req.Permissions == nil {
+		return ws, err
+	}
+	if h, ok := m.Hub(id); ok {
+		if err := h.SetPermissions(ctx, ws.Permissions); err != nil {
+			return Workspace{}, internal("apply permissions to workspace %s: %v", id, err)
+		}
+	}
+	return ws, nil
+}
+
+// Tab returns a tab and its open prompts.
+func (m *Manager) Tab(id string) (TabDetail, error) {
+	d, err := m.store.Tab(id)
+	if err != nil {
+		return d, err
+	}
+	m.mu.Lock()
+	for _, p := range m.prompts[id] {
+		d.Prompts = append(d.Prompts, p.Prompt)
+	}
+	m.mu.Unlock()
+	return d, nil
+}
+
+// Wake opens a frozen or crashed tab in a new page on its last URL: it is waking while the
+// workspace's Chromium starts and the page loads, then live. A live tab is returned as is.
+func (m *Manager) Wake(ctx context.Context, id string) (Tab, error) {
+	l := m.tabLock(id)
+	l.Lock()
+	defer l.Unlock()
+	return m.wake(ctx, id)
+}
+
+func (m *Manager) wake(ctx context.Context, id string) (_ Tab, err error) {
+	detail, err := m.store.Tab(id)
+	if err != nil {
+		return Tab{}, err
+	}
+	tab := detail.Tab
+	switch tab.State {
+	case TabLive:
+		return tab, nil
+	case TabWaking:
+		return Tab{}, Error{409, CodeBusy, fmt.Sprintf("tab %s is already waking", id)}
+	}
+	ws := tab.WorkspaceID
+	workspace, _ := m.store.Workspace(ws)
+	prev := tab.State
+	m.mu.Lock()
+	m.opening[ws]++
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.opening[ws]--
+		m.mu.Unlock()
+		if err != nil {
+			slog.Warn("wake web tab failed", "code", LogTabWakeFailed, "tab", id, "workspace", ws, "err", err)
+			m.setState(id, TabUpdate{State: &prev})
+			m.stopIfIdle(ws)
+		}
+	}()
+	m.setState(id, TabUpdate{State: to(TabWaking), Loading: to(false), Activity: true})
+	ctx, cancel := context.WithTimeout(ctx, wakeTimeout)
+	defer cancel()
+	_, running := m.Hub(ws)
+	if err := m.admit(ctx, ws, !running, id); err != nil {
+		return Tab{}, err
+	}
+	h, err := m.ensureHub(ctx, ws, workspace.Permissions)
+	if err != nil {
+		return Tab{}, err
+	}
+	target, err := h.OpenTab(ctx, tab.URL)
+	if err != nil {
+		return Tab{}, profileUnavailable("open tab %s: %v", id, err)
+	}
+	m.register(&liveTab{id: id, workspace: ws, target: target, blankOK: tab.URL == "about:blank"})
+	if scroll := m.snaps.page(id); scroll != (frozenPage{}) {
+		m.restoreScroll(h, target, scroll)
+	}
+	s, _ := h.State(target)
+	u := m.stateUpdate(&liveTab{blankOK: tab.URL == "about:blank"}, s)
+	u.State = to(TabLive)
+	u.Activity = true
+	m.setState(id, u)
+	out, err := m.store.Tab(id)
+	return out.Tab, err
+}
+
+// restoreScroll scrolls the page back once it has loaded, best effort. It tries when it is
+// registered and after each load of the page's main frame until the page is past its blank
+// start, so a load that finished before the registration is not missed.
+func (m *Manager) restoreScroll(h *Hub, target string, p frozenPage) {
+	var done atomic.Bool
+	var cancel func()
+	var armed sync.WaitGroup
+	armed.Add(1)
+	attempt := func() {
+		if done.Load() {
+			return
+		}
+		ctx, stop := context.WithTimeout(context.Background(), commandTimeout)
+		defer stop()
+		expr := fmt.Sprintf("(()=>{if(location.href==='about:blank')return false;window.scrollTo(%v,%v);return true})()", p.ScrollX, p.ScrollY)
+		var out struct {
+			Result struct {
+				Value bool `json:"value"`
+			} `json:"result"`
+		}
+		if err := h.Call(ctx, target, "Runtime.evaluate", map[string]any{"expression": expr, "returnByValue": true}, &out); err == nil && out.Result.Value && done.CompareAndSwap(false, true) {
+			armed.Wait()
+			cancel()
+		}
+	}
+	cancel, err := h.Listen(target, func(method string, _ json.RawMessage) {
+		if method == "Page.frameStoppedLoading" {
+			go attempt()
+		}
+	})
+	armed.Done()
+	if err != nil {
+		slog.Warn("restore scroll skipped", "code", CodeInternal, "target", target, "err", err)
+		return
+	}
+	go attempt()
+}
+
+// stateUpdate turns a page state into a tab update. The blank page a tab opens on and
+// Chromium's error pages never replace the tab's real URL and title.
+func (m *Manager) stateUpdate(lt *liveTab, s TargetState) TabUpdate {
+	u := TabUpdate{Loading: &s.Loading, CanBack: &s.CanBack, CanForward: &s.CanForward, FaviconURL: &s.FaviconURL}
+	if s.URL != "" && !strings.HasPrefix(s.URL, "chrome-error:") && (s.URL != "about:blank" || lt.blankOK) {
+		u.URL, u.Title = &s.URL, &s.Title
+	}
+	return u
+}
+
+// Navigate loads a URL in a live tab or runs a history action. A tab that is not live is
+// frozen: the caller wakes it first.
+func (m *Manager) Navigate(ctx context.Context, id string, req TabNavigate) error {
+	if (req.URL == "") == (req.Action == "") {
+		return invalid("give exactly one of url and action")
+	}
+	if req.URL != "" {
+		if _, err := cleanURL(req.URL); err != nil {
+			return err
+		}
+	}
+	h, target, err := m.requireLive(id)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
+	defer cancel()
+	switch req.Action {
+	case "":
+		err = h.Call(ctx, target, "Page.navigate", map[string]any{"url": req.URL}, nil)
+	case NavReload:
+		err = h.Call(ctx, target, "Page.reload", nil, nil)
+	case NavStop:
+		err = h.Call(ctx, target, "Page.stopLoading", nil, nil)
+	case NavBack, NavForward:
+		err = m.step(ctx, h, target, req.Action == NavForward)
+	default:
+		return invalid("action must be back, forward, reload or stop")
+	}
+	if err != nil {
+		var e Error
+		if errors.As(err, &e) {
+			return err
+		}
+		return internal("navigate tab %s: %v", id, err)
+	}
+	m.setState(id, TabUpdate{Activity: true})
+	return nil
+}
+
+func (m *Manager) step(ctx context.Context, h *Hub, target string, forward bool) error {
+	var hist struct {
+		CurrentIndex int `json:"currentIndex"`
+		Entries      []struct {
+			ID int `json:"id"`
+		} `json:"entries"`
+	}
+	if err := h.Call(ctx, target, "Page.getNavigationHistory", nil, &hist); err != nil {
+		return err
+	}
+	i := hist.CurrentIndex - 1
+	if forward {
+		i = hist.CurrentIndex + 1
+	}
+	if i < 0 || i >= len(hist.Entries) {
+		return invalid("the tab has no page to go %s to", map[bool]string{false: "back", true: "forward"}[forward])
+	}
+	return h.Call(ctx, target, "Page.navigateToHistoryEntry", map[string]any{"entryId": hist.Entries[i].ID}, nil)
+}
+
+func (m *Manager) requireLive(id string) (*Hub, string, error) {
+	d, err := m.store.Tab(id)
+	if err != nil {
+		return nil, "", err
+	}
+	h, target, ok := m.Target(id)
+	if !ok {
+		return nil, "", Error{409, CodeFrozen, fmt.Sprintf("tab %s is %s; wake it first", id, d.State)}
+	}
+	return h, target, nil
+}
+
+// Close closes a tab the way a user does: the page's beforeunload runs. It reports whether
+// the tab closed; a page that objects raises a beforeunload prompt and stays open until the
+// prompt is answered. A tab with no page is simply removed.
+func (m *Manager) Close(ctx context.Context, id string) (closed bool, err error) {
+	l := m.tabLock(id)
+	l.Lock()
+	defer l.Unlock()
+	d, err := m.store.Tab(id)
+	if err != nil {
+		return false, err
+	}
+	lt, h := m.liveOf(id)
+	if lt == nil {
+		return true, m.removeTab(ctx, id, d.WorkspaceID)
+	}
+	if h == nil {
+		return false, Error{409, CodeFrozen, fmt.Sprintf("tab %s lost its browser", id)}
+	}
+	if err := h.ClosePage(ctx, lt.target); err != nil {
+		return false, internal("close tab %s: %v", id, err)
+	}
+	deadline := time.Now().Add(closeWait)
+	for time.Now().Before(deadline) {
+		if cur, _ := m.liveOf(id); cur == nil {
+			return true, nil
+		}
+		m.mu.Lock()
+		pending := len(m.prompts[id]) > 0
+		m.mu.Unlock()
+		if pending {
+			return false, nil
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return false, nil
+}
+
+// ForceClose closes a tab's page without running beforeunload and removes the tab. A page
+// that does not close within five seconds is hung: the workspace's other live tabs are frozen
+// and its Chromium restarted.
+func (m *Manager) ForceClose(ctx context.Context, id string) error {
+	l := m.tabLock(id)
+	l.Lock()
+	defer l.Unlock()
+	d, err := m.store.Tab(id)
+	if err != nil {
+		return err
+	}
+	return m.removeTab(ctx, id, d.WorkspaceID)
+}
+
+func (m *Manager) removeTab(ctx context.Context, id, ws string) error {
+	m.discardPage(ctx, id)
+	if err := m.store.DeleteTab(id); err != nil {
+		return err
+	}
+	m.stopIfIdle(ws)
+	return nil
+}
+
+// discardPage closes the tab's page by force and forgets its snapshot and prompts; the record
+// is the caller's to remove.
+func (m *Manager) discardPage(ctx context.Context, id string) {
+	if lt, h := m.liveOf(id); lt != nil {
+		m.unregister(lt)
+		if h != nil {
+			cctx, cancel := context.WithTimeout(ctx, forcedCloseMax)
+			err := h.CloseTarget(cctx, lt.target)
+			cancel()
+			if err != nil {
+				slog.Warn("forced close failed, restarting the profile", "code", LogProfileRestarted, "workspace", lt.workspace, "tab", id, "err", err)
+				m.abandonWorkspace(lt.workspace, TabFrozen, "")
+			}
+		}
+	}
+	m.dropPrompts(id, "")
+	m.snaps.remove(id)
+}
+
+// PatchTab pins, reorders or moves a tab; a moved tab's page in the old workspace is closed.
+func (m *Manager) PatchTab(ctx context.Context, id string, req TabPatch) (TabPatched, error) {
+	old, err := m.store.Tab(id)
+	if err != nil {
+		return TabPatched{}, err
+	}
+	out, err := m.store.PatchTab(id, req)
+	if err != nil || !out.Reopened {
+		return out, err
+	}
+	l := m.tabLock(id)
+	l.Lock()
+	defer l.Unlock()
+	m.discardPage(ctx, id)
+	m.stopIfIdle(old.WorkspaceID)
+	return out, nil
+}
+
+// Sweep expires idle unpinned tabs and closes their pages.
+func (m *Manager) Sweep(ctx context.Context) error {
+	ids, err := m.store.Sweep()
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		ws := ""
+		if lt, _ := m.liveOf(id); lt != nil {
+			ws = lt.workspace
+		}
+		m.discardPage(ctx, id)
+		if ws != "" {
+			m.stopIfIdle(ws)
+		}
+	}
+	return nil
+}
+
+// RunSweeper sweeps every interval until stop closes.
+func (m *Manager) RunSweeper(stop <-chan struct{}, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			if err := m.Sweep(context.Background()); err != nil {
+				slog.Error("web tab sweep failed", "code", CodeInternal, "err", err)
+			}
+		}
+	}
+}
+
+// Freeze snapshots a live tab, closes its page and records it frozen; the workspace's Chromium
+// stops when no live tab is left. A frozen tab is returned as is.
+func (m *Manager) Freeze(ctx context.Context, id string) (Tab, error) {
+	l := m.tabLock(id)
+	l.Lock()
+	defer l.Unlock()
+	return m.freeze(ctx, id, "user")
+}
+
+func (m *Manager) freeze(ctx context.Context, id, reason string) (Tab, error) {
+	d, err := m.store.Tab(id)
+	if err != nil {
+		return Tab{}, err
+	}
+	lt, h := m.liveOf(id)
+	if lt != nil && h == nil {
+		m.unregister(lt)
+		m.setState(id, TabUpdate{State: to(TabCrashed), Loading: to(false), CrashReason: to("process_exit")})
+		lt = nil
+		d.State = TabCrashed
+	}
+	if lt == nil {
+		if d.State == TabWaking {
+			return Tab{}, Error{409, CodeBusy, fmt.Sprintf("tab %s is waking", id)}
+		}
+		return d.Tab, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, freezeTimeout)
+	defer cancel()
+	version := d.SnapshotVersion
+	img, page, err := m.capture(ctx, h, lt.target)
+	if err == nil {
+		err = m.snaps.write(id, img, page)
+	}
+	if err != nil {
+		slog.Warn("web snapshot failed", "code", LogSnapshotFailed, "tab", id, "err", err)
+	} else {
+		version++
+	}
+	m.unregister(lt)
+	closeErr := h.CloseTarget(ctx, lt.target)
+	m.dropPrompts(id, ClosedByFrozen)
+	m.setState(id, TabUpdate{State: to(TabFrozen), Loading: to(false), SnapshotVersion: &version})
+	slog.Info("web tab frozen", "code", LogTabFrozen, "tab", id, "workspace", lt.workspace, "reason", reason)
+	if closeErr != nil {
+		slog.Warn("freeze could not close the page, restarting the profile", "code", LogProfileRestarted, "workspace", lt.workspace, "err", closeErr)
+		m.abandonWorkspace(lt.workspace, TabFrozen, "")
+	} else {
+		m.stopIfIdle(lt.workspace)
+	}
+	out, err := m.store.Tab(id)
+	return out.Tab, err
+}
+
+// capture takes the page's picture and scroll position.
+func (m *Manager) capture(ctx context.Context, h *Hub, target string) ([]byte, frozenPage, error) {
+	ctx, cancel := context.WithTimeout(ctx, captureTimeout)
+	defer cancel()
+	var shot struct {
+		Data string `json:"data"`
+	}
+	if err := h.Call(ctx, target, "Page.captureScreenshot", map[string]any{"format": "jpeg", "quality": 70}, &shot); err != nil {
+		return nil, frozenPage{}, err
+	}
+	img, err := base64.StdEncoding.DecodeString(shot.Data)
+	if err != nil {
+		return nil, frozenPage{}, fmt.Errorf("decode screenshot: %w", err)
+	}
+	var scroll struct {
+		Result struct {
+			Value []float64 `json:"value"`
+		} `json:"result"`
+	}
+	var page frozenPage
+	if err := h.Call(ctx, target, "Runtime.evaluate", map[string]any{"expression": "[window.scrollX, window.scrollY]", "returnByValue": true}, &scroll); err == nil && len(scroll.Result.Value) == 2 {
+		page = frozenPage{ScrollX: scroll.Result.Value[0], ScrollY: scroll.Result.Value[1]}
+	}
+	return img, page, nil
+}
+
+// Snapshot returns the picture of a frozen tab and its version.
+func (m *Manager) Snapshot(id string) ([]byte, int, error) {
+	d, err := m.store.Tab(id)
+	if err != nil {
+		return nil, 0, err
+	}
+	if d.SnapshotVersion == 0 {
+		return nil, 0, missing("snapshot of tab", id)
+	}
+	img, err := m.snaps.image(id)
+	if err != nil {
+		return nil, 0, missing("snapshot of tab", id)
+	}
+	return img, d.SnapshotVersion, nil
+}
+
+// Retain marks a tab as being viewed until the returned release is called; the governor does not
+// freeze a retained tab.
+func (m *Manager) Retain(id string) (release func()) {
+	m.mu.Lock()
+	m.viewers[id]++
+	m.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			if m.viewers[id]--; m.viewers[id] <= 0 {
+				delete(m.viewers, id)
+			}
+			m.mu.Unlock()
+		})
+	}
+}
+
+// AnswerPrompt answers a dialog or beforeunload prompt. The first answer wins; later ones, and
+// answers to a prompt the page already closed, are prompt_closed.
+func (m *Manager) AnswerPrompt(ctx context.Context, tab, prompt string, ans PromptAnswer) error {
+	if _, err := m.store.Tab(tab); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	var rec *promptRec
+	list := m.prompts[tab]
+	for i := range list {
+		if list[i].ID == prompt {
+			rec = &list[i]
+			m.prompts[tab] = append(append([]promptRec{}, list[:i]...), list[i+1:]...)
+			break
+		}
+	}
+	m.mu.Unlock()
+	if rec == nil {
+		return Error{409, CodePromptClosed, fmt.Sprintf("prompt %s is already closed", prompt)}
+	}
+	h, target, ok := m.Target(tab)
+	if !ok {
+		return Error{409, CodePromptClosed, fmt.Sprintf("prompt %s is already closed", prompt)}
+	}
+	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
+	defer cancel()
+	params := map[string]any{"accept": ans.Accept}
+	if ans.Text != "" {
+		params["promptText"] = ans.Text
+	}
+	if err := h.Call(ctx, target, "Page.handleJavaScriptDialog", params, nil); err != nil {
+		return Error{409, CodePromptClosed, fmt.Sprintf("prompt %s is already closed: %v", prompt, err)}
+	}
+	m.sink.Publish(TabPromptClosedEvent{Type: EventTabPromptClosed, Tab: tab, ID: prompt, By: ClosedByUser})
+	m.setState(tab, TabUpdate{Activity: true})
+	return nil
+}
+
+// dropPrompts forgets a tab's prompts and, when by is set, tells clients they closed.
+func (m *Manager) dropPrompts(tab, by string) {
+	m.mu.Lock()
+	list := m.prompts[tab]
+	delete(m.prompts, tab)
+	m.mu.Unlock()
+	if by == "" {
+		return
+	}
+	for _, p := range list {
+		m.sink.Publish(TabPromptClosedEvent{Type: EventTabPromptClosed, Tab: tab, ID: p.ID, By: by})
+	}
+}
+
+// Shutdown freezes every live tab, so their snapshots are on disk, and stops every Chromium.
+func (m *Manager) Shutdown(ctx context.Context) {
+	m.mu.Lock()
+	ids := make([]string, 0, len(m.live))
+	for id := range m.live {
+		ids = append(ids, id)
+	}
+	m.mu.Unlock()
+	sort.Strings(ids)
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			break
+		}
+		l := m.tabLock(id)
+		l.Lock()
+		if _, err := m.freeze(ctx, id, "shutdown"); err != nil {
+			slog.Error("freeze web tab at shutdown failed", "code", CodeInternal, "tab", id, "err", err)
+		}
+		l.Unlock()
+	}
+	for _, ws := range m.procs.Running() {
+		if err := m.stopProcess(ws); err != nil {
+			slog.Error("stop web profile at shutdown failed", "code", CodeInternal, "workspace", ws, "err", err)
+		}
+	}
+}
