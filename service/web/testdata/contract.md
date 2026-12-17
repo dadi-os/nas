@@ -34,6 +34,8 @@ Additions after the freeze (Phase 2A): `Workspace.permissions` (name to `granted
 
 `name`: trimmed, 1 to 80 characters. `url`: http, https or `about:blank`, at most 2048 characters. `after` must name a tab of the same workspace in the pinned partition the tab lands in; `""` is first. Unknown body fields are `invalid_request`.
 
+Additions after the freeze (Phase 2B): `Tab.user_touched_at` (RFC 3339, omitted until a person has driven the tab: a click, key, navigation, prompt answer or viewport change; written at most every 10 s without a revision change). `Tab.attached` entries carry the status of the helper task holding the tab (`working`, `paused`, `idle`, `asking`, `asleep`).
+
 Reserved for later phases: `POST /web/tabs/{id}/rtc/offer` (`rtc_offer_request.json`, `rtc_offer_response.json`) and the passkey prompt answer. Error codes `frozen`, `prompt_closed`, `profile_unavailable`, `encoder_unavailable`, `stream_limit`, `rtc_failed`, `busy` are fixed in `errors.json`.
 
 ### Prompt answers (Phase 4)

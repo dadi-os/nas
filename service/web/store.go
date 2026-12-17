@@ -725,6 +725,11 @@ func pinnedWord(p bool) string {
 
 // CreateTab adds a tab, frozen until a browser exists to open it, to a workspace.
 func (s *Store) CreateTab(workspace string, req TabCreate) (Tab, error) {
+	return s.CreateTabBy(workspace, req, "user")
+}
+
+// CreateTabBy is CreateTab for a tab made by createdBy: user or agent:<id>.
+func (s *Store) CreateTabBy(workspace string, req TabCreate, createdBy string) (Tab, error) {
 	if _, err := cleanURL(req.URL); err != nil {
 		return Tab{}, err
 	}
@@ -736,6 +741,7 @@ func (s *Store) CreateTab(workspace string, req TabCreate) (Tab, error) {
 			return missing("workspace", workspace)
 		}
 		tab := s.newTab(t, workspace, req.URL, req.Pinned, s.now().UTC())
+		tab.CreatedBy = createdBy
 		t.Tabs = append(t.Tabs, tab)
 		added := &t.Tabs[len(t.Tabs)-1]
 		if err := placeTab(t, added, req.After); err != nil {

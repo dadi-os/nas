@@ -38,6 +38,8 @@ type fakeChromium struct {
 	// frameJPEG, when set, is what a started screencast sends first and what a screenshot returns.
 	frameJPEG []byte
 	nextFrame int
+	// children are the sessions of frames in other processes that answer any command.
+	children map[string]bool
 }
 
 type fakeTarget struct {
@@ -237,6 +239,13 @@ func (f *fakeChromium) handle(msg cdpMessage) {
 	_ = json.Unmarshal(msg.Params, &p)
 	str := func(k string) string { s, _ := p[k].(string); return s }
 	tg := f.targetBySession(msg.SessionID)
+	f.mu.Lock()
+	child := f.children[msg.SessionID]
+	f.mu.Unlock()
+	if child {
+		f.reply(msg.ID, msg.SessionID, map[string]any{}, "")
+		return
+	}
 	if msg.SessionID != "" && tg == nil {
 		f.reply(msg.ID, msg.SessionID, nil, "Session with given id not found.")
 		return

@@ -99,6 +99,9 @@ type hubTab struct {
 	viewport  Viewport
 	cursor    string
 	listeners map[int]func(method string, params json.RawMessage)
+	// sessionListeners also hear the frames of the page that run in other processes, which
+	// Chromium gives sessions of their own under the page's.
+	sessionListeners map[int]func(sessionID, method string, params json.RawMessage)
 }
 
 // Hub is the one DevTools websocket of a running workspace. Every page gets exactly one
@@ -118,6 +121,8 @@ type Hub struct {
 	mu        sync.Mutex
 	tabs      map[string]*hubTab
 	bySession map[string]*hubTab
+	// children maps the session of a frame in another process to the page it belongs to.
+	children  map[string]*hubTab
 	ready     map[string]*tabReady
 	unclaimed []string
 	granted   map[string]string
@@ -133,7 +138,7 @@ type uaOverride struct {
 // attaches to every page, present and future.
 func NewHub(ctx context.Context, workspace, cdpURL, downloadsDir string, handler hubHandler) (*Hub, error) {
 	h := &Hub{workspace: workspace, handler: handler, downloadsDir: downloadsDir,
-		tabs: map[string]*hubTab{}, bySession: map[string]*hubTab{}, ready: map[string]*tabReady{},
+		tabs: map[string]*hubTab{}, bySession: map[string]*hubTab{}, children: map[string]*hubTab{}, ready: map[string]*tabReady{},
 		granted: map[string]string{}, browserLs: map[int]func(string, json.RawMessage){}}
 	c, err := dialCDP(cdpURL, h.onEvent)
 	if err != nil {
@@ -297,6 +302,53 @@ func (h *Hub) Listen(target string, fn func(method string, params json.RawMessag
 		delete(t.listeners, id)
 		t.mu.Unlock()
 	}, nil
+}
+
+// ListenSessions registers fn for every protocol event of a page's session and of the sessions
+// Chromium opens under it for frames in other processes, with the session each came from. fn
+// runs on the connection's read loop and must not wait for a command.
+func (h *Hub) ListenSessions(target string, fn func(sessionID, method string, params json.RawMessage)) (cancel func(), err error) {
+	h.mu.Lock()
+	t := h.tabs[target]
+	h.mu.Unlock()
+	if t == nil {
+		return nil, fmt.Errorf("target %s is not attached", target)
+	}
+	id := int(h.nextListener.Add(1))
+	t.mu.Lock()
+	if t.sessionListeners == nil {
+		t.sessionListeners = map[int]func(string, string, json.RawMessage){}
+	}
+	t.sessionListeners[id] = fn
+	t.mu.Unlock()
+	return func() {
+		t.mu.Lock()
+		delete(t.sessionListeners, id)
+		t.mu.Unlock()
+	}, nil
+}
+
+// Session is the id of the kept session of a page, which commands sent with Send address.
+func (h *Hub) Session(target string) (string, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	t := h.tabs[target]
+	if t == nil {
+		return "", false
+	}
+	return t.sid, true
+}
+
+// Send runs a protocol command in a session of a page: its kept session, or one Chromium opened
+// under it for a frame in another process. The browser itself is not addressable here.
+func (h *Hub) Send(ctx context.Context, sessionID, method string, params, out any) error {
+	h.mu.Lock()
+	known := h.bySession[sessionID] != nil || h.children[sessionID] != nil
+	h.mu.Unlock()
+	if !known {
+		return fmt.Errorf("session %s is not attached", sessionID)
+	}
+	return h.c.send(ctx, sessionID, method, params, out)
 }
 
 // ListenBrowser registers fn for the browser-level events (downloads, target changes).
@@ -520,21 +572,60 @@ func (h *Hub) onEvent(sid, method string, raw json.RawMessage) {
 		return
 	}
 	h.mu.Lock()
-	t := h.bySession[sid]
+	t, own := h.bySession[sid], true
+	if t == nil {
+		t, own = h.children[sid], false
+	}
+	if t != nil {
+		h.trackChildren(t, method, raw)
+	}
 	h.mu.Unlock()
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
-	ls := make([]func(string, json.RawMessage), 0, len(t.listeners))
-	for _, fn := range t.listeners {
-		ls = append(ls, fn)
+	var ls []func(string, json.RawMessage)
+	if own {
+		ls = make([]func(string, json.RawMessage), 0, len(t.listeners))
+		for _, fn := range t.listeners {
+			ls = append(ls, fn)
+		}
+	}
+	sls := make([]func(string, string, json.RawMessage), 0, len(t.sessionListeners))
+	for _, fn := range t.sessionListeners {
+		sls = append(sls, fn)
 	}
 	t.mu.Unlock()
 	for _, fn := range ls {
 		fn(method, raw)
 	}
-	h.onPageEvent(t, method, raw)
+	for _, fn := range sls {
+		fn(sid, method, raw)
+	}
+	if own {
+		h.onPageEvent(t, method, raw)
+	}
+}
+
+// trackChildren follows the sessions Chromium opens under a page's for frames in other
+// processes, so their events and commands reach the page's consumers. The caller holds h.mu.
+func (h *Hub) trackChildren(t *hubTab, method string, raw json.RawMessage) {
+	switch method {
+	case "Target.attachedToTarget":
+		var p struct {
+			SessionID string `json:"sessionId"`
+		}
+		if json.Unmarshal(raw, &p) == nil && p.SessionID != "" {
+			h.children[p.SessionID] = t
+		}
+	case "Target.detachedFromTarget":
+		var p struct {
+			SessionID string `json:"sessionId"`
+		}
+		if json.Unmarshal(raw, &p) == nil {
+			delete(h.children, p.SessionID)
+		}
+	}
 }
 
 type targetInfo struct {
@@ -798,6 +889,11 @@ func (h *Hub) forget(t *hubTab) {
 	h.mu.Lock()
 	delete(h.tabs, t.target)
 	delete(h.bySession, t.sid)
+	for sid, owner := range h.children {
+		if owner == t {
+			delete(h.children, sid)
+		}
+	}
 	h.mu.Unlock()
 	t.close()
 }

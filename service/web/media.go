@@ -51,7 +51,7 @@ const (
 // PointerMessage is move (on the move channel) or down, up and wheel (on input). X and Y are
 // fractions of the tab viewport, 0 to 1, and are present on every pointer message so a message
 // arriving out of order between channels cannot misplace a click. Seq counts messages per
-// channel; Ts is the client clock in milliseconds. Field names follow the /browsers input.
+// channel; Ts is the client clock in milliseconds. Field names are the input events of Thaali's live view.
 type PointerMessage struct {
 	T          string  `json:"t"`
 	Seq        int64   `json:"seq"`

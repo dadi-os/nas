@@ -9,10 +9,10 @@ import (
 )
 
 // TabDriver is told when the person drives a tab: a click, key or other discrete input, a
-// prompt answered or a viewport change, but never a pointer move or a stream being watched. An
-// implementation pauses every task that holds the tab and counts the input as activity; it is
-// called for every such input, so it must be cheap. It is Phase 2B's tab-keyed takeover, which
-// does not exist yet: until one is configured nothing is paused.
+// navigation, a prompt answered or a viewport change, but never a pointer move or a stream being
+// watched. An implementation pauses every task that holds the tab and counts the input as
+// activity; it is called for every such input, so it must be cheap. Until one is configured
+// nothing is paused.
 type TabDriver interface {
 	Drive(tab string)
 }
@@ -163,6 +163,7 @@ func (m *Manager) SetViewport(ctx context.Context, id string, vp Viewport) error
 }
 
 func (m *Manager) drive(id string) {
+	m.store.Touch(id)
 	if m.driver != nil {
 		m.driver.Drive(id)
 	}

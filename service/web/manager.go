@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -370,7 +371,12 @@ func (m *Manager) CreateWorkspace(ctx context.Context, req WorkspaceCreate) (Wor
 // CreateTab adds a tab to a workspace and opens it, starting the workspace's Chromium when none
 // runs. A tab that cannot open is removed again and the error returned.
 func (m *Manager) CreateTab(ctx context.Context, workspace string, req TabCreate) (Tab, error) {
-	tab, err := m.store.CreateTab(workspace, req)
+	return m.CreateTabBy(ctx, workspace, req, "user")
+}
+
+// CreateTabBy is CreateTab for a tab made by createdBy: user or agent:<id>.
+func (m *Manager) CreateTabBy(ctx context.Context, workspace string, req TabCreate, createdBy string) (Tab, error) {
+	tab, err := m.store.CreateTabBy(workspace, req, createdBy)
 	if err != nil {
 		return Tab{}, err
 	}
@@ -545,6 +551,7 @@ func (m *Manager) Navigate(ctx context.Context, id string, req TabNavigate) erro
 	if err != nil {
 		return err
 	}
+	m.drive(id)
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
 	switch req.Action {
@@ -886,6 +893,16 @@ func (m *Manager) Retain(id string) (release func()) {
 // ones, and answers to a prompt the page already closed, are prompt_closed. A prompt answered
 // on a tab is a takeover.
 func (m *Manager) AnswerPrompt(ctx context.Context, tab, prompt string, ans PromptAnswer) error {
+	if err := m.answerPrompt(ctx, tab, prompt, ans); err != nil {
+		return err
+	}
+	m.sink.Publish(TabPromptClosedEvent{Type: EventTabPromptClosed, Tab: tab, ID: prompt, By: ClosedByUser})
+	m.drive(tab)
+	m.setState(tab, TabUpdate{Activity: true})
+	return nil
+}
+
+func (m *Manager) answerPrompt(ctx context.Context, tab, prompt string, ans PromptAnswer) error {
 	if _, err := m.store.Tab(tab); err != nil {
 		return err
 	}
@@ -930,10 +947,31 @@ func (m *Manager) AnswerPrompt(ctx context.Context, tab, prompt string, ans Prom
 			return Error{409, CodePromptClosed, fmt.Sprintf("prompt %s is already closed: %v", prompt, err)}
 		}
 	}
-	m.sink.Publish(TabPromptClosedEvent{Type: EventTabPromptClosed, Tab: tab, ID: prompt, By: ClosedByUser})
-	m.drive(tab)
-	m.setState(tab, TabUpdate{Activity: true})
 	return nil
+}
+
+// TaskHandled forgets the tab's open prompts of the given kinds because a helper task answered
+// them through its own session, and tells clients the task closed them. It is not a takeover.
+func (m *Manager) TaskHandled(tab string, kinds ...string) {
+	m.mu.Lock()
+	var closed []string
+	kept := m.prompts[tab][:0:0]
+	for _, p := range m.prompts[tab] {
+		if slices.Contains(kinds, p.Kind) {
+			closed = append(closed, p.ID)
+			continue
+		}
+		kept = append(kept, p)
+	}
+	if len(kept) == 0 {
+		delete(m.prompts, tab)
+	} else {
+		m.prompts[tab] = kept
+	}
+	m.mu.Unlock()
+	for _, id := range closed {
+		m.sink.Publish(TabPromptClosedEvent{Type: EventTabPromptClosed, Tab: tab, ID: id, By: ClosedByTask})
+	}
 }
 
 // answerCalls checks that ans fits the prompt and returns the protocol commands that deliver it.

@@ -75,6 +75,9 @@ type Tab struct {
 	OpenedBy     string    `json:"opened_by,omitempty"`
 	CreatedAt    time.Time `json:"created_at"`
 	LastActiveAt time.Time `json:"last_active_at"`
+	// UserTouchedAt is when a person last drove the tab (a click, key, navigation, prompt answer
+	// or resize); omitted until then.
+	UserTouchedAt *time.Time `json:"user_touched_at,omitempty"`
 	// ExpiresAt is LastActiveAt plus 36 hours; omitted for a pinned tab.
 	ExpiresAt *time.Time   `json:"expires_at,omitempty"`
 	Attached  []Attachment `json:"attached"`
