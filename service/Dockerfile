@@ -26,7 +26,7 @@ COPY *.go ./
 COPY helpers ./helpers
 COPY web ./web
 COPY cmd ./cmd
-CMD ["go", "test", "./..."]
+CMD ["go", "test", "-p", "1", "./..."]
 
 FROM debian:bookworm-slim AS production
 RUN apt-get update \
