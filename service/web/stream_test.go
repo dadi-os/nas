@@ -257,7 +257,7 @@ func TestMovesAreLatestWinsWhileAnotherRequestWrites(t *testing.T) {
 	}
 }
 
-func TestViewportResizesThePageAndIsATakeover(t *testing.T) {
+func TestViewportResizesThePageAndPausesNobody(t *testing.T) {
 	g, tab, f, _ := liveFake(t)
 	drive := &driveLog{}
 	g.driver = drive
@@ -267,7 +267,7 @@ func TestViewportResizesThePageAndIsATakeover(t *testing.T) {
 	calls := f.called("Emulation.setDeviceMetricsOverride")
 	var p map[string]any
 	_ = json.Unmarshal(calls[len(calls)-1].Params, &p)
-	if p["width"] != 1280.0 || p["height"] != 720.0 || p["deviceScaleFactor"] != 2.0 || len(drive.tabs) != 1 {
+	if p["width"] != 1280.0 || p["height"] != 720.0 || p["deviceScaleFactor"] != 2.0 || len(drive.tabs) != 0 {
 		t.Fatalf("%v %v", p, drive.tabs)
 	}
 	var e Error
@@ -644,4 +644,44 @@ func TestCrashedTabThatWasNotStreamedKeepsItsEarlierSnapshot(t *testing.T) {
 	if _, version, err := g.Snapshot(tab.ID); err != nil || version != 1 {
 		t.Fatalf("the snapshot from the freeze stays: %d %v", version, err)
 	}
+}
+
+func lastMetrics(f *fakeChromium) map[string]any {
+	calls := f.called("Emulation.setDeviceMetricsOverride")
+	var p map[string]any
+	_ = json.Unmarshal(calls[len(calls)-1].Params, &p)
+	return p
+}
+
+func TestViewportStaysAtTheHelpersSizeWhileAnUnpausedTaskHoldsTheTab(t *testing.T) {
+	g, tab, f, _ := liveFake(t)
+	if err := g.store.Attach(tab.ID, Attachment{Task: "task/browser/1", Status: "working"}); err != nil {
+		t.Fatal(err)
+	}
+	before := len(f.called("Emulation.setDeviceMetricsOverride"))
+	err := g.SetViewport(context.Background(), tab.ID, Viewport{Width: 800, Height: 600, DPR: 1})
+	var e Error
+	if !errors.As(err, &e) || e.Status != 409 || e.Code != CodeConflict || !strings.Contains(e.Message, "scale") {
+		t.Fatalf("%v", err)
+	}
+	if len(f.called("Emulation.setDeviceMetricsOverride")) != before {
+		t.Fatal("a refused resize must not reach the page")
+	}
+}
+
+func TestPausedTaskTabFollowsTheViewerAndRevertsOnResume(t *testing.T) {
+	g, tab, f, _ := liveFake(t)
+	if err := g.store.Attach(tab.ID, Attachment{Task: "task/browser/1", Status: "paused"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.SetViewport(context.Background(), tab.ID, Viewport{Width: 800, Height: 600, DPR: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if p := lastMetrics(f); p["width"] != 800.0 {
+		t.Fatalf("%v", p)
+	}
+	if err := g.store.SetTaskStatus("task/browser/1", "working"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "size reverts", func() bool { return lastMetrics(f)["width"] == float64(DefaultViewport.Width) })
 }

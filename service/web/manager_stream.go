@@ -150,7 +150,15 @@ func (m *Manager) SetViewport(ctx context.Context, id string, vp Viewport) error
 	if err != nil {
 		return err
 	}
-	m.drive(id)
+	if m.store.ActiveHold(id) {
+		return Error{409, CodeConflict, fmt.Sprintf("tab %s is being worked on and keeps its size; scale the picture instead", id)}
+	}
+	if d, err := m.store.Tab(id); err == nil && len(d.Attached) > 0 {
+		m.mu.Lock()
+		m.resized[id] = true
+		m.mu.Unlock()
+	}
+	m.store.Touch(id)
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
 	if err := h.SetViewport(ctx, target, vp); err != nil {
@@ -160,6 +168,33 @@ func (m *Manager) SetViewport(ctx context.Context, id string, vp Viewport) error
 		s.viewportChanged(vp)
 	}
 	return nil
+}
+
+// holdChanged gives a tab its helper's size back when a task takes it up again after the
+// viewer resized it while the task was paused.
+func (m *Manager) holdChanged(id string) {
+	m.mu.Lock()
+	was := m.resized[id]
+	m.mu.Unlock()
+	if !was || !m.store.ActiveHold(id) {
+		return
+	}
+	m.mu.Lock()
+	delete(m.resized, id)
+	m.mu.Unlock()
+	h, target, err := m.requireLive(id)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	defer cancel()
+	if err := h.SetViewport(ctx, target, DefaultViewport); err != nil {
+		slog.Warn("revert tab size failed", "code", CodeInternal, "tab", id, "err", err)
+		return
+	}
+	if s := m.streamOf(id); s != nil {
+		s.viewportChanged(DefaultViewport)
+	}
 }
 
 func (m *Manager) drive(id string) {

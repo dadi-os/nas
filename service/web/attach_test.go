@@ -121,10 +121,13 @@ func TestPersonDrivingATabIsAnnouncedAndRecordedButWatchingIsNot(t *testing.T) {
 	if err := g.SetViewport(ctx, tab.ID, Viewport{Width: 800, Height: 600, DPR: 1}); err != nil {
 		t.Fatal(err)
 	}
+	if got := drive.driven(); len(got) != 1 {
+		t.Fatalf("a viewport change is watching, not driving: %v", got)
+	}
 	if _, err := g.Input(ctx, tab.ID, []InputEvent{{T: InputDown, Seq: 2, X: 0.5, Y: 0.5, Button: "left", ClickCount: 1}}); err != nil {
 		t.Fatal(err)
 	}
-	if got := drive.driven(); !slices.Equal(got, []string{tab.ID, tab.ID, tab.ID}) {
+	if got := drive.driven(); !slices.Equal(got, []string{tab.ID, tab.ID}) {
 		t.Fatalf("driven %v", got)
 	}
 	if g.get(t, tab.ID).UserTouchedAt == nil {

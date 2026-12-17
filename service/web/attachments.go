@@ -11,7 +11,7 @@ const touchEvery = 10 * time.Second
 func (s *Store) Attach(tab string, a Attachment) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.commit(func(t *Tree) error {
+	err := s.commit(func(t *Tree) error {
 		tb := t.tab(tab)
 		if tb == nil {
 			return missing("tab", tab)
@@ -25,6 +25,42 @@ func (s *Store) Attach(tab string, a Attachment) error {
 		tb.Attached = append(tb.Attached, a)
 		return nil
 	})
+	if err == nil {
+		s.notifyHold([]string{tab})
+	}
+	return err
+}
+
+// SetHoldObserver installs the function called, outside the store's lock, with the id of each
+// tab whose attachments changed. Set it before the store serves requests.
+func (s *Store) SetHoldObserver(fn func(tab string)) { s.holdObserver = fn }
+
+func (s *Store) notifyHold(tabs []string) {
+	if s.holdObserver == nil {
+		return
+	}
+	go func() {
+		for _, id := range tabs {
+			s.holdObserver(id)
+		}
+	}()
+}
+
+// ActiveHold reports whether a task that is not paused holds the tab: one that is working,
+// idle or asking, which expects the page to stay as it left it.
+func (s *Store) ActiveHold(tab string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tb := s.tree.tab(tab)
+	if tb == nil {
+		return false
+	}
+	for _, a := range tb.Attached {
+		if a.Status == "working" || a.Status == "idle" || a.Status == "asking" {
+			return true
+		}
+	}
+	return false
 }
 
 // SetTaskStatus gives the task the status on every tab it holds. An empty status removes the
@@ -41,11 +77,13 @@ func (s *Store) SetTaskStatus(task, status string) error {
 	if !changes {
 		return nil
 	}
-	return s.commit(func(t *Tree) error {
+	var touched []string
+	err := s.commit(func(t *Tree) error {
 		for i := range t.Tabs {
 			kept := t.Tabs[i].Attached[:0]
 			for _, a := range t.Tabs[i].Attached {
 				if a.Task == task {
+					touched = append(touched, t.Tabs[i].ID)
 					if status == "" {
 						continue
 					}
@@ -57,6 +95,10 @@ func (s *Store) SetTaskStatus(task, status string) error {
 		}
 		return nil
 	})
+	if err == nil {
+		s.notifyHold(touched)
+	}
+	return err
 }
 
 // Detach removes the task from one tab.
