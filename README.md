@@ -222,7 +222,10 @@ Browsing is organised as workspace groups, which contain workspaces, which conta
 | `POST` | `/web/tabs/{id}/freeze` | — | tab (snapshot taken, page closed) | `not_found` |
 | `POST` | `/web/tabs/{id}/wake` | — | tab (live) | `not_found`, `busy`, `profile_unavailable` |
 | `GET` | `/web/tabs/{id}/snapshot` | — | `image/jpeg`, `ETag` is `snapshot_version` | `not_found` |
-| `POST` | `/web/tabs/{id}/prompts/{pid}` | `{ accept, text? }` (dialog, beforeunload) | `204` | `prompt_closed` |
+| `POST` | `/web/tabs/{id}/prompts/{pid}` | by kind: `{ accept, text? }` (dialog, beforeunload), `{ username, password }` or `{ cancel }` (auth), `{ paths }` or `{ cancel }` (file_chooser) | `204` | `invalid_request`, `prompt_closed` |
+| `GET` | `/web/tabs/{id}/stream` | `?fps=1..30 (5)&width=320..1920 (960)&kbps=100..8000 (600)` | `video/h264`, chunked Annex B | `invalid_request`, `not_found`, `frozen`, `stream_limit`, `encoder_unavailable`, `internal_error` |
+| `POST` | `/web/tabs/{id}/input` | `{ events: [...] }`, 1 to 256 | `200` `{ ack_seq }` | `invalid_request`, `not_found`, `frozen` |
+| `PUT` | `/web/tabs/{id}/viewport` | `{ width, height, dpr }` | `204` | `invalid_request`, `not_found`, `frozen` |
 
 `PATCH /web/workspaces/{id}` also takes `permissions`, the workspace's permission policy (name to `granted` or `denied`; unnamed permissions are denied), applied with `Browser.setPermission` to the running Chromium and again at each start. Creating a tab opens it at once.
 
@@ -239,6 +242,25 @@ Browsing is organised as workspace groups, which contain workspaces, which conta
 | Delete | Deleting a workspace or group stops each workspace's Chromium, then removes its snapshots and folder; a Chromium that will not stop stops the delete. |
 | Config | `BROWSER_CGROUP` (as above, read at start; `CHROMIUM_BIN` for the binary). No new variables. |
 | Log codes | `web_profile_started`, `web_profile_stopped`, `web_profile_crashed`, `web_profile_restarted`, `web_leftover_killed`, `web_tab_frozen`, `web_memory_reclaimed`, `web_snapshot_failed`, `web_tab_wake_failed`. |
+
+#### Web streams and input
+
+| Item | Behaviour |
+| --- | --- |
+| Capture | A tab is captured only while someone watches its stream: `Page.startScreencast` (jpeg, quality 80, at the viewport times its dpr) on the hub's kept session, so Chromium sends a frame only when pixels change and a still page costs nothing. A frame is acknowledged once the encoder has taken it; one that arrives before the last was taken replaces it and is acknowledged at once, so Chromium drops frames under load. The last frame stays cached for the encoder's restart seed, snapshots and `GET /web/tabs/{id}/snapshot?live=1`. |
+| Encoder | One `ffmpeg` per streamed tab reads the frames from stdin (as `mpjpeg` parts, because ffmpeg's plain JPEG reader holds each frame until the next arrives) and writes constrained-baseline Annex B with an access unit delimiter before every frame and a keyframe every 5 s. It is chosen once at start by encoding one real frame through the same command line with each candidate in order: `libopenh264` (the box), `libx264`, `h264_videotoolbox` (a development Mac). Logged `web_encoder_selected` or `web_encoder_failed`; with none, `/stream` answers `encoder_unavailable` (503) and everything else works. `ffmpeg` must be on the PATH. |
+| Sharing | Viewers of one tab share one capture and one encoder, run at the lowest `fps`, `width` and `kbps` among them. A new viewer, a viewport change or a changed minimum restarts the encoder (at most every 250 ms) from the cached frame, so the first output is a keyframe; the old encoder finishes its frame first, so the byte stream stays on access unit boundaries. A viewer more than 256 chunks behind is dropped (`web_stream_slow`) and reconnects. |
+| Flushing | A client decoder sees a frame only when the next access unit delimiter arrives, so after each changed frame the same picture is fed once more at once (a few hundred bytes), and a still page re-feeds every 2 s. Phase 5's RTC path does not need this. |
+| Limits | `MaxStreamedTabs` = 2 tabs streamed at once, otherwise `stream_limit` (429); another viewer of a streamed tab is free. A streamed tab is not frozen by the governor. A tab that freezes or closes ends its stream. |
+| Input | Events are replayed in order on the tab's kept session as one batch of protocol commands, with no target listing and no new connection. One write mutex per tab; a move that finds it taken waits in a one-event slot, newer moves replacing it. The first event that is not a move or viewport change is a takeover and calls the `TabDriver` the manager was given (nothing is paused until Phase 2B supplies one). Keys are `Input.dispatchKeyEvent`, `text` is `Input.insertText`, `composition` is `Input.imeSetComposition`. |
+| Meta | `tab_meta` on `GET /events` while a tab has a viewer: cursor, scroll, scale, viewport, last input `seq` applied, frame counter, at most every 100 ms. The cursor comes from a script in an isolated world of each page (`Page.addScriptToEvaluateOnNewDocument` and `Runtime.addBinding`), reporting only on change. It needs the page's Runtime domain enabled, which happens when a tab is first streamed and is left on. |
+| Prompts | `Fetch` is enabled on each page for HTTP authentication (`handleAuthRequests`) with one pattern, documents at the request stage, each continued at once, because Chromium raises a challenge only for a request a pattern matched. `Page.setInterceptFileChooserDialog` is always on. |
+| Stages | The first discrete event of a batch is followed through the stream and logged `web_input_stages` with `dispatched_ms`, `frame_ms`, `fed_ms`, `encoded_ms` and `first_byte_ms`, each since the request arrived: written to Chromium, first screencast frame after it, picture handed to ffmpeg, first output of that access unit seen, first byte flushed to the first viewer. The client's click-to-photon adds its own network, decode and paint on top. |
+| Masking | A snapshot passes through a `Masker` before it is stored (`ManagerConfig.Masker`; none stores the picture as it is). A masker error stores nothing. |
+| Config | `ManagerConfig.FFmpeg`, `Encoder`, `MaxStreams`, `Masker`, `Driver`, `ResolveFile` (file chooser answers: Nas passes its home-folder path resolver). No environment variables. |
+| Log codes | `web_encoder_selected`, `web_encoder_failed`, `web_stream_started`, `web_stream_failed`, `web_stream_slow`, `web_input_stages`. |
+
+Tests: fake-DevTools tests cover capture and acknowledgement, encoder selection, input order and coalescing, prompts and stream teardown against a fake ffmpeg; `TestRealStreamAndInput` (set `CHROMIUM_BIN`, needs `ffmpeg` with an encoder) drives a real Chromium and ffmpeg and logs the stage timings.
 
 Tree log codes: `web_tree_loaded`, `web_tree_invalid`, `web_tree_write_failed`, `web_tab_expired`, `web_workspace_deleted`, `web_group_deleted`, `web_event_dropped`. The domain error codes reserved for the later phases (`frozen`, `prompt_closed`, `profile_unavailable`, `encoder_unavailable`, `rtc_failed`) are fixed in `service/web/testdata/errors.json`. The web tree needs no configuration beyond `DADI_STATE_DIR`.
 
