@@ -232,3 +232,52 @@ func TestACrashedAgentTabIsGoneNotCrashed(t *testing.T) {
 		t.Fatal("an agent tab that crashed is removed")
 	}
 }
+
+func TestAPopupOfAWorkingHelperIsNeitherSweptNorEvicted(t *testing.T) {
+	g := newMgr(t)
+	ws := g.workspace(t, "W")
+	ctx := context.Background()
+	primary, err := g.CreateTabBy(ctx, ws.ID, TabCreate{URL: "https://a.example/"}, "agent:researcher")
+	if err != nil {
+		t.Fatal(err)
+	}
+	popup, err := g.store.AdoptTab(ws.ID, TabSeed{URL: "https://login.example/", CreatedBy: "agent:researcher", OpenedBy: primary.ID, State: TabLive}, primary.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.SetDriving(primary.ID, &Driving{Task: "task/browser/1", Since: g.clock.now(), Instruction: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	g.clock.advance(2 * time.Hour)
+	if err := g.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.store.Tab(popup.ID); err != nil {
+		t.Fatalf("the popup of a working helper outlives the hour: %v", err)
+	}
+	if !jobDriven(g.store.Tree().Tabs, popup) {
+		t.Fatal("a popup counts as driven through its job's tab")
+	}
+	g.Use(primary.ID)
+	if d, _ := g.store.Tab(popup.ID); !d.LastUsedAt.After(popup.LastUsedAt) {
+		t.Fatal("use of the job restarts the popup's clock too")
+	}
+}
+
+func TestAgentTabsDoNotSurviveAStartAndAnAbandonedBrowserDropsThem(t *testing.T) {
+	g := newMgr(t)
+	ws := g.workspace(t, "W")
+	ctx := context.Background()
+	agent, err := g.CreateTabBy(ctx, ws.ID, TabCreate{URL: "https://a.example/"}, "agent:researcher")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := g.tab(t, ws.ID, "https://b.example/")
+	g.abandonWorkspace(ws.ID, TabFrozen, "")
+	if _, err := g.store.Tab(agent.ID); err == nil {
+		t.Fatal("an agent tab whose browser was abandoned is gone, not frozen")
+	}
+	if d, err := g.store.Tab(user.ID); err != nil || d.State != TabFrozen {
+		t.Fatalf("a user tab freezes: %+v %v", d.Tab, err)
+	}
+}

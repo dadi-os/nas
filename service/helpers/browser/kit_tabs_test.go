@@ -3,10 +3,14 @@ package browser
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/dadi-os/nas/service/helpers"
+	"github.com/dadi-os/nas/service/web"
 )
 
 // kitOn is a browser kit over the harness's tree.
@@ -85,5 +89,56 @@ func TestForgetClosesTheTabsBrowserAndACallOnAGoneTabIsAnError(t *testing.T) {
 	}
 	if _, _, err := k.Call(context.Background(), tab, "r", "look", json.RawMessage(`{}`)); err == nil {
 		t.Fatal("a tab that is gone must fail the call")
+	}
+}
+
+func TestAnAgentTabWithNoPageIsGoneToOwnsAndAlive(t *testing.T) {
+	h := newTree(t, chromiumBin(t))
+	k := kitOn(t, h)
+	ws, err := k.agents.Workspace("agent-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := h.store.CreateTabBy(ws, web.TabCreate{URL: "about:blank"}, "agent:agent-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k.Owns("agent-a", record.ID) || k.Alive(record.ID) {
+		t.Fatal("a record whose page is not running is not a tab the agent can steer")
+	}
+}
+
+// TestALongPollDoesNotHoldEveryActionForTheFullCap keeps a fetch open forever: the action settles
+// once the request has outlived the long-poll age, well before the cap.
+func TestALongPollDoesNotHoldEveryActionForTheFullCap(t *testing.T) {
+	b, _ := newBrowser(t)
+	ctx := testCtx(t)
+	hang := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/poll", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-hang:
+		case <-r.Context().Done():
+		}
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<button onclick="window.n=1">Go</button><script>fetch('/poll')</script>`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(hang) })
+	tab := openPage(t, ctx, b, srv.URL+"/")
+	look, err := tab.Look(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	out, err := tab.Act(ctx, []Action{{Type: "click", Ref: refOn(t, look, "Go")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(started); took > 6*time.Second || !strings.Contains(out, "settled after") {
+		t.Fatalf("a long poll held the action for %s:\n%s", took, out)
 	}
 }

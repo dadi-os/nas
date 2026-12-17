@@ -142,13 +142,13 @@ func (k *Kit) Owns(agent, tab string) bool {
 		return false
 	}
 	d, err := k.web.Store().Tab(tab)
-	return err == nil && d.WorkspaceID == ws && d.OpenedBy == ""
+	return err == nil && d.WorkspaceID == ws && d.OpenedBy == "" && k.web.IsLive(tab)
 }
 
-// Alive reports whether tab is in the tree.
+// Alive reports whether tab is in the tree with a running page.
 func (k *Kit) Alive(tab string) bool {
 	_, err := k.web.Store().Tab(tab)
-	return err == nil
+	return err == nil && k.web.IsLive(tab)
 }
 
 // Use counts a steer's start or end as use of tab.
@@ -160,7 +160,7 @@ func (k *Kit) Drive(tab string, d *helpers.Driving) {
 	if d != nil {
 		driving = &web.Driving{Task: d.Task, Since: d.Since, Instruction: d.Instruction}
 	}
-	if err := k.web.SetDriving(tab, driving); err != nil {
+	if err := k.web.SetDriving(tab, driving); err != nil && d != nil {
 		slog.Error("browser run not shown on its tab", "code", "internal_error", "tab", tab, "err", err)
 	}
 }
@@ -223,7 +223,7 @@ func (k *Kit) Tools() []helpers.ToolSpec {
 		"type": "object", "additionalProperties": false, "required": []string{"type"},
 		"properties": map[string]any{
 			"type":      map[string]any{"type": "string", "enum": []string{"click", "type", "select", "key", "scroll", "check", "upload", "wait", "dialog"}},
-			"ref":       str("Element ref from look or find (click, type, select, check, upload; optional for key and scroll)"),
+			"ref":       str("Element ref from look or navigate (click, type, select, check, upload; optional for key and scroll)"),
 			"text":      str("type: the text; wait: text to wait for; dialog: answer to a prompt"),
 			"value":     str("select: the option's value or label"),
 			"key":       str("key: a key or chord such as Enter, Escape, Control+Enter"),
@@ -252,7 +252,7 @@ func (k *Kit) Tools() []helpers.ToolSpec {
 			"query": str("Text in the item's name or public values"), "site": str("A login's site, such as amazon.com"),
 			"kind": map[string]any{"type": "string", "enum": []string{"login", "card", "identity", "passport", "driversLicense", "bankAccount", "sshKey", "note"}},
 		})},
-		{Name: "vault_fill", Description: "Fill the page from Chaavi; values go from the vault into the page and are never shown to you. With no item it signs in with the login for the tab's site (or site): passkey first (loaded into the tab, page reloaded), the single sign-on link, Okta's Next and Security Key row, then the username and password step by step, remember this device ticked, and an authenticator code when the login has a key; the result is the signed-in page or the page that blocks it, and needs_code when a code is texted or emailed (ask for it). With item (name or id) it uses that item: a login of any site, or a card, identity, address, passport, license or bank account, filling each control it recognizes by autocomplete token or label (selects pick the month or year option) and naming the controls left alone. fields maps given fields of the item to given refs (field, ref; field is password, totp, number, code, ssn, passportNumber, accountNumber, iban, custom:<name>, ...) for what a form fill misses. Look at the page again after, and call again for the next step.", InputSchema: obj(nil, map[string]any{
+		{Name: "vault_fill", Description: "Fill the page from Chaavi; values go from the vault into the page and are never shown to you. With no item it signs in with the login for the tab's site (or site): passkey first (loaded into the tab, page reloaded), the single sign-on link, Okta's Next and Security Key row, then the username and password step by step, remember this device ticked, and an authenticator code when the login has a key; the result is the signed-in page or the page that blocks it, and needs_code when a code is texted or emailed (see the charter: a texted code finishes `needs`). With item (name or id) it uses that item: a login of any site, or a card, identity, address, passport, license or bank account, filling each control it recognizes by autocomplete token or label (selects pick the month or year option) and naming the controls left alone. fields maps given fields of the item to given refs (field, ref; field is password, totp, number, code, ssn, passportNumber, accountNumber, iban, custom:<name>, ...) for what a form fill misses. Look at the page again after, and call again for the next step.", InputSchema: obj(nil, map[string]any{
 			"item": str("Item's name or id; default the login for the page's site"), "site": str("Domain to sign in to; default the tab's"),
 			"use":   map[string]any{"type": "string", "enum": []string{"passkey", "login", "totp"}, "description": "Force the passkey, only the username and password (skip the passkey), or the authenticator code into the page's code field"},
 			"scope": str("Ref of one form or region when the page has several (billing and shipping); turns a login into a plain form fill"),

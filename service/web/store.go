@@ -131,6 +131,19 @@ func Open(o Options) (*Store, error) {
 		}
 		slog.Info("web tree migrated to flat workspaces", "code", LogTreeMigrated, "groups_dropped", migrated.Groups, "workspaces", len(tree.Workspaces))
 	}
+	var agentTabs int
+	kept := tree.Tabs[:0]
+	for _, tab := range tree.Tabs {
+		if isAgentTab(tab) {
+			agentTabs++
+			continue
+		}
+		kept = append(kept, tab)
+	}
+	tree.Tabs = kept
+	if agentTabs > 0 {
+		slog.Info("agent tabs dropped at start: their pages do not survive a restart", "code", LogTabExpired, "tabs", agentTabs)
+	}
 	for i := range tree.Tabs {
 		tab := &tree.Tabs[i]
 		if tab.State == TabLive || tab.State == TabWaking {
@@ -1165,7 +1178,7 @@ func (s *Store) Sweep() ([]string, error) {
 	now := s.now()
 	var gone []string
 	for _, tab := range s.tree.Tabs {
-		if !tab.Pinned && tab.Driving == nil && now.Sub(tab.LastUsedAt) > lifetimeOf(tab) {
+		if !tab.Pinned && !jobDriven(s.tree.Tabs, tab) && now.Sub(tab.LastUsedAt) > lifetimeOf(tab) {
 			gone = append(gone, tab.ID)
 		}
 	}
@@ -1194,6 +1207,29 @@ func (s *Store) Sweep() ([]string, error) {
 		slog.Info("web tab expired", "code", LogTabExpired, "tab", id)
 	}
 	return gone, nil
+}
+
+// jobDriven reports whether a helper works on tab or on the tab it is a popup of, at any depth.
+func jobDriven(tabs []Tab, tab Tab) bool {
+	for depth := 0; depth < 8; depth++ {
+		if tab.Driving != nil {
+			return true
+		}
+		if tab.OpenedBy == "" {
+			return false
+		}
+		found := false
+		for _, t := range tabs {
+			if t.ID == tab.OpenedBy {
+				tab, found = t, true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return false
 }
 
 // RunSweeper calls Sweep every interval until stop closes.

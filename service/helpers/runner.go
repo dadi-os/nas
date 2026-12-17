@@ -282,6 +282,9 @@ func NewRunner(dir, dwarURL string, work Workspace, kits []Kit, browser TabKit, 
 	if err != nil {
 		return nil, fmt.Errorf("read helpers dir: %w", err)
 	}
+	if r.tabs != nil {
+		defer r.tabs.reportRestarted()
+	}
 	if dropped, messages, err := dropStoredBrowserTasks(dir, entries); err != nil {
 		return nil, err
 	} else if dropped > 0 {

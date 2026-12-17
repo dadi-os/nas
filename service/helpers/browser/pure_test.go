@@ -145,7 +145,7 @@ func TestCharterCarriesTheManagersSignInRules(t *testing.T) {
 	k := &Kit{}
 	for _, want := range []string{
 		"Security Key or Biometric Authenticator", "an Okta push happens only if the passkey click itself fails",
-		"A texted code is triggered once and finishes `needs`", "only when the steer says Ankur is at his phone",
+		"A texted code is triggered once and finishes `needs`", "only when the steer says the owner is at his phone",
 		"match on the sender, never on subject words",
 		"Every action returns after the page has settled",
 	} {

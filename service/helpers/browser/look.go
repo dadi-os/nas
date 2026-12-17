@@ -103,7 +103,7 @@ func (t *Tab) outline(ctx context.Context, scope string) (string, error) {
 		}
 	}
 	if scope != "" && !anyFound {
-		return "", fmt.Errorf("nothing on the page matches scope %q; look without a scope or use find", scope)
+		return "", fmt.Errorf("nothing on the page matches scope %q; look without a scope", scope)
 	}
 	return strings.Join(sections, "\n"), nil
 }
@@ -139,7 +139,7 @@ func (t *Tab) look(ctx context.Context, scope string, read func(context.Context,
 	if scope != "" {
 		head += "scope: " + scope + "\n"
 	}
-	return head + clipText(body, outlineMaxChars, "look with a scope (a ref or text) or use find or extract to read the rest"), nil
+	return head + clipText(body, outlineMaxChars, "look with a scope (a ref or text) or use extract to read the rest"), nil
 }
 
 // renderedOutline is the full-page outline, read again until it has a line or renderWait has

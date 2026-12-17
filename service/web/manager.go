@@ -259,17 +259,32 @@ func (m *Manager) setState(id string, u TabUpdate) {
 		}
 		return
 	}
-	if u.State != nil && *u.State == TabCrashed {
+	if u.State != nil && (*u.State == TabCrashed || *u.State == TabFrozen) {
 		if d, err := m.store.Tab(id); err == nil && isAgentTab(d.Tab) {
 			if err := m.store.DeleteTab(id); err != nil {
-				slog.Error("remove crashed agent tab failed", "code", CodeInternal, "tab", id, "err", err)
+				slog.Error("remove lost agent tab failed", "code", CodeInternal, "tab", id, "err", err)
 			}
 		}
 	}
 }
 
 // Use counts an input of Ankur's on the tab as use, which restarts its expiry clock.
-func (m *Manager) Use(id string) { m.setState(id, TabUpdate{Activity: true}) }
+func (m *Manager) Use(id string) {
+	m.setState(id, TabUpdate{Activity: true})
+	for _, t := range m.store.Tree().Tabs {
+		if t.OpenedBy == id {
+			m.setState(t.ID, TabUpdate{Activity: true})
+		}
+	}
+}
+
+// IsLive reports whether tab has a page in a running browser.
+func (m *Manager) IsLive(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, live := m.live[id]
+	return live
+}
 
 // SetDriving marks the tab as worked on by a helper (d), or no longer (nil).
 func (m *Manager) SetDriving(id string, d *Driving) error { return m.store.SetDriving(id, d) }

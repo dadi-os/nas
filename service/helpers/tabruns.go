@@ -129,6 +129,9 @@ type tabRuns struct {
 	steps    int
 	mu       sync.Mutex
 	sessions map[string]*tabSession
+	// restarted are the runs an earlier Nas left unfinished, each reported did_not_finish; they stay
+	// listed for forgetAfter so a Hath that reconnects late still reads their report.
+	restarted []*Run
 }
 
 // BrowserSteer is the answer to a steer: the tab and the run that started on it.
@@ -183,6 +186,9 @@ func (b *tabRuns) Steer(ctx context.Context, agent, message, tab string) (Browse
 	s.run = run
 	prior := *s
 	b.mu.Unlock()
+	if err := b.saveRecord(run); err != nil {
+		slog.Error("browser run record not saved", "code", "internal_error", "task", "task/browser/"+run.ID, "err", err)
+	}
 	b.kit.Use(tab)
 	b.kit.Drive(tab, &Driving{Task: "task/browser/" + id, Since: run.CreatedAt, Instruction: clipRunes(run.Instruction, instructionChars)})
 	b.r.mu.Lock()
@@ -266,6 +272,11 @@ func (b *tabRuns) find(id string) *Run {
 			return s.run
 		}
 	}
+	for _, run := range b.restarted {
+		if run.ID == id {
+			return run
+		}
+	}
 	return nil
 }
 
@@ -278,6 +289,7 @@ func (b *tabRuns) views() []View {
 			runs = append(runs, s.run)
 		}
 	}
+	runs = append(runs, b.restarted...)
 	b.mu.Unlock()
 	out := make([]View, len(runs))
 	for i, run := range runs {
@@ -308,6 +320,13 @@ func (b *tabRuns) view(run *Run) View {
 // Sweep forgets the sessions of tabs that are gone.
 func (b *tabRuns) Sweep() {
 	b.mu.Lock()
+	kept := b.restarted[:0]
+	for _, run := range b.restarted {
+		if time.Since(run.Report.At) < forgetAfter {
+			kept = append(kept, run)
+		}
+	}
+	b.restarted = kept
 	var gone []string
 	for tab, s := range b.sessions {
 		if s.run != nil && s.run.Status == StatusWorking {
@@ -348,7 +367,8 @@ func (b *tabRuns) run(run *Run, prior tabSession) {
 	if err != nil {
 		page = "the page could not be read: " + err.Error()
 	}
-	history := []Message{{Role: "user", Content: []Block{b.intro(run, prior, page)}}}
+	introBlock := b.intro(run, prior, page)
+	history := []Message{{Role: "user", Content: []Block{introBlock}}}
 	tools := append(b.kit.Tools(), browserFinishSpec)
 	system := b.kit.Charter()
 	caller := "nas/helper/browser/" + run.Agent
@@ -359,13 +379,13 @@ func (b *tabRuns) run(run *Run, prior tabSession) {
 	for step := 0; ; step++ {
 		switch {
 		case run.stop.Load():
-			b.end(run, StateInterrupted, b.reasonOf(run), nil, "", actions)
+			b.end(run, StateInterrupted, b.reasonOf(run), "", nil, "", actions)
 			return
 		case !b.kit.Alive(run.Tab):
-			b.end(run, "failed", "the tab was closed while the job ran", nil, "", actions)
+			b.end(run, "failed", "the tab was closed while the job ran", "", nil, "", actions)
 			return
 		case step >= b.steps:
-			b.end(run, StateDidNotFinish, "did not finish: "+clip(strings.Join(strings.Fields(last), " "), 300), nil, "", actions)
+			b.end(run, StateDidNotFinish, "did not finish: "+clip(strings.Join(strings.Fields(last), " "), 300), "", nil, "", actions)
 			return
 		}
 		dropOldImages(history, keptImages)
@@ -373,14 +393,14 @@ func (b *tabRuns) run(run *Run, prior tabSession) {
 		began := time.Now()
 		resp, err := b.r.dwar.complete(caller, req)
 		if err != nil {
-			b.end(run, "failed", err.Error(), nil, "", actions)
+			b.end(run, "failed", err.Error(), "", nil, "", actions)
 			return
 		}
 		b.r.mu.Lock()
 		b.r.recordRun(run, entryTurn, newTurnRow(resp, time.Since(began)))
 		b.r.mu.Unlock()
 		if run.stop.Load() {
-			b.end(run, StateInterrupted, b.reasonOf(run), nil, "", actions)
+			b.end(run, StateInterrupted, b.reasonOf(run), "", nil, "", actions)
 			return
 		}
 		history = append(history, Message{Role: "assistant", Content: resp.Content})
@@ -419,6 +439,8 @@ func (b *tabRuns) run(run *Run, prior tabSession) {
 			} else if !isErr {
 				if outlineID != "" {
 					replaceResult(history, outlineID, "[older page outline replaced by the newer one below]")
+				} else if text, _ := introBlock["text"].(string); strings.Contains(text, "[Page now]\n"+page) {
+					introBlock["text"] = strings.Replace(text, "[Page now]\n"+page, "[Page at the start; replaced by the newer outline below]", 1)
 				}
 				outlineID = id
 			}
@@ -430,7 +452,7 @@ func (b *tabRuns) run(run *Run, prior tabSession) {
 		}
 		if uses == 0 {
 			if resp.StopReason == "error" {
-				b.end(run, "failed", "the helper's model stopped with an error and no tool call", nil, "", actions)
+				b.end(run, "failed", "the helper's model stopped with an error and no tool call", "", nil, "", actions)
 				return
 			}
 			results = append(results, Block{"type": "text", "text": browserTextTurn})
@@ -483,24 +505,33 @@ func (b *tabRuns) reasonOf(run *Run) string {
 // finishRun ends run with what the helper's finish call says.
 func (b *tabRuns) finishRun(run *Run, call Block, actions []string) {
 	input, _ := call["input"].(map[string]any)
-	text, files, detail := finishInput(input)
+	withoutNotRead := map[string]any{}
+	for k, v := range input {
+		if k != "not_read" {
+			withoutNotRead[k] = v
+		}
+	}
+	answer, _, _ := finishInput(withoutNotRead)
+	full, files, detail := finishInput(input)
+	notRead := strings.TrimPrefix(full, answer)
 	state, _ := input["state"].(string)
 	switch state {
 	case "done", "needs", "failed":
 	default:
 		state = "done"
 	}
-	b.end(run, state, text, files, detail, actions)
+	b.end(run, state, answer, notRead, files, detail, actions)
 }
 
 // end makes the report, saves what the tab remembers, lets go of the tab and publishes.
-func (b *tabRuns) end(run *Run, state, text string, files []string, detail string, actions []string) {
+func (b *tabRuns) end(run *Run, state, text, notRead string, files []string, detail string, actions []string) {
 	if runes := []rune(strings.TrimSpace(text)); len(runes) > resultChars+resultChars/6 {
 		if strings.TrimSpace(detail) == "" {
 			detail = strings.TrimSpace(text)
 		}
 		text = string(runes[:resultChars]) + "… (the rest is in the detail file)"
 	}
+	text += notRead
 	path, err := b.r.writeDetail(run.ID, detail)
 	if err != nil {
 		slog.Error("helper detail not saved", "code", "internal_error", "task", "task/browser/"+run.ID, "err", err)
@@ -520,6 +551,7 @@ func (b *tabRuns) end(run *Run, state, text string, files []string, detail strin
 	b.r.recordRun(run, entryReport, &reportRow{State: state, Text: clipRunes(report.Text, logLongMax), Files: report.Files, Detail: report.Detail})
 	b.r.recordRun(run, entryState, &stateRow{Status: string(StatusFinished), Reason: state})
 	b.r.mu.Unlock()
+	b.kit.Drive(run.Tab, nil)
 	b.mu.Lock()
 	run.Status, run.Report = StatusFinished, &report
 	if s := b.sessions[run.Tab]; s != nil && s.run == run {
@@ -530,7 +562,7 @@ func (b *tabRuns) end(run *Run, state, text string, files []string, detail strin
 		}
 	}
 	b.mu.Unlock()
-	b.kit.Drive(run.Tab, nil)
+	b.removeRecord(run)
 	b.kit.Use(run.Tab)
 	if state == "failed" {
 		slog.Error("helper failed", "code", "helper_failed", "task", report.Task, "msg_detail", text)
@@ -565,23 +597,100 @@ func dropStoredBrowserTasks(dir string, names []os.DirEntry) (tasks, messages in
 		if !strings.HasPrefix(entry.Name(), BrowserKind+"-") || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, entry.Name()))
-		if err != nil {
-			return tasks, messages, fmt.Errorf("read task %s: %w", entry.Name(), err)
-		}
+		path := filepath.Join(dir, entry.Name())
 		var t struct {
 			History []json.RawMessage `json:"history"`
 		}
-		if err := json.Unmarshal(raw, &t); err != nil {
-			return tasks, messages, fmt.Errorf("parse task %s: %w", entry.Name(), err)
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			err = json.Unmarshal(raw, &t)
 		}
-		if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
+		if err != nil {
+			slog.Error("stored browser task unreadable; dropped", "code", "helper_task_corrupt", "file", entry.Name(), "err", err)
+		}
+		if err := os.Remove(path); err != nil {
 			return tasks, messages, fmt.Errorf("drop task %s: %w", entry.Name(), err)
 		}
 		tasks, messages = tasks+1, messages+len(t.History)
 	}
 	return tasks, messages, nil
 }
+
+// runRecord is what Nas keeps of a browser run while it works, so that a restart can tell the
+// agent the run did not finish.
+type runRecord struct {
+	ID          string    `json:"id"`
+	Agent       string    `json:"agent_id"`
+	Tab         string    `json:"tab"`
+	Instruction string    `json:"instruction"`
+	At          time.Time `json:"at"`
+}
+
+func (b *tabRuns) recordPath(id string) string {
+	return filepath.Join(b.r.dir, runsDir, id+".json")
+}
+
+func (b *tabRuns) saveRecord(run *Run) error {
+	if err := os.MkdirAll(filepath.Join(b.r.dir, runsDir), 0o700); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(runRecord{ID: run.ID, Agent: run.Agent, Tab: run.Tab, Instruction: clipRunes(run.Instruction, instructionChars), At: run.CreatedAt})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(b.recordPath(run.ID), raw, 0o600)
+}
+
+func (b *tabRuns) removeRecord(run *Run) {
+	if err := os.Remove(b.recordPath(run.ID)); err != nil && !os.IsNotExist(err) {
+		slog.Error("browser run record not removed", "code", "internal_error", "task", "task/browser/"+run.ID, "err", err)
+	}
+}
+
+// reportRestarted turns each record an earlier Nas left into a did_not_finish report, publishes
+// it and keeps the run listed. A record that cannot be read is logged and removed.
+func (b *tabRuns) reportRestarted() {
+	dir := filepath.Join(b.r.dir, runsDir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			slog.Error("browser run records unreadable", "code", "internal_error", "err", err)
+		}
+		return
+	}
+	for _, entry := range entries {
+		path := filepath.Join(dir, entry.Name())
+		var rec runRecord
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			err = json.Unmarshal(raw, &rec)
+		}
+		if err != nil || rec.ID == "" || rec.Agent == "" {
+			slog.Error("browser run record unreadable; dropped", "code", "helper_task_corrupt", "file", entry.Name(), "err", err)
+			_ = os.Remove(path)
+			continue
+		}
+		b.r.mu.Lock()
+		b.r.seq++
+		report := Report{Seq: b.r.seq, Task: "task/browser/" + rec.ID, Kind: BrowserKind, ID: rec.ID, AgentID: rec.Agent, Tab: rec.Tab, State: StateDidNotFinish,
+			Text: restartText, Files: []string{}, Hosts: []string{}, At: time.Now().UTC()}
+		run := &Run{ID: rec.ID, Tab: rec.Tab, Agent: rec.Agent, Instruction: rec.Instruction, Status: StatusFinished, CreatedAt: rec.At, Report: &report, done: make(chan struct{})}
+		b.r.recordRun(run, entryReport, &reportRow{State: report.State, Text: report.Text, Files: report.Files})
+		b.r.mu.Unlock()
+		b.mu.Lock()
+		b.restarted = append(b.restarted, run)
+		b.mu.Unlock()
+		slog.Info("browser run unfinished at restart reported", "code", "helper_run_restarted", "task", report.Task, "agent", rec.Agent)
+		b.r.publish(report)
+		_ = os.Remove(path)
+	}
+}
+
+// restartText is what the agent hears of a run a restart cut short.
+const restartText = "did not finish: Nas restarted while the job ran and its tab is gone; the result is unknown, so look at the site before repeating anything"
+
+// runsDir holds the records of working browser runs under the helpers directory.
+const runsDir = "runs"
 
 var errBrowserUnavailable = errors.New("the browser is unavailable")
 

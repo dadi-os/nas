@@ -99,7 +99,7 @@ type Tab struct {
 	// inflight is the ids of the requests of a counted kind that have not finished and lastMove
 	// when navigation or network last moved; settle reads both. settleQuiet and settleCap override
 	// the defaults in tests.
-	inflight    map[string]bool
+	inflight    map[string]time.Time
 	lastMove    time.Time
 	settleQuiet time.Duration
 	settleCap   time.Duration
@@ -238,7 +238,7 @@ func (b *Browser) attach(ctx context.Context, id string) (*Tab, error) {
 	if !ok {
 		return nil, fmt.Errorf("the tab %s lost its page", id)
 	}
-	t := &Tab{b: b, id: id, target: target, hub: h, sid: sid, frames: map[string]*frame{}, dlgCh: make(chan struct{}), chooser: make(chan fileChooser, 1), last: map[string]int{}, inflight: map[string]bool{}}
+	t := &Tab{b: b, id: id, target: target, hub: h, sid: sid, frames: map[string]*frame{}, dlgCh: make(chan struct{}), chooser: make(chan fileChooser, 1), last: map[string]int{}, inflight: map[string]time.Time{}}
 	unlisten, err := h.ListenSessions(target, t.handle)
 	if err != nil {
 		return nil, err

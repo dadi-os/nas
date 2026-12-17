@@ -15,6 +15,9 @@ const (
 	settleCap   = 8 * time.Second
 	// settlePoll is how often the DOM probe is read.
 	settlePoll = 50 * time.Millisecond
+	// longRequest is how long a request may be in flight before it counts as a long poll that
+	// no longer holds the page unsettled.
+	longRequest = 3 * time.Second
 	// domProbe watches the main frame for DOM changes and answers how many milliseconds ago the last
 	// one happened. The observer is installed by the first call in a document.
 	domProbe = `(() => { if (!window.__dadiSettle) { const s = { t: performance.now() };
@@ -56,7 +59,7 @@ func (t *Tab) noteRequest(id, kind string, started bool) {
 	t.lastMove = time.Now()
 	if started {
 		if settleTypes[kind] {
-			t.inflight[id] = true
+			t.inflight[id] = time.Now()
 		}
 		return
 	}
@@ -78,7 +81,12 @@ func (t *Tab) settle(ctx context.Context) Settled {
 			return Settled{Waited: time.Since(began)}
 		}
 		t.mu.Lock()
-		inflight, since := len(t.inflight), time.Since(t.lastMove)
+		inflight, since := 0, time.Since(t.lastMove)
+		for _, started := range t.inflight {
+			if time.Since(started) < longRequest {
+				inflight++
+			}
+		}
 		t.mu.Unlock()
 		reason := ""
 		switch {

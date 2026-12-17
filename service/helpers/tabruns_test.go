@@ -390,3 +390,84 @@ func TestInterruptAgentEndsOnlyThatAgentsRunsAndWaitsForThem(t *testing.T) {
 		t.Fatalf("%+v", rep)
 	}
 }
+
+func TestARunLeftByARestartIsReportedDidNotFinishAndStaysListed(t *testing.T) {
+	kit := newFakeTabKit()
+	kit.hold = make(chan struct{})
+	dwar := &fakeDwar{script: [][]Block{{use("u1", "act", map[string]any{})}}}
+	dir := t.TempDir()
+	first, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), nil, kit, func(Report) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := first.tabs.Steer(context.Background(), "agent-a", "submit the form", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	reports := make(chan Report, 4)
+	second, err := NewRunner(dir, "http://unused", testWorkspace(t), nil, newFakeTabKit(), func(rep Report) { reports <- rep })
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := waitReport(t, reports)
+	if rep.State != StateDidNotFinish || rep.Task != out.Task || rep.AgentID != "agent-a" || rep.Tab != out.Tab || !strings.Contains(rep.Text, "Nas restarted") {
+		t.Fatalf("%+v", rep)
+	}
+	if views := second.List(); len(views) != 1 || views[0].LastReport == nil || views[0].Status != StatusFinished {
+		t.Fatalf("a Hath that connects late reads the report from the task list: %+v", views)
+	}
+	if left, _ := os.ReadDir(dir + "/runs"); len(left) != 0 {
+		t.Fatal("the record is removed once reported")
+	}
+	close(kit.hold)
+}
+
+func TestAFinishedRunLeavesNoRecordAndNotReadLinesAreNeverCut(t *testing.T) {
+	kit := newFakeTabKit()
+	long := strings.Repeat("x", 590)
+	dwar := &fakeDwar{script: [][]Block{{finishWith("f", "done", long, map[string]any{"not_read": []any{map[string]any{"source": "gradescope.com", "symptom": "login loop"}}})}}}
+	dir := t.TempDir()
+	reports := make(chan Report, 2)
+	r, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), nil, kit, func(rep Report) { reports <- rep })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.tabs.Steer(context.Background(), "agent-a", "go", ""); err != nil {
+		t.Fatal(err)
+	}
+	rep := waitReport(t, reports)
+	if !strings.HasSuffix(rep.Text, "\nNot read: gradescope.com: login loop") {
+		t.Fatalf("%q", rep.Text)
+	}
+	if left, _ := os.ReadDir(dir + "/runs"); len(left) != 0 {
+		t.Fatal("a finished run leaves no record")
+	}
+}
+
+func TestTheStartingOutlineIsReplacedByTheFirstLook(t *testing.T) {
+	kit := newFakeTabKit()
+	dwar := &fakeDwar{script: [][]Block{{use("u1", "look", map[string]any{})}, {finishWith("f", "done", "ok", nil)}}}
+	r, reports := newTabRunner(t, kit, dwar)
+	out, _ := r.tabs.Steer(context.Background(), "agent-a", "go", "")
+	waitReport(t, reports)
+	dwar.mu.Lock()
+	defer dwar.mu.Unlock()
+	last := fmt.Sprint(dwar.requests[len(dwar.requests)-1].Messages)
+	if strings.Contains(last, "OUTLINE-OF-"+out.Tab) || !strings.Contains(last, "Page at the start; replaced") {
+		t.Fatalf("the first outline stays next to the newer one: %s", last)
+	}
+}
+
+func TestACorruptStoredBrowserTaskIsDroppedAndDoesNotStopTheStart(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(dir+"/browser-zzzz9999.json", []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewRunner(dir, "http://unused", testWorkspace(t), nil, nil, func(Report) {}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir + "/browser-zzzz9999.json"); !os.IsNotExist(err) {
+		t.Fatal("the unreadable file is removed")
+	}
+}

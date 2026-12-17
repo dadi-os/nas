@@ -648,7 +648,7 @@ func TestLegacyTreeWithGroupsIsFlattenedOnce(t *testing.T) {
 		`{"id":"w-00000001","group_id":"g-00000002","name":"finance","order":0,"created_at":"2026-12-16T12:00:00Z"},` +
 		`{"id":"w-00000002","group_id":"g-00000001","name":"Math","order":0,"created_at":"2026-12-16T12:00:00Z"},` +
 		`{"id":"w-00000003","group_id":null,"name":"Personal","order":0,"created_at":"2026-12-16T12:00:00Z"}],` +
-		`"favorites":[],"tabs":[{"id":"t-00000001","workspace_id":"w-00000001","state":"frozen","created_by":"agent:finance","order":0,"pinned":false,"favorite":false}]}`
+		`"favorites":[],"tabs":[{"id":"t-00000001","workspace_id":"w-00000001","state":"frozen","created_by":"user","order":0,"pinned":false,"favorite":false}]}`
 	if err := os.WriteFile(filepath.Join(dir, "tree.json"), []byte(legacy), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -754,7 +754,7 @@ func TestTheSchema1BackupIsNeverOverwritten(t *testing.T) {
 func TestASchema2TreeIsUpgradedKeepingItsBackup(t *testing.T) {
 	dir := t.TempDir()
 	old := `{"schema":2,"rev":7,"workspaces":[{"id":"w-11111111","name":"W","order":0,"created_at":"2026-12-01T09:00:00Z"}],"favorites":[],"tabs":[
- {"id":"t-a0000001","workspace_id":"w-11111111","order":0,"pinned":false,"favorite":false,"where":"box","state":"frozen","loading":false,"url":"https://a.example/","title":"A","snapshot_version":0,"can_back":false,"can_forward":false,"created_by":"agent:x","created_at":"2026-12-01T09:00:00Z","last_active_at":"2026-12-16T11:30:00Z","user_touched_at":"2026-12-16T11:31:00Z","attached":[{"task":"task/browser/1","status":"asleep"}]}]}`
+ {"id":"t-a0000001","workspace_id":"w-11111111","order":0,"pinned":false,"favorite":false,"where":"box","state":"frozen","loading":false,"url":"https://a.example/","title":"A","snapshot_version":0,"can_back":false,"can_forward":false,"created_by":"user","created_at":"2026-12-01T09:00:00Z","last_active_at":"2026-12-16T11:30:00Z","user_touched_at":"2026-12-16T11:31:00Z","attached":[{"task":"task/browser/1","status":"asleep"}]}]}`
 	if err := os.WriteFile(filepath.Join(dir, "tree.json"), []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -768,5 +768,30 @@ func TestASchema2TreeIsUpgradedKeepingItsBackup(t *testing.T) {
 	}
 	if raw, _ := os.ReadFile(filepath.Join(dir, "tree.json")); !strings.Contains(string(raw), `"schema": 3`) || strings.Contains(string(raw), "attached") {
 		t.Fatalf("tree.json was not rewritten: %s", raw)
+	}
+}
+
+func TestAgentTabsAreDroppedWhenTheTreeOpens(t *testing.T) {
+	dir := t.TempDir()
+	clock := &fakeClock{t: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)}
+	h := openHarness(t, dir, clock)
+	ws, err := h.CreateWorkspace(WorkspaceCreate{Name: "W"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.CreateTabBy(ws.Workspace.ID, TabCreate{URL: "https://a.example/"}, "agent:x"); err != nil {
+		t.Fatal(err)
+	}
+	user, err := h.CreateTab(ws.Workspace.ID, TabCreate{URL: "https://b.example/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	again := openHarness(t, dir, clock)
+	tabs := again.Tree().Tabs
+	if len(tabs) != 1 || tabs[0].ID != user.ID {
+		t.Fatalf("only the user's tab comes back: %+v", tabs)
 	}
 }

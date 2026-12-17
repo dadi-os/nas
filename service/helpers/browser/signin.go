@@ -528,7 +528,7 @@ func (t *Tab) afterSubmit(ctx context.Context) (string, error) {
 		if f.Code != "" {
 			ref = " code field " + f.Code + ";"
 		}
-		return fmt.Sprintf("needs_code:%s the page says %s. Ask for the code, then type it into the field and submit (and tick remember this device).", ref, jsonString(clipText(line, 200, ""))), nil
+		return fmt.Sprintf("needs_code:%s the page says %s. A code only the agent can supply is a result: finish `needs` saying what the page asks for. Otherwise follow the charter, then type the code into the field and submit (and tick remember this device).", ref, jsonString(clipText(line, 200, ""))), nil
 	}
 	page, err := t.Look(ctx, "")
 	if err != nil {

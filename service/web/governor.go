@@ -195,7 +195,7 @@ func (m *Manager) eligible(exempt string) []Tab {
 	defer m.mu.Unlock()
 	var out []Tab
 	for _, t := range tree.Tabs {
-		if _, live := m.live[t.ID]; live && t.ID != exempt && m.viewers[t.ID] == 0 && t.Driving == nil {
+		if _, live := m.live[t.ID]; live && t.ID != exempt && m.viewers[t.ID] == 0 && !jobDriven(tree.Tabs, t) {
 			out = append(out, t)
 		}
 	}
