@@ -736,32 +736,6 @@ func TestInputThatOpensADialogIsDeliveredAndInputAtTheDialogIsDropped(t *testing
 	}
 }
 
-func TestDefaultViewportIsHeldWhenSomethingResizesThePage(t *testing.T) {
-	g := newMgr(t)
-	ws := g.workspace(t, "W")
-	g.tab(t, ws.ID, "https://a.example/")
-	f := g.chromium(ws.ID)
-	tg := f.targetBySession("SESSION2")
-	sets := func() int { return len(f.called("Emulation.setDeviceMetricsOverride")) }
-	before := sets()
-	f.event(tg.sid, "Page.frameResized", map[string]any{})
-	time.Sleep(150 * time.Millisecond)
-	if sets() != before {
-		t.Fatalf("a resize that left the page at its size must not set it again: %d", sets()-before)
-	}
-	f.mu.Lock()
-	f.metrics[tg.id] = [2]float64{700, 500}
-	f.mu.Unlock()
-	f.event(tg.sid, "Page.frameResized", map[string]any{})
-	eventually(t, "viewport held", func() bool { return sets() == before+1 })
-	calls := f.called("Emulation.setDeviceMetricsOverride")
-	var params map[string]any
-	_ = json.Unmarshal(calls[len(calls)-1].Params, &params)
-	if params["width"] != float64(1920) || params["height"] != float64(1080) {
-		t.Fatalf("reapplied %v", params)
-	}
-}
-
 func TestSessionCookiesSurviveTheProcessStopping(t *testing.T) {
 	g := newMgr(t)
 	ws := g.workspace(t, "W")

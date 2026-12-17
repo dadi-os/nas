@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"runtime"
 	"strings"
 	"sync"
@@ -524,38 +523,6 @@ func (h *Hub) Cursor(target string) string {
 	return t.cursor
 }
 
-// holdViewport puts a page back to the emulated size it was given when something resized it. A new
-// window is sized to the browser's default a moment after its page opens, which undid a size set
-// by a viewer that arrived just after the tab was opened or woken and left the page at 1920x1080,
-// drawn squashed into the modal. At most five corrections in a row, so a page that fights the
-// override cannot start a loop.
-func (h *Hub) holdViewport(t *hubTab) {
-	for range 5 {
-		t.mu.Lock()
-		vp := t.viewport
-		t.mu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
-		var lm struct {
-			Visual struct {
-				ClientWidth  float64 `json:"clientWidth"`
-				ClientHeight float64 `json:"clientHeight"`
-			} `json:"cssVisualViewport"`
-		}
-		err := h.c.send(ctx, t.sid, "Page.getLayoutMetrics", nil, &lm)
-		if err == nil && (math.Abs(lm.Visual.ClientWidth-float64(vp.Width)) > 1 || math.Abs(lm.Visual.ClientHeight-float64(vp.Height)) > 1) {
-			err = h.c.send(ctx, t.sid, "Emulation.setDeviceMetricsOverride", metrics(vp), nil)
-			cancel()
-			if err != nil {
-				slog.Warn("hold web viewport failed", "code", CodeInternal, "workspace", h.workspace, "target", t.target, "err", err)
-				return
-			}
-			continue
-		}
-		cancel()
-		return
-	}
-}
-
 func metrics(vp Viewport) map[string]any {
 	return map[string]any{"width": vp.Width, "height": vp.Height, "deviceScaleFactor": vp.DPR, "mobile": false}
 }
@@ -727,8 +694,6 @@ func (h *Hub) onPageEvent(t *hubTab, method string, raw json.RawMessage) {
 		}
 	case "Page.frameNavigated", "Page.navigatedWithinDocument":
 		h.requestRefresh(t)
-	case "Page.frameResized":
-		go h.holdViewport(t)
 	case "Page.javascriptDialogOpening":
 		var p struct {
 			Type    string `json:"type"`
