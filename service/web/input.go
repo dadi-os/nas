@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"sync"
 	"time"
@@ -277,17 +278,57 @@ func (m *Manager) writeInput(ctx context.Context, ti *tabInput, h *Hub, target, 
 	return m.flushMove(ctx, ti, h, target, id)
 }
 
+// dialogOpen reports whether a JavaScript dialog or beforeunload prompt of the tab is waiting.
+func (m *Manager) dialogOpen(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, p := range m.prompts[id] {
+		if p.Kind == PromptDialog || p.Kind == PromptBeforeUnload {
+			return true
+		}
+	}
+	return false
+}
+
+// dispatch writes a batch. Chromium does not answer an input command until the page has handled
+// it, and a page stopped at alert, confirm, prompt or beforeunload handles nothing, so a
+// command that opens a dialog (a click on a button that calls alert) would otherwise wait out
+// the whole timeout and fail. Such a command counts as delivered once the dialog opens, and
+// input to a tab that is already at a dialog is dropped, since the person has to answer the
+// dialog first and a click replayed after it would land on whatever the page shows then.
 func (m *Manager) dispatch(ctx context.Context, h *Hub, target, id string, events []InputEvent) error {
+	if m.dialogOpen(id) {
+		return nil
+	}
+	opened := make(chan struct{}, 1)
+	stop, err := h.Listen(target, func(method string, _ json.RawMessage) {
+		if method == "Page.javascriptDialogOpening" {
+			select {
+			case opened <- struct{}{}:
+			default:
+			}
+		}
+	})
+	if err != nil {
+		return internal("input to tab %s: %v", id, err)
+	}
+	defer stop()
 	vp := m.viewportOf(h, target)
 	var calls []Command
 	flush := func() error {
 		if len(calls) == 0 {
 			return nil
 		}
-		err := h.CallBatch(ctx, target, calls)
+		batch := append([]Command(nil), calls...)
 		calls = calls[:0]
-		if err != nil {
-			return internal("input to tab %s: %v", id, err)
+		done := make(chan error, 1)
+		go func() { done <- h.CallBatch(ctx, target, batch) }()
+		select {
+		case err := <-done:
+			if err != nil {
+				return internal("input to tab %s: %v", id, err)
+			}
+		case <-opened:
 		}
 		return nil
 	}

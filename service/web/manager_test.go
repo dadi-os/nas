@@ -717,3 +717,29 @@ func TestNewManagerRejectsUnreadableMemory(t *testing.T) {
 		t.Fatal("a browsers cgroup that cannot be read must stop startup")
 	}
 }
+
+func TestInputThatOpensADialogIsDeliveredAndInputAtTheDialogIsDropped(t *testing.T) {
+	g := newMgr(t)
+	ws := g.workspace(t, "W")
+	tab := g.tab(t, ws.ID, "https://a.example/")
+	f := g.chromium(ws.ID)
+	f.mu.Lock()
+	f.dialogOnPress = "alert"
+	f.mu.Unlock()
+	press := []InputEvent{{T: InputDown, Seq: 1, X: 0.5, Y: 0.5, Button: "left", ClickCount: 1}}
+	start := time.Now()
+	if _, err := g.Input(context.Background(), tab.ID, press); err != nil {
+		t.Fatalf("a click that opens a dialog must succeed: %v", err)
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("the click waited %v for the dialog to close", time.Since(start))
+	}
+	eventually(t, "dialog prompt", func() bool { return len(g.get(t, tab.ID).Prompts) == 1 })
+	before := len(f.called("Input.dispatchMouseEvent"))
+	if _, err := g.Input(context.Background(), tab.ID, press); err != nil {
+		t.Fatalf("input at an open dialog: %v", err)
+	}
+	if after := len(f.called("Input.dispatchMouseEvent")); after != before {
+		t.Fatalf("input at an open dialog reached Chromium: %d new commands", after-before)
+	}
+}

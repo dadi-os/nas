@@ -33,8 +33,12 @@ type fakeChromium struct {
 	failMethods map[string]bool
 	// hangClose makes Target.closeTarget never answer.
 	hangClose bool
-	dialog    map[string]string
-	closing   map[string]bool
+	// dialogOnPress makes a mouse press raise a dialog of this type and never be answered, as a
+	// page does whose click handler calls alert: Chromium answers the command only after the
+	// dialog closes.
+	dialogOnPress string
+	dialog        map[string]string
+	closing       map[string]bool
 	// frameJPEG, when set, is what a started screencast sends first and what a screenshot returns.
 	frameJPEG []byte
 	nextFrame int
@@ -249,6 +253,15 @@ func (f *fakeChromium) handle(msg cdpMessage) {
 	if msg.SessionID != "" && tg == nil {
 		f.reply(msg.ID, msg.SessionID, nil, "Session with given id not found.")
 		return
+	}
+	if msg.Method == "Input.dispatchMouseEvent" && p["type"] == "mousePressed" {
+		f.mu.Lock()
+		typ := f.dialogOnPress
+		f.mu.Unlock()
+		if typ != "" && tg != nil {
+			f.raiseDialog(tg, typ, "clicked")
+			return
+		}
 	}
 	switch msg.Method {
 	case "Browser.getVersion":
