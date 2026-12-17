@@ -411,6 +411,7 @@ func TestTaskStatusKeepsItsAgentsWorkspaceLiveOnlyWhileItIsAwake(t *testing.T) {
 			t.Errorf("status %q: live %v, want %v", status, live(), want)
 		}
 	}
+	k.StatusChanged(task, "")
 	other := newTask("2", "agent-b", "look")
 	k.StatusChanged(other, "working")
 	if live() {
