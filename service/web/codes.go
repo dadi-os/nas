@@ -12,6 +12,8 @@ const (
 	CodeProfileUnavailable = "profile_unavailable"
 	// CodeEncoderUnavailable is 503: no video encoder opened.
 	CodeEncoderUnavailable = "encoder_unavailable"
+	// CodeStreamLimit is 429: the tab is not being streamed and MaxStreamedTabs tabs already are.
+	CodeStreamLimit = "stream_limit"
 	// CodeRTCFailed is 502: the WebRTC session could not be established.
 	CodeRTCFailed = "rtc_failed"
 )
@@ -34,4 +36,11 @@ const (
 	LogWorkspaceDeleted = "web_workspace_deleted"
 	LogGroupDeleted     = "web_group_deleted"
 	LogEventDropped     = "web_event_dropped"
+
+	LogEncoderSelected = "web_encoder_selected"
+	LogEncoderFailed   = "web_encoder_failed"
+	LogStreamStarted   = "web_stream_started"
+	LogStreamFailed    = "web_stream_failed"
+	LogStreamSlow      = "web_stream_slow"
+	LogInputStages     = "web_input_stages"
 )

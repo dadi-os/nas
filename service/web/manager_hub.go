@@ -71,24 +71,32 @@ func (m *Manager) targetCrashed(h *Hub, target, reason string) {
 }
 
 func (m *Manager) dialogOpened(h *Hub, target string, d DialogEvent) {
+	if d.Type == "beforeunload" {
+		m.raisePrompt(h, target, PromptBeforeUnload, BeforeUnloadPayload{Message: d.Message}, nil)
+		return
+	}
+	m.raisePrompt(h, target, PromptDialog, DialogPayload{Type: d.Type, Message: d.Message, Default: d.Default}, nil)
+}
+
+// raisePrompt records a prompt of a live tab and tells clients. fill sets what the answer
+// needs to reach Chromium.
+func (m *Manager) raisePrompt(h *Hub, target, kind string, payload any, fill func(*promptRec)) {
 	lt := m.lookup(h, target)
 	if lt == nil {
 		return
-	}
-	kind := PromptDialog
-	var payload any = DialogPayload{Type: d.Type, Message: d.Message, Default: d.Default}
-	if d.Type == "beforeunload" {
-		kind, payload = PromptBeforeUnload, BeforeUnloadPayload{Message: d.Message}
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return
 	}
-	p := Prompt{ID: newID("p", func(string) bool { return false }), Kind: kind, CreatedAt: m.now().UTC(), Payload: raw}
+	rec := promptRec{Prompt: Prompt{ID: newID("p", func(string) bool { return false }), Kind: kind, CreatedAt: m.now().UTC(), Payload: raw}, tab: lt.id}
+	if fill != nil {
+		fill(&rec)
+	}
 	m.mu.Lock()
-	m.prompts[lt.id] = append(m.prompts[lt.id], promptRec{Prompt: p, tab: lt.id})
+	m.prompts[lt.id] = append(m.prompts[lt.id], rec)
 	m.mu.Unlock()
-	m.sink.Publish(TabPromptEvent{Type: EventTabPrompt, Tab: lt.id, Prompt: p})
+	m.sink.Publish(TabPromptEvent{Type: EventTabPrompt, Tab: lt.id, Prompt: rec.Prompt})
 }
 
 // dialogClosed runs when Chromium reports a dialog gone. A dialog answered through AnswerPrompt

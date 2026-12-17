@@ -12,6 +12,7 @@ const (
 	EventTabPrompt       = "tab_prompt"
 	EventTabPromptClosed = "tab_prompt_closed"
 	EventTabDownload     = "tab_download"
+	EventTabMeta         = "tab_meta"
 )
 
 // WebChangedEvent says the tree changed structurally. A client holding a lower Rev refetches
@@ -147,4 +148,23 @@ type TabDownloadEvent struct {
 	State    string   `json:"state"`
 	Progress *float64 `json:"progress,omitempty"`
 	Path     string   `json:"path,omitempty"`
+}
+
+// TabMetaEvent is what a viewer of a tab learns beside the picture when it has no data channel:
+// the cursor shape under the pointer, the page's scroll and scale, the emulated viewport, the
+// last input Seq applied (AckSeq) and the screencast frame it describes. It is published while a
+// tab has a stream viewer, once when the viewer joins and then at most every 100 ms with the
+// latest values, and only when something changed. Like the RTC meta channel it is a hint: the
+// picture is the truth.
+type TabMetaEvent struct {
+	Type     string   `json:"type"`
+	Tab      string   `json:"tab"`
+	Cursor   string   `json:"cursor"`
+	ScrollX  float64  `json:"scroll_x"`
+	ScrollY  float64  `json:"scroll_y"`
+	Scale    float64  `json:"scale"`
+	Viewport Viewport `json:"viewport"`
+	AckSeq   int64    `json:"ack_seq"`
+	FrameSeq int64    `json:"frame_seq"`
+	ServerTs float64  `json:"server_ts"`
 }

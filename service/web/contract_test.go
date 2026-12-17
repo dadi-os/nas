@@ -67,6 +67,14 @@ func TestFixturesRoundTrip(t *testing.T) {
 		{"tab_navigate_url.json", &TabNavigate{}},
 		{"tab_navigate_action.json", &TabNavigate{}},
 		{"prompt_answer.json", &PromptAnswer{}},
+		{"prompt_answer_auth.json", &PromptAnswer{}},
+		{"prompt_answer_auth_cancel.json", &PromptAnswer{}},
+		{"prompt_answer_file_chooser.json", &PromptAnswer{}},
+		{"prompt_answer_file_chooser_cancel.json", &PromptAnswer{}},
+		{"input_request.json", &InputRequest{}},
+		{"input_ack.json", &InputAck{}},
+		{"viewport_request.json", &Viewport{}},
+		{"event_tab_meta.json", &TabMetaEvent{}},
 	}
 	for _, c := range cases {
 		t.Run(c.file, func(t *testing.T) { assertRoundTrip(t, c.file, c.into) })
@@ -153,6 +161,9 @@ func TestDataChannelFixturesDecode(t *testing.T) {
 		case InputViewport:
 			var m ViewportMessage
 			strictDecode(t, raw, &m)
+		case InputComposition:
+			var m CompositionMessage
+			strictDecode(t, raw, &m)
 		default:
 			t.Errorf("unknown input type %q", head.T)
 		}
@@ -187,7 +198,7 @@ func TestErrorFixtures(t *testing.T) {
 	}
 	strictDecode(t, fixture(t, "errors.json"), &all)
 	for _, code := range []string{CodeInvalidRequest, CodeNotFound, CodeConflict, CodeBusy, CodeInternal,
-		CodeFrozen, CodePromptClosed, CodeProfileUnavailable, CodeEncoderUnavailable, CodeRTCFailed} {
+		CodeFrozen, CodePromptClosed, CodeProfileUnavailable, CodeEncoderUnavailable, CodeRTCFailed, CodeStreamLimit} {
 		e, ok := all[code]
 		if !ok {
 			t.Errorf("no error fixture for %s", code)

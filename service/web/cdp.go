@@ -133,3 +133,61 @@ func (c *conn) forget(id int64) {
 	delete(c.pending, id)
 	c.mu.Unlock()
 }
+
+// Command is one protocol command of a batch.
+type Command struct {
+	Method string
+	Params any
+}
+
+// sendBatch writes every command of calls to session before waiting for any answer, so Chromium
+// handles them back to back in the order given instead of idling for a round trip after each.
+// It waits for all the answers and returns the first failure.
+func (c *conn) sendBatch(ctx context.Context, sessionID string, calls []Command) error {
+	ids := make([]int64, len(calls))
+	replies := make([]chan cdpMessage, len(calls))
+	c.mu.Lock()
+	if c.err != nil {
+		err := c.err
+		c.mu.Unlock()
+		return err
+	}
+	for i := range calls {
+		ids[i], replies[i] = c.nextID.Add(1), make(chan cdpMessage, 1)
+		c.pending[ids[i]] = replies[i]
+	}
+	c.mu.Unlock()
+	c.writeMu.Lock()
+	for i, call := range calls {
+		body := map[string]any{"id": ids[i], "method": call.Method, "sessionId": sessionID}
+		if call.Params != nil {
+			body["params"] = call.Params
+		}
+		if err := c.ws.WriteJSON(body); err != nil {
+			c.writeMu.Unlock()
+			for _, id := range ids {
+				c.forget(id)
+			}
+			return fmt.Errorf("%s: %w", call.Method, err)
+		}
+	}
+	c.writeMu.Unlock()
+	var first error
+	for i, reply := range replies {
+		select {
+		case msg := <-reply:
+			if msg.Error != nil && first == nil {
+				msg.Error.Method = calls[i].Method
+				first = msg.Error
+			}
+		case <-c.done:
+			return c.err
+		case <-ctx.Done():
+			for _, id := range ids[i:] {
+				c.forget(id)
+			}
+			return fmt.Errorf("%s: %w", calls[i].Method, ctx.Err())
+		}
+	}
+	return first
+}

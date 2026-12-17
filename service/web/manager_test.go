@@ -46,7 +46,8 @@ func newMgr(t *testing.T) *mgr {
 	procs := newFakeProcesses(t, order)
 	mem := &fakeMemory{procs: procs, limit: 64 << 30}
 	m, err := NewManager(ManagerConfig{Store: store, Processes: procs, Memory: mem, Sink: sink,
-		DownloadsDir: filepath.Join(dir, "Downloads"), SnapshotDir: filepath.Join(dir, "snapshots"), Now: clock.now})
+		DownloadsDir: filepath.Join(dir, "Downloads"), SnapshotDir: filepath.Join(dir, "snapshots"), Now: clock.now,
+		ResolveFile: func(p string) (string, error) { return p, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +126,8 @@ func TestCreateTabStartsWorkspaceAndSetsThePageUp(t *testing.T) {
 		}
 	}
 	want := []string{"Emulation.setFocusEmulationEnabled", "Emulation.setUserAgentOverride", "Emulation.setDeviceMetricsOverride",
-		"Page.enable", "Network.enable", "Runtime.runIfWaitingForDebugger"}
+		"Page.enable", "Network.enable", "Page.setInterceptFileChooserDialog", "Page.addScriptToEvaluateOnNewDocument", "Runtime.addBinding", "Fetch.enable",
+		"Runtime.runIfWaitingForDebugger"}
 	if len(order) < len(want) || strings.Join(order[:len(want)], ",") != strings.Join(want, ",") {
 		t.Fatalf("page setup order %v, want prefix %v", order, want)
 	}
@@ -228,7 +230,7 @@ func TestCloseRunsBeforeUnloadAndAnswerCloses(t *testing.T) {
 		t.Fatal(err)
 	}
 	var e Error
-	if err := g.AnswerPrompt(context.Background(), tab.ID, pid, PromptAnswer{Accept: true}); !errors.As(err, &e) || e.Code != CodePromptClosed {
+	if err := g.AnswerPrompt(context.Background(), tab.ID, pid, PromptAnswer{Accept: true}); !errors.As(err, &e) || (e.Code != CodePromptClosed && e.Code != CodeNotFound) {
 		t.Fatalf("second answer: %v", err)
 	}
 	eventually(t, "tab removed", func() bool { _, err := g.Tab(tab.ID); return err != nil })

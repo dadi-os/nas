@@ -35,6 +35,9 @@ type fakeChromium struct {
 	hangClose bool
 	dialog    map[string]string
 	closing   map[string]bool
+	// frameJPEG, when set, is what a started screencast sends first and what a screenshot returns.
+	frameJPEG []byte
+	nextFrame int
 }
 
 type fakeTarget struct {
@@ -70,6 +73,7 @@ func newFakeChromium(t *testing.T) *fakeChromium {
 			if err := ws.ReadJSON(&msg); err != nil {
 				return
 			}
+			f.record(msg)
 			go f.handle(msg)
 		}
 	})
@@ -214,9 +218,15 @@ func (f *fakeChromium) navigate(tg *fakeTarget, url string, push bool) {
 	f.event(tg.sid, "Page.frameStoppedLoading", map[string]any{"frameId": tg.id})
 }
 
-func (f *fakeChromium) handle(msg cdpMessage) {
+// record notes a command in the order Chromium received it; handling then runs concurrently.
+func (f *fakeChromium) record(msg cdpMessage) {
 	f.mu.Lock()
 	f.calls = append(f.calls, fakeCall{Session: msg.SessionID, Method: msg.Method, Params: msg.Params})
+	f.mu.Unlock()
+}
+
+func (f *fakeChromium) handle(msg cdpMessage) {
+	f.mu.Lock()
 	fail := f.failMethods[msg.Method]
 	f.mu.Unlock()
 	if fail {
@@ -303,7 +313,23 @@ func (f *fakeChromium) handle(msg cdpMessage) {
 		f.navigate(tg, url, false)
 	case "Page.captureScreenshot":
 		url, _ := f.page(tg)
-		f.reply(msg.ID, msg.SessionID, map[string]any{"data": base64.StdEncoding.EncodeToString([]byte("jpeg:" + url))}, "")
+		shot := []byte("jpeg:" + url)
+		f.mu.Lock()
+		if f.frameJPEG != nil {
+			shot = f.frameJPEG
+		}
+		f.mu.Unlock()
+		f.reply(msg.ID, msg.SessionID, map[string]any{"data": base64.StdEncoding.EncodeToString(shot)}, "")
+	case "Page.startScreencast":
+		f.reply(msg.ID, msg.SessionID, map[string]any{}, "")
+		f.mu.Lock()
+		jpg := f.frameJPEG
+		f.nextFrame++
+		id := 1000 + f.nextFrame
+		f.mu.Unlock()
+		if jpg != nil {
+			f.screencastFrame(tg, id, jpg)
+		}
 	case "Runtime.evaluate":
 		expr := str("expression")
 		switch {

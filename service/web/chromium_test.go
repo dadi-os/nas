@@ -76,7 +76,7 @@ func TestRealChromium(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, err := NewManager(ManagerConfig{Store: store, Processes: sup, Memory: bigMemory{}, Sink: sink,
-		DownloadsDir: filepath.Join(dir, "dl"), SnapshotDir: filepath.Join(dir, "snap")})
+		DownloadsDir: filepath.Join(dir, "dl"), SnapshotDir: filepath.Join(dir, "snap"), ResolveFile: func(p string) (string, error) { return p, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}

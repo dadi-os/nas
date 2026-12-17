@@ -1,0 +1,13 @@
+{
+  "events": [
+    {"t": "move", "seq": 7, "ts": 1234.0, "x": 0.5, "y": 0.25, "button": "none"},
+    {"t": "down", "seq": 8, "ts": 1234.5, "x": 0.5, "y": 0.25, "button": "left", "buttons": 1, "click_count": 1},
+    {"t": "up", "seq": 9, "ts": 1240.0, "x": 0.5, "y": 0.25, "button": "left", "click_count": 1},
+    {"t": "wheel", "seq": 10, "ts": 1250.0, "x": 0.5, "y": 0.25, "button": "none", "delta_y": 120},
+    {"t": "key_down", "seq": 11, "ts": 1260.0, "key": "a", "code": "KeyA", "key_code": 65, "text": "a"},
+    {"t": "key_up", "seq": 12, "ts": 1265.0, "key": "a", "code": "KeyA", "key_code": 65},
+    {"t": "composition", "seq": 13, "ts": 1270.0, "text": "にほ", "selection_start": 2, "selection_end": 2},
+    {"t": "text", "seq": 14, "ts": 1280.0, "text": "日本"},
+    {"t": "viewport", "seq": 15, "ts": 1290.0, "width": 1280, "height": 720, "dpr": 2}
+  ]
+}

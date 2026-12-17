@@ -1,11 +1,14 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"time"
 )
 
 // maxBody bounds a request body.
@@ -135,6 +138,18 @@ func Register(mux *http.ServeMux, m *Manager,
 		reply(w, r, http.StatusOK, tab, err)
 	})
 	mux.HandleFunc("GET /web/tabs/{id}/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("live") == "1" {
+			img, err := m.LiveSnapshot(r.Context(), r.PathValue("id"))
+			if err != nil {
+				fail(w, r, err)
+				return
+			}
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Snapshot-At", time.Now().UTC().Format(time.RFC3339Nano))
+			_, _ = w.Write(img)
+			return
+		}
 		img, version, err := m.Snapshot(r.PathValue("id"))
 		if err != nil {
 			fail(w, r, err)
@@ -149,10 +164,100 @@ func Register(mux *http.ServeMux, m *Manager,
 		}
 		_, _ = w.Write(img)
 	})
+	mux.HandleFunc("POST /web/tabs/{id}/input", func(w http.ResponseWriter, r *http.Request) {
+		var req InputRequest
+		if decode(w, r, &req) {
+			ack, err := m.Input(r.Context(), r.PathValue("id"), req.Events)
+			reply(w, r, http.StatusOK, ack, err)
+		}
+	})
+	mux.HandleFunc("PUT /web/tabs/{id}/viewport", func(w http.ResponseWriter, r *http.Request) {
+		var req Viewport
+		if decode(w, r, &req) {
+			done(w, r, m.SetViewport(r.Context(), r.PathValue("id"), req))
+		}
+	})
+	mux.HandleFunc("GET /web/tabs/{id}/stream", func(w http.ResponseWriter, r *http.Request) {
+		p, err := streamParams(r)
+		if err != nil {
+			fail(w, r, err)
+			return
+		}
+		serveStream(w, r, m, r.PathValue("id"), p, fail)
+	})
 	mux.HandleFunc("POST /web/tabs/{id}/prompts/{pid}", func(w http.ResponseWriter, r *http.Request) {
 		var req PromptAnswer
 		if decode(w, r, &req) {
 			done(w, r, m.AnswerPrompt(r.Context(), r.PathValue("id"), r.PathValue("pid"), req))
 		}
 	})
+}
+
+func streamParam(r *http.Request, name string, def, lo, hi int) (int, error) {
+	raw := r.URL.Query().Get(name)
+	if raw == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < lo || n > hi {
+		return 0, invalid("%s must be %d to %d", name, lo, hi)
+	}
+	return n, nil
+}
+
+func streamParams(r *http.Request) (StreamParams, error) {
+	var p StreamParams
+	var err error
+	if p.FPS, err = streamParam(r, "fps", StreamDefaultFPS, 1, StreamMaxFPS); err != nil {
+		return p, err
+	}
+	if p.Width, err = streamParam(r, "width", StreamDefaultWidth, StreamMinWidth, StreamMaxWidth); err != nil {
+		return p, err
+	}
+	p.Kbps, err = streamParam(r, "kbps", StreamDefaultKbps, StreamMinKbps, StreamMaxKbps)
+	return p, err
+}
+
+// streamFirstWait bounds how long a viewer waits for its first bytes before the request fails
+// with the encoder's error.
+const streamFirstWait = 15 * time.Second
+
+// serveStream sends a tab's H.264 as one chunked response (Annex B, an access unit delimiter
+// before every frame, a keyframe first). The first bytes are awaited before the headers so a
+// capture or encoder failure is still a JSON error. The viewer leaves, and with the last one the
+// encoder exits, when the client disconnects or the stream ends.
+func serveStream(w http.ResponseWriter, r *http.Request, m *Manager, tab string, p StreamParams, fail func(http.ResponseWriter, *http.Request, error)) {
+	v, err := m.Subscribe(r.Context(), tab, p)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	defer v.Close()
+	wait, cancel := context.WithTimeout(r.Context(), streamFirstWait)
+	first, err := v.next(wait)
+	cancel()
+	if err != nil {
+		if r.Context().Err() == nil {
+			fail(w, r, internal("stream of tab %s: %v", tab, err))
+		}
+		return
+	}
+	w.Header().Set("Content-Type", "video/h264")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	rc := http.NewResponseController(w)
+	for c := first; ; {
+		if _, err := w.Write(c.data); err != nil {
+			return
+		}
+		if err := rc.Flush(); err != nil {
+			return
+		}
+		if c.cause != nil {
+			c.cause.firstByte(time.Now())
+		}
+		if c, err = v.next(r.Context()); err != nil {
+			return
+		}
+	}
 }

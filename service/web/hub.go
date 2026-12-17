@@ -54,8 +54,31 @@ type hubHandler interface {
 	targetCrashed(h *Hub, target, reason string)
 	dialogOpened(h *Hub, target string, d DialogEvent)
 	dialogClosed(h *Hub, target string)
+	// authRequired reports an HTTP authentication challenge; the request stays paused until
+	// the hub is told how to answer it.
+	authRequired(h *Hub, target string, a AuthEvent)
+	// fileChooserOpened reports a page asking for files; no dialog is shown.
+	fileChooserOpened(h *Hub, target string, f FileChooserEvent)
+	// cursorChanged reports the CSS cursor under the pointer of a claimed tab.
+	cursorChanged(h *Hub, target, cursor string)
 	// hubClosed reports the DevTools connection ended without Close being called.
 	hubClosed(h *Hub)
+}
+
+// AuthEvent is an HTTP authentication challenge. RequestID names the paused request.
+type AuthEvent struct {
+	RequestID string
+	Origin    string
+	Scheme    string
+	Realm     string
+	Proxy     bool
+}
+
+// FileChooserEvent is a page asking for files: the file input behind it, and whether it takes
+// several.
+type FileChooserEvent struct {
+	Node     int64
+	Multiple bool
 }
 
 type tabReady struct {
@@ -74,6 +97,7 @@ type hubTab struct {
 	state     TargetState
 	claimed   bool
 	viewport  Viewport
+	cursor    string
 	listeners map[int]func(method string, params json.RawMessage)
 }
 
@@ -417,6 +441,47 @@ func (h *Hub) SetViewport(ctx context.Context, target string, vp Viewport) error
 	return nil
 }
 
+// CallBatch runs commands in a page's kept session back to back, in order, and waits for all
+// the answers.
+func (h *Hub) CallBatch(ctx context.Context, target string, calls []Command) error {
+	h.mu.Lock()
+	t := h.tabs[target]
+	h.mu.Unlock()
+	if t == nil {
+		return fmt.Errorf("target %s is not attached", target)
+	}
+	return h.c.sendBatch(ctx, t.sid, calls)
+}
+
+// Viewport is the size a page is emulated at.
+func (h *Hub) Viewport(target string) (Viewport, bool) {
+	h.mu.Lock()
+	t := h.tabs[target]
+	h.mu.Unlock()
+	if t == nil {
+		return Viewport{}, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.viewport, true
+}
+
+// Cursor is the CSS cursor the page last reported under the pointer, auto until it reports one.
+func (h *Hub) Cursor(target string) string {
+	h.mu.Lock()
+	t := h.tabs[target]
+	h.mu.Unlock()
+	if t == nil {
+		return "auto"
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.cursor == "" {
+		return "auto"
+	}
+	return t.cursor
+}
+
 func metrics(vp Viewport) map[string]any {
 	return map[string]any{"width": vp.Width, "height": vp.Height, "deviceScaleFactor": vp.DPR, "mobile": false}
 }
@@ -557,6 +622,55 @@ func (h *Hub) onPageEvent(t *hubTab, method string, raw json.RawMessage) {
 		if h.isClaimed(t) {
 			go h.handler.dialogClosed(h, t.target)
 		}
+	case "Fetch.requestPaused":
+		var p struct {
+			RequestID string `json:"requestId"`
+		}
+		if json.Unmarshal(raw, &p) == nil {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+				defer cancel()
+				if err := h.c.send(ctx, t.sid, "Fetch.continueRequest", map[string]any{"requestId": p.RequestID}, nil); err != nil {
+					slog.Warn("continue paused request failed", "code", CodeInternal, "workspace", h.workspace, "target", t.target, "err", err)
+				}
+			}()
+		}
+	case "Fetch.authRequired":
+		var p struct {
+			RequestID     string `json:"requestId"`
+			AuthChallenge struct {
+				Source string `json:"source"`
+				Origin string `json:"origin"`
+				Scheme string `json:"scheme"`
+				Realm  string `json:"realm"`
+			} `json:"authChallenge"`
+		}
+		if json.Unmarshal(raw, &p) == nil && h.isClaimed(t) {
+			c := p.AuthChallenge
+			go h.handler.authRequired(h, t.target, AuthEvent{RequestID: p.RequestID, Origin: c.Origin, Scheme: c.Scheme, Realm: c.Realm, Proxy: c.Source == "Proxy"})
+		}
+	case "Page.fileChooserOpened":
+		var p struct {
+			Mode          string `json:"mode"`
+			BackendNodeID int64  `json:"backendNodeId"`
+		}
+		if json.Unmarshal(raw, &p) == nil && h.isClaimed(t) {
+			go h.handler.fileChooserOpened(h, t.target, FileChooserEvent{Node: p.BackendNodeID, Multiple: p.Mode == "selectMultiple"})
+		}
+	case "Runtime.bindingCalled":
+		var p struct {
+			Name    string `json:"name"`
+			Payload string `json:"payload"`
+		}
+		if json.Unmarshal(raw, &p) == nil && p.Name == metaBinding {
+			t.mu.Lock()
+			changed := t.cursor != p.Payload
+			t.cursor = p.Payload
+			t.mu.Unlock()
+			if changed && h.isClaimed(t) {
+				go h.handler.cursorChanged(h, t.target, p.Payload)
+			}
+		}
 	}
 }
 
@@ -643,12 +757,41 @@ func (h *Hub) setupPage(ctx context.Context, t *hubTab) error {
 		{"Emulation.setDeviceMetricsOverride", metrics(t.viewport)},
 		{"Page.enable", nil},
 		{"Network.enable", nil},
+		{"Page.setInterceptFileChooserDialog", map[string]any{"enabled": true}},
+		{"Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": cursorScript, "worldName": metaWorld}},
+		{"Runtime.addBinding", map[string]any{"name": metaBinding, "executionContextName": metaWorld}},
+		{"Fetch.enable", map[string]any{"handleAuthRequests": true, "patterns": []map[string]any{authPattern}}},
 	} {
 		if err := h.c.send(ctx, t.sid, step.method, step.params, nil); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// ReportCursor turns on the page's cursor reports for as long as the page lives. Chromium
+// delivers the isolated world's binding calls only to a session that has the Runtime domain
+// enabled, and only from worlds created after that, so this enables it and runs the script in a
+// fresh world of the current document; later documents get the script as they are created. The
+// Runtime domain is left on: it is a signal pages can detect, so it is enabled for tabs someone
+// watches and for no others.
+func (h *Hub) ReportCursor(ctx context.Context, target string) error {
+	h.mu.Lock()
+	t := h.tabs[target]
+	h.mu.Unlock()
+	if t == nil {
+		return fmt.Errorf("target %s is not attached", target)
+	}
+	if err := h.c.send(ctx, t.sid, "Runtime.enable", nil, nil); err != nil {
+		return err
+	}
+	var world struct {
+		ExecutionContextID int `json:"executionContextId"`
+	}
+	if err := h.c.send(ctx, t.sid, "Page.createIsolatedWorld", map[string]any{"frameId": t.target, "worldName": metaWorld}, &world); err != nil {
+		return err
+	}
+	return h.c.send(ctx, t.sid, "Runtime.evaluate", map[string]any{"contextId": world.ExecutionContextID, "expression": cursorScript}, nil)
 }
 
 func (h *Hub) forget(t *hubTab) {

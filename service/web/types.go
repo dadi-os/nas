@@ -170,11 +170,18 @@ const (
 	NavStop    = "stop"
 )
 
-// PromptAnswer is the body of POST /web/tabs/{id}/prompts/{pid} for a dialog or beforeunload
-// prompt: Accept answers OK (or leave the page); Text is the reply to a prompt() dialog.
+// PromptAnswer is the body of POST /web/tabs/{id}/prompts/{pid}. Which fields apply depends on
+// the prompt's kind. dialog and beforeunload: Accept answers OK (or leaves the page) and Text
+// is the reply to a prompt() dialog. auth: Username and Password, or Cancel. file_chooser: Paths
+// (absolute box paths of files under the home folder; several only when the page accepts
+// several), or Cancel. A field of another kind is invalid_request.
 type PromptAnswer struct {
-	Accept bool   `json:"accept"`
-	Text   string `json:"text,omitempty"`
+	Accept   bool     `json:"accept,omitempty"`
+	Text     string   `json:"text,omitempty"`
+	Username *string  `json:"username,omitempty"`
+	Password *string  `json:"password,omitempty"`
+	Paths    []string `json:"paths,omitempty"`
+	Cancel   bool     `json:"cancel,omitempty"`
 }
 
 // TabCreate is the body of POST /web/workspaces/{id}/tabs. After is the id of the tab to

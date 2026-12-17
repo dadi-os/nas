@@ -41,6 +41,23 @@ type ManagerConfig struct {
 	// SnapshotDir holds the snapshots of frozen tabs.
 	SnapshotDir string
 	Now         func() time.Time
+	// FFmpeg is the ffmpeg binary streams use; empty means ffmpeg on the PATH. Encoder is the
+	// one SelectEncoder chose at start; the zero Encoder means none opened and streams answer
+	// encoder_unavailable.
+	FFmpeg  string
+	Encoder Encoder
+	// MaxStreams caps the tabs streamed at once; zero means MaxStreamedTabs.
+	MaxStreams int
+	// Masker passes every snapshot before it is stored; nil stores pictures as they are.
+	Masker Masker
+	// Driver is told when the person drives a tab; nil pauses no task.
+	Driver TabDriver
+	// ResolveFile turns a box path a file_chooser answer names into the file to attach, or
+	// refuses it. Required.
+	ResolveFile func(path string) (string, error)
+	// Stages receives the server-side stage timings of each discrete input that reached a
+	// viewer; nil logs them as web_input_stages.
+	Stages func(StageTimings)
 }
 
 // liveTab is a tab that has a page in a running Chromium.
@@ -52,6 +69,10 @@ type liveTab struct {
 type promptRec struct {
 	Prompt
 	tab string
+	// request is the paused request an auth prompt waits on; node the file input behind a
+	// file_chooser prompt.
+	request string
+	node    int64
 }
 
 // Manager runs the lifecycle of tabs over the store, the supervisor and the hubs: it opens,
@@ -76,13 +97,14 @@ type Manager struct {
 	prompts map[string][]promptRec
 	viewers map[string]int
 	crashed map[string]bool
+	streamState
 }
 
 // NewManager returns a Manager and installs itself as the store's workspace stopper. It reads
 // the memory slice once, so a misconfigured cgroup stops Nas at start.
 func NewManager(c ManagerConfig) (*Manager, error) {
-	if c.Store == nil || c.Processes == nil || c.Memory == nil || c.Sink == nil || c.DownloadsDir == "" || c.SnapshotDir == "" {
-		return nil, errors.New("web manager needs a store, processes, a memory reader, a sink, a downloads directory and a snapshot directory")
+	if c.Store == nil || c.Processes == nil || c.Memory == nil || c.Sink == nil || c.DownloadsDir == "" || c.SnapshotDir == "" || c.ResolveFile == nil {
+		return nil, errors.New("web manager needs a store, processes, a memory reader, a sink, a downloads directory, a snapshot directory and a file resolver")
 	}
 	if _, err := c.Memory.Read(); err != nil {
 		return nil, fmt.Errorf("browser memory: %w", err)
@@ -95,6 +117,7 @@ func NewManager(c ManagerConfig) (*Manager, error) {
 		snaps: snapshotStore{dir: c.SnapshotDir}, now: now,
 		hubs: map[string]*Hub{}, live: map[string]*liveTab{}, target: map[string]string{}, locks: map[string]*sync.Mutex{},
 		opening: map[string]int{}, prompts: map[string][]promptRec{}, viewers: map[string]int{}, crashed: map[string]bool{}}
+	m.initStreams(c)
 	c.Store.SetWorkspaceStopper(m.removeWorkspace)
 	return m, nil
 }
@@ -158,12 +181,12 @@ func (m *Manager) unregister(lt *liveTab) {
 	delete(m.live, lt.id)
 	delete(m.target, targetKey(lt.workspace, lt.target))
 	m.mu.Unlock()
+	m.closeStream(lt.id, errStreamClosed)
 }
 
 // takeLive unregisters every live tab of ws and returns them.
 func (m *Manager) takeLive(ws string) []*liveTab {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	var out []*liveTab
 	for id, lt := range m.live {
 		if lt.workspace == ws {
@@ -171,6 +194,10 @@ func (m *Manager) takeLive(ws string) []*liveTab {
 			delete(m.live, id)
 			delete(m.target, targetKey(ws, lt.target))
 		}
+	}
+	m.mu.Unlock()
+	for _, lt := range out {
+		m.closeStream(lt.id, errStreamClosed)
 	}
 	return out
 }
@@ -522,9 +549,9 @@ func (m *Manager) Navigate(ctx context.Context, id string, req TabNavigate) erro
 	defer cancel()
 	switch req.Action {
 	case "":
-		err = h.Call(ctx, target, "Page.navigate", map[string]any{"url": req.URL}, nil)
+		err = m.navigateCall(ctx, id, h, target, "Page.navigate", map[string]any{"url": req.URL})
 	case NavReload:
-		err = h.Call(ctx, target, "Page.reload", nil, nil)
+		err = m.navigateCall(ctx, id, h, target, "Page.reload", nil)
 	case NavStop:
 		err = h.Call(ctx, target, "Page.stopLoading", nil, nil)
 	case NavBack, NavForward:
@@ -541,6 +568,40 @@ func (m *Manager) Navigate(ctx context.Context, id string, req TabNavigate) erro
 	}
 	m.setState(id, TabUpdate{Activity: true})
 	return nil
+}
+
+// navigationPending bounds how long a navigation command may wait for its answer in the
+// background after the request that issued it has returned.
+const navigationPending = 5 * time.Minute
+
+// navigateCall issues a navigation command. Chromium answers it when the navigation commits,
+// which a page waiting on a prompt, such as credentials, does not do until it is answered, so a
+// prompt raised while the command is pending counts as the navigation having started; the command
+// is left to finish on its own.
+func (m *Manager) navigateCall(ctx context.Context, id string, h *Hub, target, method string, params any) error {
+	res := make(chan error, 1)
+	go func() {
+		bg, cancel := context.WithTimeout(context.Background(), navigationPending)
+		defer cancel()
+		res <- h.Call(bg, target, method, params, nil)
+	}()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case err := <-res:
+			return err
+		case <-tick.C:
+			m.mu.Lock()
+			prompted := len(m.prompts[id]) > 0
+			m.mu.Unlock()
+			if prompted {
+				return nil
+			}
+		case <-ctx.Done():
+			return fmt.Errorf("%s: %w", method, ctx.Err())
+		}
+	}
 }
 
 func (m *Manager) step(ctx context.Context, h *Hub, target string, forward bool) error {
@@ -737,7 +798,7 @@ func (m *Manager) freeze(ctx context.Context, id, reason string) (Tab, error) {
 	ctx, cancel := context.WithTimeout(ctx, freezeTimeout)
 	defer cancel()
 	version := d.SnapshotVersion
-	img, page, err := m.capture(ctx, h, lt.target)
+	img, page, err := m.snapshotImage(ctx, id, h, lt.target)
 	if err == nil {
 		err = m.snaps.write(id, img, page)
 	}
@@ -821,24 +882,41 @@ func (m *Manager) Retain(id string) (release func()) {
 	}
 }
 
-// AnswerPrompt answers a dialog or beforeunload prompt. The first answer wins; later ones, and
-// answers to a prompt the page already closed, are prompt_closed.
+// AnswerPrompt answers a prompt by its kind (see PromptAnswer). The first answer wins; later
+// ones, and answers to a prompt the page already closed, are prompt_closed. A prompt answered
+// on a tab is a takeover.
 func (m *Manager) AnswerPrompt(ctx context.Context, tab, prompt string, ans PromptAnswer) error {
 	if _, err := m.store.Tab(tab); err != nil {
 		return err
 	}
 	m.mu.Lock()
 	var rec *promptRec
-	list := m.prompts[tab]
-	for i := range list {
-		if list[i].ID == prompt {
-			rec = &list[i]
-			m.prompts[tab] = append(append([]promptRec{}, list[:i]...), list[i+1:]...)
+	for i := range m.prompts[tab] {
+		if m.prompts[tab][i].ID == prompt {
+			r := m.prompts[tab][i]
+			rec = &r
 			break
 		}
 	}
 	m.mu.Unlock()
 	if rec == nil {
+		return Error{409, CodePromptClosed, fmt.Sprintf("prompt %s is already closed", prompt)}
+	}
+	calls, err := m.answerCalls(rec, ans)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	list, found := m.prompts[tab], false
+	for i := range list {
+		if list[i].ID == prompt {
+			m.prompts[tab] = append(append([]promptRec{}, list[:i]...), list[i+1:]...)
+			found = true
+			break
+		}
+	}
+	m.mu.Unlock()
+	if !found {
 		return Error{409, CodePromptClosed, fmt.Sprintf("prompt %s is already closed", prompt)}
 	}
 	h, target, ok := m.Target(tab)
@@ -847,16 +925,84 @@ func (m *Manager) AnswerPrompt(ctx context.Context, tab, prompt string, ans Prom
 	}
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
-	params := map[string]any{"accept": ans.Accept}
-	if ans.Text != "" {
-		params["promptText"] = ans.Text
-	}
-	if err := h.Call(ctx, target, "Page.handleJavaScriptDialog", params, nil); err != nil {
-		return Error{409, CodePromptClosed, fmt.Sprintf("prompt %s is already closed: %v", prompt, err)}
+	for _, c := range calls {
+		if err := h.Call(ctx, target, c.Method, c.Params, nil); err != nil {
+			return Error{409, CodePromptClosed, fmt.Sprintf("prompt %s is already closed: %v", prompt, err)}
+		}
 	}
 	m.sink.Publish(TabPromptClosedEvent{Type: EventTabPromptClosed, Tab: tab, ID: prompt, By: ClosedByUser})
+	m.drive(tab)
 	m.setState(tab, TabUpdate{Activity: true})
 	return nil
+}
+
+// answerCalls checks that ans fits the prompt and returns the protocol commands that deliver it.
+func (m *Manager) answerCalls(rec *promptRec, ans PromptAnswer) ([]Command, error) {
+	foreign := func(fields ...bool) error {
+		for _, f := range fields {
+			if f {
+				return invalid("the answer has fields a %s prompt does not take", rec.Kind)
+			}
+		}
+		return nil
+	}
+	hasCreds := ans.Username != nil || ans.Password != nil
+	switch rec.Kind {
+	case PromptDialog, PromptBeforeUnload:
+		if err := foreign(hasCreds, len(ans.Paths) > 0, ans.Cancel); err != nil {
+			return nil, err
+		}
+		params := map[string]any{"accept": ans.Accept}
+		if ans.Text != "" {
+			params["promptText"] = ans.Text
+		}
+		return []Command{{"Page.handleJavaScriptDialog", params}}, nil
+	case PromptAuth:
+		if err := foreign(ans.Accept, ans.Text != "", len(ans.Paths) > 0); err != nil {
+			return nil, err
+		}
+		if ans.Cancel {
+			if hasCreds {
+				return nil, invalid("cancel and credentials are exclusive")
+			}
+			return []Command{{"Fetch.continueWithAuth", map[string]any{"requestId": rec.request, "authChallengeResponse": map[string]any{"response": "CancelAuth"}}}}, nil
+		}
+		if ans.Username == nil || ans.Password == nil {
+			return nil, invalid("an auth answer needs username and password, or cancel")
+		}
+		return []Command{{"Fetch.continueWithAuth", map[string]any{"requestId": rec.request,
+			"authChallengeResponse": map[string]any{"response": "ProvideCredentials", "username": *ans.Username, "password": *ans.Password}}}}, nil
+	case PromptFileChooser:
+		if err := foreign(ans.Accept, ans.Text != "", hasCreds); err != nil {
+			return nil, err
+		}
+		if ans.Cancel {
+			if len(ans.Paths) > 0 {
+				return nil, invalid("cancel and paths are exclusive")
+			}
+			return []Command{{"DOM.setFileInputFiles", map[string]any{"files": []string{}, "backendNodeId": rec.node}}}, nil
+		}
+		if len(ans.Paths) == 0 {
+			return nil, invalid("a file_chooser answer needs paths, or cancel")
+		}
+		var payload FileChooserPayload
+		if err := json.Unmarshal(rec.Payload, &payload); err != nil {
+			return nil, internal("prompt payload: %v", err)
+		}
+		if len(ans.Paths) > 1 && !payload.Multiple {
+			return nil, invalid("the page takes one file; %d were given", len(ans.Paths))
+		}
+		files := make([]string, len(ans.Paths))
+		for i, p := range ans.Paths {
+			resolved, err := m.resolve(p)
+			if err != nil {
+				return nil, invalid("%s: %v", p, err)
+			}
+			files[i] = resolved
+		}
+		return []Command{{"DOM.setFileInputFiles", map[string]any{"files": files, "backendNodeId": rec.node}}}, nil
+	}
+	return nil, invalid("a %s prompt cannot be answered here", rec.Kind)
 }
 
 // dropPrompts forgets a tab's prompts and, when by is set, tells clients they closed.

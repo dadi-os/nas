@@ -44,6 +44,8 @@ const (
 	InputKeyUp    = "key_up"
 	InputText     = "text"
 	InputViewport = "viewport"
+	// InputComposition is an IME composition in progress; a text message commits it.
+	InputComposition = "composition"
 )
 
 // PointerMessage is move (on the move channel) or down, up and wheel (on input). X and Y are
@@ -83,6 +85,17 @@ type TextMessage struct {
 	Seq  int64   `json:"seq"`
 	Ts   float64 `json:"ts"`
 	Text string  `json:"text"`
+}
+
+// CompositionMessage is composition on the input channel: Text is the uncommitted text of an
+// input method and SelectionStart and SelectionEnd the caret within it; empty Text clears it.
+type CompositionMessage struct {
+	T              string  `json:"t"`
+	Seq            int64   `json:"seq"`
+	Ts             float64 `json:"ts"`
+	Text           string  `json:"text"`
+	SelectionStart int     `json:"selection_start"`
+	SelectionEnd   int     `json:"selection_end"`
 }
 
 // Viewport is the size the viewer shows a tab at.

@@ -163,8 +163,13 @@ func main() {
 		os.Exit(1)
 	}
 	supervisor.KillLeftovers(webProfiles)
+	webEncoder, err := web.SelectEncoder(context.Background(), web.Encoders, web.FFmpegProbe("ffmpeg"))
+	if err != nil {
+		slog.Error("web streams unavailable", "code", web.CodeEncoderUnavailable, "err", err)
+	}
 	webManager, err := web.NewManager(web.ManagerConfig{Store: webStore, Processes: supervisor, Memory: web.CgroupMemory(browserCgroup), Sink: changes,
-		DownloadsDir: filepath.Join(host.homeDir, helpers.DownloadsDir), SnapshotDir: filepath.Join(webDir, "snapshots"), Now: time.Now})
+		DownloadsDir: filepath.Join(host.homeDir, helpers.DownloadsDir), SnapshotDir: filepath.Join(webDir, "snapshots"), Now: time.Now,
+		FFmpeg: "ffmpeg", Encoder: webEncoder, ResolveFile: host.resolveUploadFile})
 	if err != nil {
 		slog.Error(err.Error(), "code", CodeConfigMissing)
 		os.Exit(1)

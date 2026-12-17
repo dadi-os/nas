@@ -68,6 +68,23 @@ func (h *hostRuntime) resolveHomePath(path string, mustExist, forWrite bool) (st
 	return resolved, nil
 }
 
+// resolveUploadFile resolves a box path a viewer chose for a page's file chooser: an existing
+// regular file inside the dadi home.
+func (h *hostRuntime) resolveUploadFile(path string) (string, error) {
+	resolved, err := h.resolveHomePath(path, true, false)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("not a file")
+	}
+	return resolved, nil
+}
+
 // resolveHomeEntry resolves the directory holding path inside the dadi home but not path
 // itself, so a symlink is addressed as the link and not its target. The parent must exist.
 func (h *hostRuntime) resolveHomeEntry(path string, forWrite bool) (string, error) {
