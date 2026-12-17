@@ -593,3 +593,55 @@ func testJPEGFilled(t *testing.T, w, h int, r, g, b uint8) []byte {
 	}
 	return buf.Bytes()
 }
+
+func TestCrashedTabKeepsAndServesItsLastStreamedFrame(t *testing.T) {
+	for name, crash := range map[string]func(g *mgr, f *fakeChromium, tg *fakeTarget){
+		"renderer": func(g *mgr, f *fakeChromium, tg *fakeTarget) {
+			f.event("", "Target.targetCrashed", map[string]any{"targetId": tg.id, "status": "oom"})
+		},
+		"browser": func(g *mgr, f *fakeChromium, tg *fakeTarget) { f.kill() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			g, tab, f, tg, _ := streamingMgr(t)
+			last := testJPEGFilled(t, 64, 48, 200, 30, 30)
+			f.mu.Lock()
+			f.frameJPEG = last
+			f.mu.Unlock()
+			v, err := g.Subscribe(context.Background(), tab.ID, StreamParams{FPS: 10, Width: 640, Kbps: 600})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer v.Close()
+			if _, err := v.next(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			eventually(t, "a frame arrived", func() bool { return g.streamOf(tab.ID).cap.Last() != nil })
+			before := g.get(t, tab.ID).SnapshotVersion
+			crash(g, f, tg)
+			eventually(t, "crashed", func() bool { return g.get(t, tab.ID).State == TabCrashed })
+			if d := g.get(t, tab.ID); d.SnapshotVersion != before+1 {
+				t.Fatalf("snapshot version %d, want %d", d.SnapshotVersion, before+1)
+			}
+			img, version, err := g.Snapshot(tab.ID)
+			if err != nil || !bytes.Equal(img, last) || version != before+1 {
+				t.Fatalf("snapshot of a crashed tab: %d bytes, version %d, %v", len(img), version, err)
+			}
+		})
+	}
+}
+
+func TestCrashedTabThatWasNotStreamedKeepsItsEarlierSnapshot(t *testing.T) {
+	g, tab, _, _ := liveFake(t)
+	if _, err := g.Freeze(context.Background(), tab.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Wake(context.Background(), tab.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, target, _ := g.Target(tab.ID)
+	g.chromium(tab.WorkspaceID).event("", "Target.targetCrashed", map[string]any{"targetId": target, "status": "process_exit"})
+	eventually(t, "crashed", func() bool { return g.get(t, tab.ID).State == TabCrashed })
+	if _, version, err := g.Snapshot(tab.ID); err != nil || version != 1 {
+		t.Fatalf("the snapshot from the freeze stays: %d %v", version, err)
+	}
+}

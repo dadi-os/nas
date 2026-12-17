@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,11 +47,13 @@ func newMgr(t *testing.T) *mgr {
 	procs := newFakeProcesses(t, order)
 	mem := &fakeMemory{procs: procs, limit: 64 << 30}
 	m, err := NewManager(ManagerConfig{Store: store, Processes: procs, Memory: mem, Sink: sink,
-		DownloadsDir: filepath.Join(dir, "Downloads"), SnapshotDir: filepath.Join(dir, "snapshots"), Now: clock.now,
+		DownloadsDir: filepath.Join(dir, "Downloads"), SnapshotDir: filepath.Join(dir, "snapshots"), FaviconDir: filepath.Join(dir, "favicons"), Now: clock.now,
 		ResolveFile: func(p string) (string, error) { return p, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.iconResolve = func(context.Context, string) ([]net.IP, error) { return []net.IP{net.ParseIP("93.184.216.34")}, nil }
+	m.iconBackoff = []time.Duration{time.Millisecond, time.Millisecond}
 	t.Cleanup(func() {
 		m.Shutdown(context.Background())
 		procs.killAll()
@@ -155,6 +158,35 @@ func TestCreateTabStartsWorkspaceAndSetsThePageUp(t *testing.T) {
 	if attaches != 0 {
 		t.Fatal("tabs get their one session from auto-attach, never a second attach")
 	}
+}
+
+func TestFreezeKeepsInnerScrollContainersAndWakeRestoresThem(t *testing.T) {
+	g := newMgr(t)
+	ws := g.workspace(t, "W")
+	tab := g.tab(t, ws.ID, "https://a.example/")
+	f := g.chromium(ws.ID)
+	f.mu.Lock()
+	f.innerScrolls = []map[string]any{{"p": []int{1, 0}, "x": 0, "y": 120}}
+	f.mu.Unlock()
+	if _, err := g.Freeze(context.Background(), tab.ID); err != nil {
+		t.Fatal(err)
+	}
+	page := g.snaps.page(tab.ID)
+	if len(page.Inner) != 1 || page.Inner[0].Y != 120 || len(page.Inner[0].Path) != 2 || page.ScrollY != 200 {
+		t.Fatalf("stored page %+v", page)
+	}
+	if _, err := g.Wake(context.Background(), tab.ID); err != nil {
+		t.Fatal(err)
+	}
+	f = g.chromium(ws.ID)
+	eventually(t, "inner scroll restored", func() bool {
+		for _, c := range f.called("Runtime.evaluate") {
+			if strings.Contains(string(c.Params), `\"p\":[1,0]`) && strings.Contains(string(c.Params), "scrollTop") {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 func TestTabStateFollowsThePage(t *testing.T) {
@@ -712,7 +744,7 @@ func TestMovedTabClosesItsPageInTheOldWorkspace(t *testing.T) {
 func TestNewManagerRejectsUnreadableMemory(t *testing.T) {
 	g := newMgr(t)
 	_, err := NewManager(ManagerConfig{Store: g.store, Processes: g.procs, Memory: CgroupMemory(filepath.Join(g.dir, "missing")), Sink: g.sink,
-		DownloadsDir: g.dir, SnapshotDir: g.dir})
+		DownloadsDir: g.dir, SnapshotDir: g.dir, FaviconDir: g.dir})
 	if err == nil {
 		t.Fatal("a browsers cgroup that cannot be read must stop startup")
 	}

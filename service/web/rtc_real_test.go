@@ -57,7 +57,7 @@ func TestRealRTCClickToPhoton(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, err := NewManager(ManagerConfig{Store: store, Processes: sup, Memory: bigMemory{}, Sink: sink,
-		DownloadsDir: filepath.Join(dir, "dl"), SnapshotDir: filepath.Join(dir, "snap"), ResolveFile: func(p string) (string, error) { return p, nil },
+		DownloadsDir: filepath.Join(dir, "dl"), SnapshotDir: filepath.Join(dir, "snap"), FaviconDir: filepath.Join(dir, "fav"), ResolveFile: func(p string) (string, error) { return p, nil },
 		Encoder: encoder, RTC: tr})
 	if err != nil {
 		t.Fatal(err)

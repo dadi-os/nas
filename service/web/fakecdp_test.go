@@ -47,6 +47,18 @@ type fakeChromium struct {
 	// frameJPEG, when set, is what a started screencast sends first and what a screenshot returns.
 	frameJPEG []byte
 	nextFrame int
+	// iconBytes is what Network.loadNetworkResource serves by URL; iconStatus overrides the HTTP
+	// status of a URL, and iconNetErrors fails that many loads with a network error first.
+	iconBytes     map[string][]byte
+	iconStatus    map[string]int
+	iconNetErrors int
+	iconLoads     []string
+	// declaredIcon is the icon the page's link element names; the zero value is the default.
+	// innerScrolls is what the page's scrolled containers read as.
+	innerScrolls   []map[string]any
+	declaredIcon   string
+	noDeclaredIcon bool
+	iconStreams    map[string][]byte
 	// children are the sessions of frames in other processes that answer any command.
 	children map[string]bool
 }
@@ -69,7 +81,8 @@ type fakeCall struct {
 
 func newFakeChromium(t *testing.T) *fakeChromium {
 	f := &fakeChromium{t: t, targets: map[string]*fakeTarget{}, beforeUnload: map[string]bool{},
-		failMethods: map[string]bool{}, dialog: map[string]string{}, closing: map[string]bool{}}
+		failMethods: map[string]bool{}, iconBytes: map[string][]byte{"https://icons.example/favicon.ico": tinyPNG},
+		iconStatus: map[string]int{}, iconStreams: map[string][]byte{}, dialog: map[string]string{}, closing: map[string]bool{}}
 	mux := http.NewServeMux()
 	up := websocket.Upgrader{}
 	mux.HandleFunc("/json/version", func(w http.ResponseWriter, r *http.Request) {
@@ -410,13 +423,37 @@ func (f *fakeChromium) handle(msg cdpMessage) {
 		switch {
 		case strings.Contains(expr, "scrollX"):
 			f.reply(msg.ID, msg.SessionID, map[string]any{"result": map[string]any{"value": []float64{10, 200}}}, "")
+		case strings.Contains(expr, "createTreeWalker"):
+			f.mu.Lock()
+			inner := append([]map[string]any{}, f.innerScrolls...)
+			f.mu.Unlock()
+			f.reply(msg.ID, msg.SessionID, map[string]any{"result": map[string]any{"value": inner}}, "")
 		case strings.Contains(expr, "link[rel"):
 			url, title := f.page(tg)
-			raw, _ := json.Marshal(map[string]string{"url": url, "title": title, "icon": "https://icons.example/favicon.ico"})
+			f.mu.Lock()
+			icon := "https://icons.example/favicon.ico"
+			if f.declaredIcon != "" {
+				icon = f.declaredIcon
+			}
+			if f.noDeclaredIcon {
+				icon = ""
+			}
+			f.mu.Unlock()
+			raw, _ := json.Marshal(map[string]string{"url": url, "title": title, "icon": icon})
 			f.reply(msg.ID, msg.SessionID, map[string]any{"result": map[string]any{"value": string(raw)}}, "")
 		default:
 			f.reply(msg.ID, msg.SessionID, map[string]any{"result": map[string]any{}}, "")
 		}
+	case "Page.getFrameTree":
+		f.reply(msg.ID, msg.SessionID, map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "frame-" + tg.id}}}, "")
+	case "Network.loadNetworkResource":
+		f.loadResource(msg, str("url"))
+	case "IO.read":
+		f.mu.Lock()
+		data := f.iconStreams[str("handle")]
+		delete(f.iconStreams, str("handle"))
+		f.mu.Unlock()
+		f.reply(msg.ID, msg.SessionID, map[string]any{"data": base64.StdEncoding.EncodeToString(data), "base64Encoded": true, "eof": true}, "")
 	case "Page.close":
 		f.reply(msg.ID, msg.SessionID, map[string]any{}, "")
 		_ = tg
@@ -571,4 +608,32 @@ func (m *fakeMemory) Read() (MemoryUsage, error) {
 		}
 	}
 	return MemoryUsage{Current: cur, Limit: m.limit, Unlimited: m.limit == 0}, nil
+}
+
+// tinyPNG is a valid 1x1 png.
+var tinyPNG, _ = base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+
+func (f *fakeChromium) loadResource(msg cdpMessage, url string) {
+	f.mu.Lock()
+	f.iconLoads = append(f.iconLoads, url)
+	res := map[string]any{"success": true, "httpStatusCode": 200, "stream": "stream-" + fmt.Sprint(len(f.iconLoads))}
+	switch data, found := f.iconBytes[url]; {
+	case f.iconNetErrors > 0:
+		f.iconNetErrors--
+		res = map[string]any{"success": false, "netErrorName": "net::ERR_CONNECTION_RESET"}
+	case f.iconStatus[url] != 0:
+		res = map[string]any{"success": false, "httpStatusCode": f.iconStatus[url]}
+	case !found:
+		res = map[string]any{"success": false, "httpStatusCode": 404}
+	default:
+		f.iconStreams[res["stream"].(string)] = data
+	}
+	f.mu.Unlock()
+	f.reply(msg.ID, msg.SessionID, map[string]any{"resource": res}, "")
+}
+
+func (f *fakeChromium) loads() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string{}, f.iconLoads...)
 }

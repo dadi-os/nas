@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"slices"
 	"sort"
 	"strings"
@@ -41,7 +42,9 @@ type ManagerConfig struct {
 	DownloadsDir string
 	// SnapshotDir holds the snapshots of frozen tabs.
 	SnapshotDir string
-	Now         func() time.Time
+	// FaviconDir holds the cached favicons of tabs.
+	FaviconDir string
+	Now        func() time.Time
 	// FFmpeg is the ffmpeg binary streams use; empty means ffmpeg on the PATH. Encoder is the
 	// one SelectEncoder chose at start; the zero Encoder means none opened and streams answer
 	// encoder_unavailable.
@@ -101,14 +104,23 @@ type Manager struct {
 	viewers map[string]int
 	crashed map[string]bool
 	rtc     rtcState
+	// icons caches favicons; iconSources is the icon address each live tab was last asked to
+	// fetch, under mu.
+	icons       *iconCache
+	iconSources map[string]string
+	iconResolve func(ctx context.Context, host string) ([]net.IP, error)
+	iconBackoff []time.Duration
+	imuIcons    sync.Mutex
+	iconCalls   map[string]*iconCall
+	iconFailed  map[string]time.Time
 	streamState
 }
 
 // NewManager returns a Manager and installs itself as the store's workspace stopper. It reads
 // the memory slice once, so a misconfigured cgroup stops Nas at start.
 func NewManager(c ManagerConfig) (*Manager, error) {
-	if c.Store == nil || c.Processes == nil || c.Memory == nil || c.Sink == nil || c.DownloadsDir == "" || c.SnapshotDir == "" || c.ResolveFile == nil {
-		return nil, errors.New("web manager needs a store, processes, a memory reader, a sink, a downloads directory, a snapshot directory and a file resolver")
+	if c.Store == nil || c.Processes == nil || c.Memory == nil || c.Sink == nil || c.DownloadsDir == "" || c.SnapshotDir == "" || c.FaviconDir == "" || c.ResolveFile == nil {
+		return nil, errors.New("web manager needs a store, processes, a memory reader, a sink, a downloads directory, a snapshot and a favicon directory and a file resolver")
 	}
 	if _, err := c.Memory.Read(); err != nil {
 		return nil, fmt.Errorf("browser memory: %w", err)
@@ -120,7 +132,12 @@ func NewManager(c ManagerConfig) (*Manager, error) {
 	m := &Manager{store: c.Store, procs: c.Processes, mem: c.Memory, sink: c.Sink, dl: c.DownloadsDir,
 		snaps: snapshotStore{dir: c.SnapshotDir}, now: now,
 		hubs: map[string]*Hub{}, live: map[string]*liveTab{}, target: map[string]string{}, locks: map[string]*sync.Mutex{},
-		opening: map[string]int{}, prompts: map[string][]promptRec{}, viewers: map[string]int{}, crashed: map[string]bool{}}
+		opening: map[string]int{}, prompts: map[string][]promptRec{}, viewers: map[string]int{}, crashed: map[string]bool{},
+		icons: &iconCache{dir: c.FaviconDir, max: iconCacheBytes}, iconSources: map[string]string{},
+		iconResolve: func(ctx context.Context, host string) ([]net.IP, error) {
+			return net.DefaultResolver.LookupIP(ctx, "ip", host)
+		},
+		iconBackoff: []time.Duration{time.Second, 4 * time.Second}, iconCalls: map[string]*iconCall{}, iconFailed: map[string]time.Time{}}
 	m.initStreams(c)
 	m.rtc = rtcState{transport: c.RTC, sessions: map[string]*rtcSession{}, perTab: map[string]int{}}
 	c.Store.SetWorkspaceStopper(m.removeWorkspace)
@@ -184,6 +201,7 @@ func (m *Manager) register(lt *liveTab) {
 func (m *Manager) unregister(lt *liveTab, reason error) {
 	m.mu.Lock()
 	delete(m.live, lt.id)
+	delete(m.iconSources, lt.id)
 	delete(m.target, targetKey(lt.workspace, lt.target))
 	m.mu.Unlock()
 	m.closeStream(lt.id, reason)
@@ -197,6 +215,7 @@ func (m *Manager) takeLive(ws string, reason error) []*liveTab {
 		if lt.workspace == ws {
 			out = append(out, lt)
 			delete(m.live, id)
+			delete(m.iconSources, id)
 			delete(m.target, targetKey(ws, lt.target))
 		}
 	}
@@ -496,15 +515,17 @@ func (m *Manager) wake(ctx context.Context, id string) (_ Tab, err error) {
 	if err != nil {
 		return Tab{}, profileUnavailable("open tab %s: %v", id, err)
 	}
-	m.register(&liveTab{id: id, workspace: ws, target: target, blankOK: tab.URL == "about:blank"})
-	if scroll := m.snaps.page(id); scroll != (frozenPage{}) {
+	lt := &liveTab{id: id, workspace: ws, target: target, blankOK: tab.URL == "about:blank"}
+	m.register(lt)
+	if scroll := m.snaps.page(id); !scroll.zero() {
 		m.restoreScroll(h, target, scroll)
 	}
 	s, _ := h.State(target)
-	u := m.stateUpdate(&liveTab{blankOK: tab.URL == "about:blank"}, s)
+	u := m.stateUpdate(lt, s)
 	u.State = to(TabLive)
 	u.Activity = true
 	m.setState(id, u)
+	m.noteIcon(lt, h, s)
 	out, err := m.store.Tab(id)
 	return out.Tab, err
 }
@@ -513,6 +534,12 @@ func (m *Manager) wake(ctx context.Context, id string) (_ Tab, err error) {
 // registered and after each load of the page's main frame until the page is past its blank
 // start, so a load that finished before the registration is not missed.
 func (m *Manager) restoreScroll(h *Hub, target string, p frozenPage) {
+	innerJSON, err := json.Marshal(append([]innerScroll{}, p.Inner...))
+	if err != nil {
+		slog.Warn("restore scroll skipped", "code", CodeInternal, "target", target, "err", err)
+		return
+	}
+	inner := string(innerJSON)
 	var done atomic.Bool
 	var cancel func()
 	var armed sync.WaitGroup
@@ -523,7 +550,7 @@ func (m *Manager) restoreScroll(h *Hub, target string, p frozenPage) {
 		}
 		ctx, stop := context.WithTimeout(context.Background(), commandTimeout)
 		defer stop()
-		expr := fmt.Sprintf("(()=>{if(location.href==='about:blank')return false;window.scrollTo(%v,%v);return true})()", p.ScrollX, p.ScrollY)
+		expr := fmt.Sprintf("(()=>{if(location.href==='about:blank')return false;window.scrollTo(%v,%v);for(const s of %s){let n=document.documentElement;for(const i of s.p)n=n&&n.children[i];if(n){n.scrollLeft=s.x;n.scrollTop=s.y}}return true})()", p.ScrollX, p.ScrollY, inner)
 		var out struct {
 			Result struct {
 				Value bool `json:"value"`
@@ -534,7 +561,7 @@ func (m *Manager) restoreScroll(h *Hub, target string, p frozenPage) {
 			cancel()
 		}
 	}
-	cancel, err := h.Listen(target, func(method string, _ json.RawMessage) {
+	cancel, err = h.Listen(target, func(method string, _ json.RawMessage) {
 		if method == "Page.frameStoppedLoading" {
 			go attempt()
 		}
@@ -550,7 +577,7 @@ func (m *Manager) restoreScroll(h *Hub, target string, p frozenPage) {
 // stateUpdate turns a page state into a tab update. The blank page a tab opens on and
 // Chromium's error pages never replace the tab's real URL and title.
 func (m *Manager) stateUpdate(lt *liveTab, s TargetState) TabUpdate {
-	u := TabUpdate{Loading: &s.Loading, CanBack: &s.CanBack, CanForward: &s.CanForward, FaviconURL: &s.FaviconURL}
+	u := TabUpdate{Loading: &s.Loading, CanBack: &s.CanBack, CanForward: &s.CanForward}
 	if s.URL != "" && !strings.HasPrefix(s.URL, "chrome-error:") && (s.URL != "about:blank" || lt.blankOK) {
 		u.URL, u.Title = &s.URL, &s.Title
 	}
@@ -812,8 +839,9 @@ func (m *Manager) freeze(ctx context.Context, id, reason string) (Tab, error) {
 	}
 	lt, h := m.liveOf(id)
 	if lt != nil && h == nil {
+		version := m.keepLastFrame(id)
 		m.unregister(lt, errStreamCrashed)
-		m.setState(id, TabUpdate{State: to(TabCrashed), Loading: to(false), CrashReason: to("process_exit")})
+		m.setState(id, TabUpdate{State: to(TabCrashed), Loading: to(false), CrashReason: to("process_exit"), SnapshotVersion: version})
 		lt = nil
 		d.State = TabCrashed
 	}
@@ -828,6 +856,7 @@ func (m *Manager) freeze(ctx context.Context, id, reason string) (Tab, error) {
 	version := d.SnapshotVersion
 	img, page, err := m.snapshotImage(ctx, id, h, lt.target)
 	if err == nil {
+		page.Inner = m.innerScrolls(ctx, h, lt.target)
 		err = m.snaps.write(id, img, page)
 	}
 	if err != nil {
@@ -874,6 +903,27 @@ func (m *Manager) capture(ctx context.Context, h *Hub, target string) ([]byte, f
 		page = frozenPage{ScrollX: scroll.Result.Value[0], ScrollY: scroll.Result.Value[1]}
 	}
 	return img, page, nil
+}
+
+// innerScrollScript lists the scrolled elements of the page, reading at most 20000 elements
+// and keeping at most 20 of them.
+const innerScrollScript = `(()=>{const out=[];const w=document.createTreeWalker(document.documentElement,NodeFilter.SHOW_ELEMENT);let seen=0;for(let n=w.nextNode();n&&seen++<20000&&out.length<20;n=w.nextNode()){if(n.scrollTop||n.scrollLeft){const p=[];for(let e=n;e&&e!==document.documentElement;e=e.parentElement)p.unshift(Array.prototype.indexOf.call(e.parentElement.children,e));out.push({p:p,x:n.scrollLeft,y:n.scrollTop})}}return out})()`
+
+// innerScrolls reads where the page's scrolled containers are. A page that cannot answer has
+// none recorded (logged), and the tab is frozen without them.
+func (m *Manager) innerScrolls(ctx context.Context, h *Hub, target string) []innerScroll {
+	ctx, cancel := context.WithTimeout(ctx, captureTimeout)
+	defer cancel()
+	var out struct {
+		Result struct {
+			Value []innerScroll `json:"value"`
+		} `json:"result"`
+	}
+	if err := h.Call(ctx, target, "Runtime.evaluate", map[string]any{"expression": innerScrollScript, "returnByValue": true}, &out); err != nil {
+		slog.Warn("read inner scroll failed", "code", LogSnapshotFailed, "target", target, "err", err)
+		return nil
+	}
+	return out.Result.Value
 }
 
 // Snapshot returns the picture of a frozen tab and its version.

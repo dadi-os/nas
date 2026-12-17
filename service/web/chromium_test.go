@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -56,7 +57,17 @@ func TestRealChromium(t *testing.T) {
 		t.Skip("SKIPPED: CHROMIUM_BIN is unset; the real-Chromium web test did not run")
 	}
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, `<!doctype html><title>page %s</title><body style="height:4000px"><link rel="icon" href="/fav.ico">hello`, r.URL.Path)
+		if r.URL.Path == "/fav.ico" {
+			if c, err := r.Cookie("sid"); err != nil || c.Value != "ok" {
+				http.Error(w, "the icon needs the session's cookie", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(tinyPNG)
+			return
+		}
+		http.SetCookie(w, &http.Cookie{Name: "sid", Value: "ok", Path: "/"})
+		fmt.Fprintf(w, `<!doctype html><title>page %s</title><body style="height:4000px"><link rel="icon" href="/fav.ico">hello<div id="box" style="height:100px;overflow:auto"><div style="height:1000px"></div></div>`, r.URL.Path)
 	}))
 	defer site.Close()
 
@@ -76,7 +87,7 @@ func TestRealChromium(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, err := NewManager(ManagerConfig{Store: store, Processes: sup, Memory: bigMemory{}, Sink: sink,
-		DownloadsDir: filepath.Join(dir, "dl"), SnapshotDir: filepath.Join(dir, "snap"), ResolveFile: func(p string) (string, error) { return p, nil }})
+		DownloadsDir: filepath.Join(dir, "dl"), SnapshotDir: filepath.Join(dir, "snap"), FaviconDir: filepath.Join(dir, "fav"), ResolveFile: func(p string) (string, error) { return p, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,6 +105,14 @@ func TestRealChromium(t *testing.T) {
 	}
 	ws, tab := created.Workspace.ID, created.Tab.ID
 	waitReal(t, "title", func() bool { d, _ := m.Tab(tab); return d.Title == "page /one" && !d.Loading && d.FaviconURL != "" })
+
+	icon, err := m.Favicon(tab, "")
+	if err != nil || !bytes.Equal(icon.Data, tinyPNG) || icon.ContentType != "image/png" {
+		t.Fatalf("favicon fetched with the tab's session cookie: %+v %v", icon, err)
+	}
+	if want := faviconPath(tab, iconKey(site.URL+"/fav.ico")); created.Tab.ID != tab || func() string { d, _ := m.Tab(tab); return d.FaviconURL }() != want {
+		t.Fatalf("favicon_url is not the box's relative path")
+	}
 
 	if ua := evalString(t, g, tab, "navigator.userAgent"); strings.Contains(ua, "Headless") {
 		t.Fatalf("user agent leaks headless: %s", ua)
@@ -114,7 +133,7 @@ func TestRealChromium(t *testing.T) {
 	}
 	waitReal(t, "back available", func() bool { d, _ := m.Tab(tab); return d.URL == site.URL+"/two" && d.CanBack && !d.Loading })
 
-	evalString(t, g, tab, "window.scrollTo(0,321)")
+	evalString(t, g, tab, "window.scrollTo(0,321); document.getElementById('box').scrollTop = 77")
 	evalString(t, g, tab, "window.open('/popup'); 1")
 	waitReal(t, "popup tab", func() bool { return len(store.Tree().Tabs) == 2 })
 	if p := store.Tree().Tabs[1]; p.OpenedBy != tab {
@@ -145,6 +164,9 @@ func TestRealChromium(t *testing.T) {
 		t.Fatalf("sign-ins live in the profile and must survive a stop: %q", v)
 	}
 	waitReal(t, "scroll restored", func() bool { return evalString(t, g, tab, "String(Math.round(window.scrollY))") == "321" })
+	waitReal(t, "inner scroll restored", func() bool {
+		return evalString(t, g, tab, "String(Math.round(document.getElementById('box').scrollTop))") == "77"
+	})
 
 	if err := exec.Command("pkill", "-9", "-f", "--", "--user-data-dir="+profiles+"/"+ws).Run(); err != nil {
 		t.Fatal(err)

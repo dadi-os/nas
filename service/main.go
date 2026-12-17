@@ -163,7 +163,7 @@ func main() {
 		os.Exit(1)
 	}
 	webManager, err := web.NewManager(web.ManagerConfig{Store: webStore, Processes: supervisor, Memory: web.CgroupMemory(browserCgroup), Sink: changes,
-		DownloadsDir: filepath.Join(host.homeDir, helpers.DownloadsDir), SnapshotDir: filepath.Join(webDir, "snapshots"), Now: time.Now,
+		DownloadsDir: filepath.Join(host.homeDir, helpers.DownloadsDir), SnapshotDir: filepath.Join(webDir, "snapshots"), FaviconDir: filepath.Join(webDir, "favicons"), Now: time.Now,
 		FFmpeg: "ffmpeg", Encoder: webEncoder, Driver: drive, ResolveFile: host.resolveUploadFile, RTC: rtc})
 	if err != nil {
 		slog.Error(err.Error(), "code", CodeConfigMissing)

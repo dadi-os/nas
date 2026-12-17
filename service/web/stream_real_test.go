@@ -102,7 +102,7 @@ func TestRealStreamAndInput(t *testing.T) {
 	var stagesMu sync.Mutex
 	var stages []StageTimings
 	m, err := NewManager(ManagerConfig{Store: store, Processes: sup, Memory: bigMemory{}, Sink: sink,
-		DownloadsDir: filepath.Join(dir, "dl"), SnapshotDir: filepath.Join(dir, "snap"), ResolveFile: func(p string) (string, error) { return p, nil },
+		DownloadsDir: filepath.Join(dir, "dl"), SnapshotDir: filepath.Join(dir, "snap"), FaviconDir: filepath.Join(dir, "fav"), ResolveFile: func(p string) (string, error) { return p, nil },
 		Encoder: encoder, Stages: func(s StageTimings) { stagesMu.Lock(); stages = append(stages, s); stagesMu.Unlock() }})
 	if err != nil {
 		t.Fatal(err)

@@ -6,11 +6,23 @@ import (
 	"path/filepath"
 )
 
-// frozenPage is what a frozen tab keeps besides its URL and title: where it was scrolled to.
+// frozenPage is what a frozen tab keeps besides its URL and title: where the page and its inner
+// scroll containers were scrolled to.
 type frozenPage struct {
-	ScrollX float64 `json:"scroll_x"`
-	ScrollY float64 `json:"scroll_y"`
+	ScrollX float64       `json:"scroll_x"`
+	ScrollY float64       `json:"scroll_y"`
+	Inner   []innerScroll `json:"inner,omitempty"`
 }
+
+// innerScroll is a scrolled element other than the page: Path is its child index at each level
+// from the document element down, so a page rebuilt the same way finds it again.
+type innerScroll struct {
+	Path []int   `json:"p"`
+	X    float64 `json:"x"`
+	Y    float64 `json:"y"`
+}
+
+func (p frozenPage) zero() bool { return p.ScrollX == 0 && p.ScrollY == 0 && len(p.Inner) == 0 }
 
 // snapshotStore keeps a frozen tab's last picture (<tab>.jpg) and scroll position (<tab>.json)
 // under dir.

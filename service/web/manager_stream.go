@@ -192,6 +192,37 @@ func (m *Manager) snapshotImage(ctx context.Context, id string, h *Hub, target s
 	return masked, page, nil
 }
 
+// keepLastFrame stores the last frame the tab's stream carried as its snapshot, so a tab that
+// crashes keeps showing its last picture. It returns the snapshot version to record, or nil
+// when the tab was not streamed (it then keeps the snapshot it had) or the frame could not be
+// stored (logged web_snapshot_failed).
+func (m *Manager) keepLastFrame(id string) *int {
+	s := m.streamOf(id)
+	if s == nil {
+		return nil
+	}
+	f := s.cap.Last()
+	if f == nil {
+		return nil
+	}
+	d, err := m.store.Tab(id)
+	if err != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), captureTimeout)
+	defer cancel()
+	img, err := m.masker.Mask(ctx, id, f.JPEG)
+	if err == nil {
+		err = m.snaps.write(id, img, frozenPage{ScrollX: f.ScrollX, ScrollY: f.ScrollY})
+	}
+	if err != nil {
+		slog.Warn("web snapshot failed", "code", LogSnapshotFailed, "tab", id, "err", err)
+		return nil
+	}
+	version := d.SnapshotVersion + 1
+	return &version
+}
+
 // LiveSnapshot is the picture of a live tab now, masked like a stored snapshot.
 func (m *Manager) LiveSnapshot(ctx context.Context, id string) ([]byte, error) {
 	h, target, err := m.requireLive(id)

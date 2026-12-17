@@ -80,7 +80,7 @@ func newTree(t *testing.T, bin string) *harness {
 		t.Fatal(err)
 	}
 	m, err := web.NewManager(web.ManagerConfig{Store: store, Processes: sup, Memory: unlimitedMemory{}, Sink: quietSink{},
-		DownloadsDir: downloads, SnapshotDir: filepath.Join(dir, "snapshots"), ResolveFile: func(p string) (string, error) { return p, nil }})
+		DownloadsDir: downloads, SnapshotDir: filepath.Join(dir, "snapshots"), FaviconDir: filepath.Join(dir, "favicons"), ResolveFile: func(p string) (string, error) { return p, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}

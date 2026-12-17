@@ -166,6 +166,29 @@ func Register(mux *http.ServeMux, m *Manager,
 		}
 		_, _ = w.Write(img)
 	})
+	mux.HandleFunc("GET /web/tabs/{id}/favicon", func(w http.ResponseWriter, r *http.Request) {
+		key := r.URL.Query().Get("v")
+		icon, err := m.Favicon(r.PathValue("id"), key)
+		if err != nil {
+			fail(w, r, err)
+			return
+		}
+		h := w.Header()
+		h.Set("Content-Type", icon.ContentType)
+		h.Set("ETag", icon.ETag)
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+		if key != "" {
+			h.Set("Cache-Control", "private, max-age=31536000, immutable")
+		} else {
+			h.Set("Cache-Control", "private, max-age=0, must-revalidate")
+		}
+		if r.Header.Get("If-None-Match") == icon.ETag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		_, _ = w.Write(icon.Data)
+	})
 	mux.HandleFunc("POST /web/tabs/{id}/input", func(w http.ResponseWriter, r *http.Request) {
 		var req InputRequest
 		if decode(w, r, &req) {

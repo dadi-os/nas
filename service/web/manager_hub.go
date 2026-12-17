@@ -11,6 +11,7 @@ import (
 func (m *Manager) targetUpdated(h *Hub, target string, s TargetState) {
 	if lt := m.lookup(h, target); lt != nil {
 		m.setState(lt.id, m.stateUpdate(lt, s))
+		m.noteIcon(lt, h, s)
 	}
 }
 
@@ -37,6 +38,7 @@ func (m *Manager) targetOpened(h *Hub, target, opener string, s TargetState) {
 	m.register(lt)
 	if cur, ok := h.State(target); ok {
 		m.setState(tab.ID, m.stateUpdate(lt, cur))
+		m.noteIcon(lt, h, cur)
 	}
 }
 
@@ -59,9 +61,10 @@ func (m *Manager) targetCrashed(h *Hub, target, reason string) {
 	if lt == nil {
 		return
 	}
+	version := m.keepLastFrame(lt.id)
 	m.unregister(lt, errStreamCrashed)
 	m.dropPrompts(lt.id, ClosedByFrozen)
-	m.setState(lt.id, TabUpdate{State: to(TabCrashed), Loading: to(false), CrashReason: &reason})
+	m.setState(lt.id, TabUpdate{State: to(TabCrashed), Loading: to(false), CrashReason: &reason, SnapshotVersion: version})
 	cctx, cancel := context.WithTimeout(context.Background(), forcedCloseMax)
 	defer cancel()
 	if err := h.CloseTarget(cctx, target); err != nil {
@@ -129,8 +132,26 @@ func (m *Manager) hubClosed(h *Hub) {
 		slog.Error("clean up crashed web profile failed", "code", CodeInternal, "workspace", ws, "err", err)
 	}
 	l.Unlock()
+	m.crashWorkspaceTabs(ws, "process_exit")
+}
+
+// crashWorkspaceTabs records every live tab of ws crashed, keeping the last frame each was
+// streaming as its snapshot.
+func (m *Manager) crashWorkspaceTabs(ws, reason string) {
+	m.mu.Lock()
+	var ids []string
+	for id, lt := range m.live {
+		if lt.workspace == ws {
+			ids = append(ids, id)
+		}
+	}
+	m.mu.Unlock()
+	versions := map[string]*int{}
+	for _, id := range ids {
+		versions[id] = m.keepLastFrame(id)
+	}
 	for _, lt := range m.takeLive(ws, errStreamCrashed) {
 		m.dropPrompts(lt.id, ClosedByFrozen)
-		m.setState(lt.id, TabUpdate{State: to(TabCrashed), Loading: to(false), CrashReason: to("process_exit")})
+		m.setState(lt.id, TabUpdate{State: to(TabCrashed), Loading: to(false), CrashReason: &reason, SnapshotVersion: versions[lt.id]})
 	}
 }

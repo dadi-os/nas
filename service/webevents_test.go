@@ -73,7 +73,7 @@ func TestWebEventsReachSubscribersAndReconcileOnRev(t *testing.T) {
 		}
 	}
 	manager, err := web.NewManager(web.ManagerConfig{Store: store, Processes: noProcesses{}, Memory: web.CgroupMemory(cgroup), Sink: bus,
-		DownloadsDir: dir, SnapshotDir: dir, ResolveFile: func(p string) (string, error) { return p, nil }})
+		DownloadsDir: dir, SnapshotDir: dir, FaviconDir: dir, ResolveFile: func(p string) (string, error) { return p, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}

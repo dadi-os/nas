@@ -32,6 +32,9 @@ type TargetState struct {
 	CanBack    bool
 	CanForward bool
 	FaviconURL string
+	// IconProbed is true once the page itself has been asked for its declared icon, so an empty
+	// FaviconURL means none is declared and not that nobody looked yet. A new load clears it.
+	IconProbed bool
 }
 
 // DialogEvent is a JavaScript dialog a page opened. Type is alert, confirm, prompt or
@@ -736,7 +739,12 @@ func (h *Hub) onPageEvent(t *hubTab, method string, raw json.RawMessage) {
 		}
 		if json.Unmarshal(raw, &p) == nil && p.FrameID == t.target {
 			loading := method == "Page.frameStartedLoading"
-			h.update(t, func(s *TargetState) { s.Loading = loading })
+			h.update(t, func(s *TargetState) {
+				s.Loading = loading
+				if loading {
+					s.IconProbed = false
+				}
+			})
 			if !loading {
 				h.requestRefresh(t)
 			}
@@ -1012,7 +1020,7 @@ func (h *Hub) refreshLoop(t *hubTab) {
 				s.CanBack, s.CanForward = hist.CurrentIndex > 0, hist.CurrentIndex < len(hist.Entries)-1
 			}
 			if iconErr == nil {
-				s.URL, s.Title, s.FaviconURL = page.URL, page.Title, page.Icon
+				s.URL, s.Title, s.FaviconURL, s.IconProbed = page.URL, page.Title, page.Icon, true
 			}
 		})
 	}
