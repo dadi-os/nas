@@ -26,7 +26,7 @@ type treeFile struct {
 func readTree(path string) (Tree, error) {
 	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return Tree{Groups: []Group{}, Workspaces: []Workspace{}, Tabs: []Tab{}}, nil
+		return Tree{Groups: []Group{}, Workspaces: []Workspace{}, Favorites: []string{}, Tabs: []Tab{}}, nil
 	}
 	if err != nil {
 		return Tree{}, fmt.Errorf("read %s: %w", path, err)
@@ -133,6 +133,12 @@ func validateTree(t Tree) error {
 		if err := validatePermissions(w.Permissions); err != nil {
 			return fmt.Errorf("workspace %s: %w", w.ID, err)
 		}
+		if _, err := cleanIcon(w.Icon); err != nil {
+			return fmt.Errorf("workspace %s: %w", w.ID, err)
+		}
+		if _, err := cleanColor(w.Color); err != nil {
+			return fmt.Errorf("workspace %s: %w", w.ID, err)
+		}
 		partition := "workspaces:"
 		if w.GroupID != nil {
 			if !groups[*w.GroupID] {
@@ -157,12 +163,34 @@ func validateTree(t Tree) error {
 		default:
 			return fmt.Errorf("tab %s has state %q", tab.ID, tab.State)
 		}
+		if tab.Where != "" && tab.Where != WhereBox {
+			return fmt.Errorf("tab %s has where %q", tab.ID, tab.Where)
+		}
+		if tab.Favorite && !tab.Pinned {
+			return fmt.Errorf("tab %s is a favorite but not pinned", tab.ID)
+		}
 		if tab.CreatedBy == "" {
 			return fmt.Errorf("tab %s has no created_by", tab.ID)
 		}
 		if err := place(fmt.Sprintf("tabs:%s:%t", tab.WorkspaceID, tab.Pinned), tab.Order); err != nil {
 			return err
 		}
+	}
+	listed := map[string]bool{}
+	for _, id := range t.Favorites {
+		if listed[id] {
+			return fmt.Errorf("favorite %q is listed twice", id)
+		}
+		listed[id] = true
+	}
+	for _, tab := range t.Tabs {
+		if tab.Favorite != listed[tab.ID] {
+			return fmt.Errorf("tab %s favorite flag and the favorites list disagree", tab.ID)
+		}
+		delete(listed, tab.ID)
+	}
+	for id := range listed {
+		return fmt.Errorf("favorite %q is not a tab", id)
 	}
 	return nil
 }

@@ -61,14 +61,14 @@ func TestAgentWorkspaceIsMadeOnFirstUseInTheAgentsGroupAndKeptByIdentity(t *test
 		t.Fatalf("a renamed group stays the group of new workspaces: %q %v %+v", c, err, h.store.Tree().Groups)
 	}
 
-	if err := h.store.DeleteWorkspace(a); err != nil {
+	if _, err := h.store.DeleteWorkspace(a); err != nil {
 		t.Fatal(err)
 	}
 	made, err := reopened.Workspace(ctx, "agent-a")
 	if err != nil || made == a {
 		t.Fatalf("a deleted workspace is made again: %q %v", made, err)
 	}
-	if err := h.store.DeleteGroup(group.ID); err != nil {
+	if _, err := h.store.DeleteGroup(group.ID); err != nil {
 		t.Fatal(err)
 	}
 	again, err := reopened.Workspace(ctx, "agent-b")

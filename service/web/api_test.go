@@ -90,10 +90,38 @@ func TestHandlersWalkTheContract(t *testing.T) {
 	if rec := a.call("PATCH", "/web/workspaces/"+created.Workspace.ID, `{"group_id":null,"name":"Maths"}`, &ws); rec.Code != 200 || ws.GroupID != nil || ws.Name != "Maths" {
 		t.Fatalf("patch workspace: %d %+v", rec.Code, ws)
 	}
-	for _, path := range []string{"/web/tabs/" + patched.Tab.ID, "/web/workspaces/" + created.Workspace.ID, "/web/groups/" + g.ID} {
-		if rec := a.call("DELETE", path, "", nil); rec.Code != 204 {
+	var fav TabPatched
+	if rec := a.call("PATCH", "/web/tabs/"+patched.Tab.ID, `{"favorite":true,"favorite_after":null}`, &fav); rec.Code != 200 || !fav.Tab.Favorite || !fav.Tab.Pinned {
+		t.Fatalf("favorite: %d %s", rec.Code, rec.Body.String())
+	}
+	a.call("GET", "/web/tree", "", &tree)
+	if len(tree.Favorites) != 1 || tree.Favorites[0] != patched.Tab.ID {
+		t.Fatalf("favorites %v", tree.Favorites)
+	}
+	if rec := a.call("DELETE", "/web/tabs/"+patched.Tab.ID, "", nil); rec.Code != 204 {
+		t.Fatalf("DELETE tab: %d %s", rec.Code, rec.Body.String())
+	}
+	for _, path := range []string{"/web/workspaces/" + created.Workspace.ID, "/web/groups/" + g.ID} {
+		var res DeleteResult
+		if rec := a.call("DELETE", path, "", &res); rec.Code != 200 || res.FavoritesRemoved != 0 {
 			t.Fatalf("DELETE %s: %d %s", path, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestHandlersReportFavoritesThatWentWithADelete(t *testing.T) {
+	a := newAPI(t)
+	var ws WorkspaceCreated
+	a.call("POST", "/web/workspaces", `{"name":"W","url":"https://a.example","icon":"flask","color":"teal"}`, &ws)
+	if ws.Workspace.Icon != "flask" || ws.Workspace.Color != "teal" {
+		t.Fatalf("%+v", ws.Workspace)
+	}
+	if rec := a.call("PATCH", "/web/tabs/"+ws.Tab.ID, `{"favorite":true}`, nil); rec.Code != 200 {
+		t.Fatalf("favorite: %d %s", rec.Code, rec.Body.String())
+	}
+	var res DeleteResult
+	if rec := a.call("DELETE", "/web/workspaces/"+ws.Workspace.ID, "", &res); rec.Code != 200 || res.FavoritesRemoved != 1 {
+		t.Fatalf("delete: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -128,6 +156,11 @@ func TestHandlerErrors(t *testing.T) {
 		{"GET", "/web/tabs/t-00000000", ``, 404, CodeNotFound},
 		{"PATCH", "/web/tabs/t-00000000", `{"pinned":true}`, 404, CodeNotFound},
 		{"PATCH", "/web/tabs/" + ws.Tab.ID, `{}`, 400, CodeInvalidRequest},
+		{"PATCH", "/web/tabs/" + ws.Tab.ID, `{"favorite":true,"pinned":false}`, 400, CodeInvalidRequest},
+		{"PATCH", "/web/tabs/" + ws.Tab.ID, `{"favorite_after":null}`, 400, CodeInvalidRequest},
+		{"POST", "/web/workspaces", `{"name":"x","color":"mauve"}`, 400, CodeInvalidRequest},
+		{"POST", "/web/workspaces", `{"name":"x","icon":"Not An Icon"}`, 400, CodeInvalidRequest},
+		{"PATCH", "/web/workspaces/" + ws.Workspace.ID, `{"icon":"abc def"}`, 400, CodeInvalidRequest},
 		{"DELETE", "/web/tabs/t-00000000", ``, 404, CodeNotFound},
 	}
 	rev := a.h.store.Tree().Rev

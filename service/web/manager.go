@@ -380,7 +380,7 @@ func (m *Manager) CreateWorkspace(ctx context.Context, req WorkspaceCreate) (Wor
 	}
 	tab, err := m.openNew(ctx, created.Tab.ID)
 	if err != nil {
-		if delErr := m.store.DeleteWorkspace(created.Workspace.ID); delErr != nil {
+		if _, delErr := m.store.DeleteWorkspace(created.Workspace.ID); delErr != nil {
 			slog.Error("delete workspace whose first tab failed to open failed", "code", CodeInternal, "workspace", created.Workspace.ID, "err", delErr)
 		}
 		return WorkspaceCreated{}, err

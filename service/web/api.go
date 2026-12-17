@@ -74,7 +74,8 @@ func Register(mux *http.ServeMux, m *Manager,
 		}
 	})
 	mux.HandleFunc("DELETE /web/groups/{id}", func(w http.ResponseWriter, r *http.Request) {
-		done(w, r, s.DeleteGroup(r.PathValue("id")))
+		favorites, err := s.DeleteGroup(r.PathValue("id"))
+		reply(w, r, http.StatusOK, DeleteResult{FavoritesRemoved: favorites}, err)
 	})
 	mux.HandleFunc("POST /web/workspaces", func(w http.ResponseWriter, r *http.Request) {
 		var req WorkspaceCreate
@@ -91,7 +92,8 @@ func Register(mux *http.ServeMux, m *Manager,
 		}
 	})
 	mux.HandleFunc("DELETE /web/workspaces/{id}", func(w http.ResponseWriter, r *http.Request) {
-		done(w, r, s.DeleteWorkspace(r.PathValue("id")))
+		favorites, err := s.DeleteWorkspace(r.PathValue("id"))
+		reply(w, r, http.StatusOK, DeleteResult{FavoritesRemoved: favorites}, err)
 	})
 	mux.HandleFunc("POST /web/workspaces/{id}/tabs", func(w http.ResponseWriter, r *http.Request) {
 		var req TabCreate

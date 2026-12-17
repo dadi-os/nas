@@ -292,7 +292,7 @@ func TestDeleteWorkspaceRemovesTabsAndProfile(t *testing.T) {
 	if err := os.WriteFile(cookies, []byte("secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.DeleteWorkspace(ws.ID); err != nil {
+	if _, err := h.DeleteWorkspace(ws.ID); err != nil {
 		t.Fatal(err)
 	}
 	if h.profileExists(ws.ID) || !h.profileExists(other.ID) {
@@ -302,7 +302,7 @@ func TestDeleteWorkspaceRemovesTabsAndProfile(t *testing.T) {
 	if len(tree.Workspaces) != 1 || len(tree.Tabs) != 1 || tree.Tabs[0].WorkspaceID != other.ID {
 		t.Fatalf("tree %+v", tree)
 	}
-	wantCode(t, h.DeleteWorkspace(ws.ID), 404, CodeNotFound)
+	wantCode(t, deleteErr(h.DeleteWorkspace(ws.ID)), 404, CodeNotFound)
 }
 
 func TestDeleteGroupDeletesEveryWorkspaceInIt(t *testing.T) {
@@ -313,7 +313,7 @@ func TestDeleteGroupDeletesEveryWorkspaceInIt(t *testing.T) {
 	keep := h.workspace(t, "keep", &other.ID)
 	h.tab(t, a.ID, "https://a.example")
 	h.tab(t, keep.ID, "https://k.example")
-	if err := h.DeleteGroup(g.ID); err != nil {
+	if _, err := h.DeleteGroup(g.ID); err != nil {
 		t.Fatal(err)
 	}
 	if h.profileExists(a.ID) || h.profileExists(b.ID) || !h.profileExists(keep.ID) {
@@ -338,7 +338,7 @@ func TestDeleteStopsWhenAProfileCannotBeRemoved(t *testing.T) {
 	rev := s.Tree().Rev
 	profiles.failRemove = true
 	s.profiles = profiles
-	wantCode(t, s.DeleteWorkspace(created.Workspace.ID), 500, CodeInternal)
+	wantCode(t, deleteErr(s.DeleteWorkspace(created.Workspace.ID)), 500, CodeInternal)
 	tree := s.Tree()
 	if tree.Rev != rev || len(tree.Workspaces) != 1 || len(tree.Tabs) != 1 {
 		t.Fatalf("a failed delete must change nothing: %+v", tree)
@@ -596,3 +596,5 @@ func TestUpdateTabValidates(t *testing.T) {
 	wantCode(t, h.UpdateTab("t-00000000", TabUpdate{State: &bad}), 400, CodeInvalidRequest)
 	wantCode(t, h.UpdateTab("t-00000000", TabUpdate{}), 404, CodeNotFound)
 }
+
+func deleteErr(_ int, err error) error { return err }
