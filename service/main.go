@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/dadi-os/nas/service/helpers"
-	"github.com/dadi-os/nas/service/helpers/browser"
 	"github.com/dadi-os/nas/service/helpers/sites"
 	"github.com/dadi-os/nas/service/helpers/terminal"
 	"github.com/dadi-os/nas/service/web"
@@ -136,65 +135,35 @@ func main() {
 		os.Exit(1)
 	}
 	drive := &tabDriver{bus: changes}
+	stopWeb := make(chan struct{})
 	webDir := filepath.Join(state.dir, "web")
-	webProfiles := filepath.Join(webDir, "profiles")
-	webStore, err := web.Open(web.Options{Dir: webDir, Profiles: web.NewDirProfiles(webProfiles), Sink: changes, Now: time.Now})
-	if err != nil {
-		slog.Error(err.Error(), "code", CodeInternal)
-		os.Exit(1)
+	webGate := web.NewGate(writeError)
+	webUp, webErr := startWeb(webDir, browserCgroup, host, changes, drive, webGate, rtcPort, rtcInterfaces, stopWeb)
+	kits := []helpers.Kit{terminalKit}
+	if webErr != nil {
+		slog.Error("browser unavailable; every other Nas function keeps running", "code", web.CodeWebUnavailable, "err", webErr)
+		webGate.Fail(webErr)
+	} else {
+		kits = append(kits, webUp.kit(host, chaaviURL, siteProfiles))
 	}
-	webProcs := web.ProcessConfig{Bin: chromiumBin(), WebDir: webDir, Appliance: host.runtime == "podman", NoSandbox: host.runtime == "compose"}
-	if host.switchUser {
-		webProcs.RunAs = &web.RunAs{User: dadiUsername, UID: host.dadiUID, GID: host.dadiGID}
-	}
-	supervisor, err := web.NewSupervisor(webProcs)
-	if err != nil {
-		slog.Error(err.Error(), "code", CodeInternal)
-		os.Exit(1)
-	}
-	supervisor.KillLeftovers(webProfiles)
-	webEncoder, err := web.SelectEncoder(context.Background(), web.Encoders, web.FFmpegProbe("ffmpeg"))
-	if err != nil {
-		slog.Error("web streams unavailable", "code", web.CodeEncoderUnavailable, "err", err)
-	}
-	rtc, err := web.NewRTCTransport(web.RTCConfig{UDPPort: rtcPort, Interfaces: rtcInterfaces})
-	if err != nil {
-		slog.Error(err.Error(), "code", CodeConfigMissing)
-		os.Exit(1)
-	}
-	webManager, err := web.NewManager(web.ManagerConfig{Store: webStore, Processes: supervisor, Memory: web.CgroupMemory(browserCgroup), Sink: changes,
-		DownloadsDir: filepath.Join(host.homeDir, helpers.DownloadsDir), SnapshotDir: filepath.Join(webDir, "snapshots"), FaviconDir: filepath.Join(webDir, "favicons"), Now: time.Now,
-		FFmpeg: "ffmpeg", Encoder: webEncoder, Driver: drive, ResolveFile: host.resolveUploadFile, RTC: rtc})
-	if err != nil {
-		slog.Error(err.Error(), "code", CodeConfigMissing)
-		os.Exit(1)
-	}
-	agents := browser.NewAgents(webManager, filepath.Join(webDir, "agents.json"))
-	if err := browser.MigrateLegacyProfiles(context.Background(), agents, web.NewDirProfiles(webProfiles), host.browsersDir, webDir); err != nil {
-		slog.Error("legacy browser folders not moved into workspaces; the next start tries again", "code", CodeInternal, "err", err)
-	}
-	browserKit := browser.New(webManager, agents, host.asDadi, chaaviURL, host.homeDir, siteProfiles)
-	runner, err := helpers.NewRunner(filepath.Join(state.dir, "helpers"), dwarURL, helpers.Workspace{Home: host.homeDir, AsDadi: host.asDadi}, []helpers.Kit{terminalKit, browserKit}, changes.publishReport)
+	runner, err := helpers.NewRunner(filepath.Join(state.dir, "helpers"), dwarURL, helpers.Workspace{Home: host.homeDir, AsDadi: host.asDadi}, kits, changes.publishReport)
 	if err != nil {
 		slog.Error(err.Error(), "code", CodeInternal)
 		os.Exit(1)
 	}
 	drive.runner = runner
 	go runner.RunSweeper(make(chan struct{}))
-	go webManager.RunSweeper(make(chan struct{}), time.Minute)
-	go webManager.RunGovernor(make(chan struct{}))
 	go func() {
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 		<-sig
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		webManager.Shutdown(ctx)
-		_ = rtc.Close()
-		_ = webStore.Close()
+		close(stopWeb)
+		webUp.shutdown(ctx)
 		os.Exit(0)
 	}()
-	web.Register(mux, webManager, writeError, writeJSON)
+	mux.Handle("/web/", webGate)
 	mux.HandleFunc("GET /events", changes.handleEvents)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})

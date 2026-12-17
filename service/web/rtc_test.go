@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -394,9 +395,42 @@ func TestRTCIsRefusedWithoutATransport(t *testing.T) {
 	g, tab, _, _ := liveFake(t)
 	_, err := g.OfferRTC(context.Background(), tab.ID, RTCOfferRequest{SDP: "v=0\r\ns=-\r\nt=0 0\r\n"})
 	var e Error
-	if !errors.As(err, &e) || e.Code != CodeRTCFailed {
+	if !errors.As(err, &e) || e.Code != CodeWebUnavailable || e.Status != 503 {
 		t.Fatalf("%v", err)
 	}
+}
+
+func TestRTCBindFailureLeavesTheBrowserUpAndIsRetried(t *testing.T) {
+	logs := captureLogs(t)
+	g, tab, _, _ := liveFake(t)
+	var mu sync.Mutex
+	attempts, fail := 0, true
+	g.rtc.bind = func(RTCConfig) (*RTCTransport, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		attempts++
+		if fail {
+			return nil, errors.New("interface tailscale0 has no IPv4 address")
+		}
+		return &RTCTransport{keep: map[string]bool{}}, nil
+	}
+	g.rtc.backoff = time.Millisecond
+	stop := make(chan struct{})
+	defer close(stop)
+	g.StartRTC(RTCConfig{UDPPort: 1, Interfaces: []string{"x"}}, stop)
+	_, err := g.OfferRTC(context.Background(), tab.ID, RTCOfferRequest{SDP: "v=0\r\n"})
+	var e Error
+	if !errors.As(err, &e) || e.Code != CodeWebUnavailable || !strings.Contains(e.Message, "no IPv4 address") {
+		t.Fatalf("the cause must be named: %v", err)
+	}
+	if !strings.Contains(logs.String(), "code=web_rtc_unavailable") {
+		t.Fatal("a failed bind is logged loudly")
+	}
+	eventually(t, "retried", func() bool { mu.Lock(); defer mu.Unlock(); return attempts >= 3 })
+	mu.Lock()
+	fail = false
+	mu.Unlock()
+	eventually(t, "bound", func() bool { tr, _ := g.rtcTransport(); return tr != nil })
 }
 
 func TestRTCTransportValidatesItsConfig(t *testing.T) {

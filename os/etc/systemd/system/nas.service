@@ -1,8 +1,8 @@
 [Unit]
 Description=Nas control plane
-After=network-online.target tailscaled.service dadi-browsers.slice dadi-terminals.slice dadi-seed.service dadi-home.service headscale.service loki.service bootstrap.service
+After=network-online.target tailscaled.service dadi-tailscale.service dadi-browsers.slice dadi-terminals.slice dadi-seed.service dadi-home.service headscale.service loki.service bootstrap.service
 Requires=dadi-seed.service dadi-home.service dadi-browsers.slice dadi-terminals.slice
-Wants=network-online.target tailscaled.service headscale.service loki.service bootstrap.service
+Wants=network-online.target tailscaled.service dadi-tailscale.service headscale.service loki.service bootstrap.service
 
 [Service]
 Type=simple

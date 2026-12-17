@@ -109,9 +109,13 @@ func (t *RTCTransport) settings() webrtc.SettingEngine {
 // rtcState is the manager's WebRTC state.
 type rtcState struct {
 	transport *RTCTransport
-	mu        sync.Mutex
-	sessions  map[string]*rtcSession
-	perTab    map[string]int
+	// cause says why transport is nil, when it is; both are under mu.
+	cause    string
+	bind     func(RTCConfig) (*RTCTransport, error)
+	backoff  time.Duration
+	mu       sync.Mutex
+	sessions map[string]*rtcSession
+	perTab   map[string]int
 }
 
 func newSessionID() (string, error) {
@@ -149,8 +153,9 @@ func rtcLimits(req RTCOfferRequest) (StreamParams, error) {
 // stream. The session streams from the tab's encoder like GET .../stream, over RTP or the video
 // channel as the offer's path says, and takes input on its data channels.
 func (m *Manager) OfferRTC(ctx context.Context, tab string, req RTCOfferRequest) (RTCOfferResponse, error) {
-	if m.rtc.transport == nil {
-		return RTCOfferResponse{}, rtcFailed("WebRTC is not configured on this Nas")
+	transport, cause := m.rtcTransport()
+	if transport == nil {
+		return RTCOfferResponse{}, Error{503, CodeWebUnavailable, "WebRTC is unavailable: " + cause}
 	}
 	path := req.Path
 	switch path {
@@ -273,6 +278,7 @@ func (m *Manager) noteSessionStages(t StageTimings) {
 // newSession negotiates a peer connection for the offer and returns the session, not yet
 // running, and the answer.
 func (m *Manager) newSession(ctx context.Context, tab, path, offer string, ceil StreamParams, v *StreamViewer, release func()) (*rtcSession, RTCOfferResponse, error) {
+	transport, _ := m.rtcTransport()
 	id, err := newSessionID()
 	if err != nil {
 		return nil, RTCOfferResponse{}, internal("session id: %v", err)
@@ -319,7 +325,7 @@ func (m *Manager) newSession(ctx context.Context, tab, path, offer string, ceil 
 	if err := webrtc.RegisterDefaultInterceptors(me, ir); err != nil {
 		return fail("interceptors: %v", err)
 	}
-	api := webrtc.NewAPI(webrtc.WithSettingEngine(m.rtc.transport.settings()), webrtc.WithMediaEngine(me), webrtc.WithInterceptorRegistry(ir))
+	api := webrtc.NewAPI(webrtc.WithSettingEngine(transport.settings()), webrtc.WithMediaEngine(me), webrtc.WithInterceptorRegistry(ir))
 	if s.pc, err = api.NewPeerConnection(webrtc.Configuration{}); err != nil {
 		return fail("peer connection: %v", err)
 	}
@@ -361,7 +367,7 @@ func (m *Manager) newSession(ctx context.Context, tab, path, offer string, ceil 
 		}
 	}
 	if len(cands) == 0 {
-		return fail("no candidate on %d interfaces", len(m.rtc.transport.keep))
+		return fail("no candidate on %d interfaces", len(transport.keep))
 	}
 	m.rtc.mu.Lock()
 	m.rtc.sessions[id] = s
@@ -370,4 +376,79 @@ func (m *Manager) newSession(ctx context.Context, tab, path, offer string, ceil 
 		"kbps", ceil.Kbps, "fps", ceil.FPS, "width", ceil.Width)
 	return s, RTCOfferResponse{Session: id, Path: path, SDP: local.SDP, ICE: ICE{Candidates: cands}, DataChannels: channels,
 		Limits: RTCLimits{KbpsMax: ceil.Kbps, FpsMax: ceil.FPS, WidthMax: ceil.Width}}, nil
+}
+
+// rtcTransport is the transport sessions use, or nil with the reason there is none.
+func (m *Manager) rtcTransport() (*RTCTransport, string) {
+	m.rtc.mu.Lock()
+	defer m.rtc.mu.Unlock()
+	if m.rtc.transport == nil && m.rtc.cause == "" {
+		return nil, "WebRTC is not configured on this Nas"
+	}
+	return m.rtc.transport, m.rtc.cause
+}
+
+// Log codes of the WebRTC transport coming up.
+const (
+	LogRTCUnavailable = "web_rtc_unavailable"
+	LogRTCStarted     = "web_rtc_started"
+)
+
+const (
+	rtcRetryFirst = 5 * time.Second
+	rtcRetryMax   = 5 * time.Minute
+)
+
+// StartRTC binds the WebRTC transport. A failure to bind (the interface has no address yet, the
+// port is taken) does not stop the browser: it is logged web_rtc_unavailable, offers answer
+// web_unavailable with the cause, and the bind is retried in the background with a doubling
+// delay up to five minutes until it works or stop closes.
+func (m *Manager) StartRTC(c RTCConfig, stop <-chan struct{}) {
+	bind := m.rtc.bind
+	if bind == nil {
+		bind = NewRTCTransport
+	}
+	t, err := bind(c)
+	if err == nil {
+		m.setRTC(t, "")
+		slog.Info("web rtc started", "code", LogRTCStarted)
+		return
+	}
+	delay := m.rtc.backoff
+	if delay == 0 {
+		delay = rtcRetryFirst
+	}
+	m.setRTC(nil, err.Error())
+	slog.Error("web rtc unavailable; retrying", "code", LogRTCUnavailable, "err", err, "retry_in", delay.String())
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(delay):
+			}
+			t, err := bind(c)
+			if err == nil {
+				m.setRTC(t, "")
+				slog.Info("web rtc started", "code", LogRTCStarted)
+				return
+			}
+			delay = min(delay*2, rtcRetryMax)
+			m.setRTC(nil, err.Error())
+			slog.Error("web rtc unavailable; retrying", "code", LogRTCUnavailable, "err", err, "retry_in", delay.String())
+		}
+	}()
+}
+
+func (m *Manager) setRTC(t *RTCTransport, cause string) {
+	m.rtc.mu.Lock()
+	defer m.rtc.mu.Unlock()
+	m.rtc.transport, m.rtc.cause = t, cause
+}
+
+// CloseTransport releases the WebRTC port, if one is bound.
+func (m *Manager) CloseTransport() {
+	if t, _ := m.rtcTransport(); t != nil {
+		_ = t.Close()
+	}
 }
