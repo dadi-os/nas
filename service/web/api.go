@@ -185,6 +185,20 @@ func Register(mux *http.ServeMux, m *Manager,
 		}
 		serveStream(w, r, m, r.PathValue("id"), p, fail)
 	})
+	mux.HandleFunc("POST /web/tabs/{id}/rtc/offer", func(w http.ResponseWriter, r *http.Request) {
+		var req RTCOfferRequest
+		if decode(w, r, &req) {
+			answer, err := m.OfferRTC(r.Context(), r.PathValue("id"), req)
+			reply(w, r, http.StatusOK, answer, err)
+		}
+	})
+	mux.HandleFunc("GET /web/tabs/{id}/rtc/{session}", func(w http.ResponseWriter, r *http.Request) {
+		stats, err := m.RTCStats(r.PathValue("id"), r.PathValue("session"))
+		reply(w, r, http.StatusOK, stats, err)
+	})
+	mux.HandleFunc("DELETE /web/tabs/{id}/rtc/{session}", func(w http.ResponseWriter, r *http.Request) {
+		done(w, r, m.CloseRTC(r.PathValue("id"), r.PathValue("session")))
+	})
 	mux.HandleFunc("POST /web/tabs/{id}/prompts/{pid}", func(w http.ResponseWriter, r *http.Request) {
 		var req PromptAnswer
 		if decode(w, r, &req) {

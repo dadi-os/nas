@@ -580,3 +580,16 @@ func TestSnapshotsPassThroughTheMaskerAndAFailedMaskStoresNothing(t *testing.T) 
 		t.Fatalf("%v", err)
 	}
 }
+
+func testJPEGFilled(t *testing.T, w, h int, r, g, b uint8) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for i := 0; i < len(img.Pix); i += 4 {
+		img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = r, g, b, 255
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}

@@ -63,6 +63,8 @@ func TestFixturesRoundTrip(t *testing.T) {
 		{"event_tab_download_done.json", &TabDownloadEvent{}},
 		{"rtc_offer_request.json", &RTCOfferRequest{}},
 		{"rtc_offer_response.json", &RTCOfferResponse{}},
+		{"rtc_offer_response_datachannel.json", &RTCOfferResponse{}},
+		{"rtc_session_stats.json", &RTCSessionStats{}},
 		{"datachannel_move.json", &PointerMessage{}},
 		{"tab_navigate_url.json", &TabNavigate{}},
 		{"tab_navigate_action.json", &TabNavigate{}},
@@ -164,6 +166,9 @@ func TestDataChannelFixturesDecode(t *testing.T) {
 		case InputComposition:
 			var m CompositionMessage
 			strictDecode(t, raw, &m)
+		case InputKeyframe:
+			var m KeyframeMessage
+			strictDecode(t, raw, &m)
 		default:
 			t.Errorf("unknown input type %q", head.T)
 		}
@@ -184,6 +189,12 @@ func TestDataChannelFixturesDecode(t *testing.T) {
 			strictDecode(t, raw, &m)
 		case MetaReady:
 			var m ReadyMeta
+			strictDecode(t, raw, &m)
+		case MetaError:
+			var m ErrorMeta
+			strictDecode(t, raw, &m)
+		case MetaClosed:
+			var m ClosedMeta
 			strictDecode(t, raw, &m)
 		default:
 			t.Errorf("unknown meta type %q", head.T)

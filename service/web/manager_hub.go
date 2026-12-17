@@ -45,7 +45,7 @@ func (m *Manager) targetClosed(h *Hub, target string) {
 	if lt == nil {
 		return
 	}
-	m.unregister(lt)
+	m.unregister(lt, errStreamClosed)
 	m.dropPrompts(lt.id, ClosedByPage)
 	m.snaps.remove(lt.id)
 	if err := m.store.DeleteTab(lt.id); err != nil {
@@ -59,7 +59,7 @@ func (m *Manager) targetCrashed(h *Hub, target, reason string) {
 	if lt == nil {
 		return
 	}
-	m.unregister(lt)
+	m.unregister(lt, errStreamCrashed)
 	m.dropPrompts(lt.id, ClosedByFrozen)
 	m.setState(lt.id, TabUpdate{State: to(TabCrashed), Loading: to(false), CrashReason: &reason})
 	cctx, cancel := context.WithTimeout(context.Background(), forcedCloseMax)
@@ -129,7 +129,7 @@ func (m *Manager) hubClosed(h *Hub) {
 		slog.Error("clean up crashed web profile failed", "code", CodeInternal, "workspace", ws, "err", err)
 	}
 	l.Unlock()
-	for _, lt := range m.takeLive(ws) {
+	for _, lt := range m.takeLive(ws, errStreamCrashed) {
 		m.dropPrompts(lt.id, ClosedByFrozen)
 		m.setState(lt.id, TabUpdate{State: to(TabCrashed), Loading: to(false), CrashReason: to("process_exit")})
 	}

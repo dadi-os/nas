@@ -63,7 +63,7 @@ func (m *Manager) initStreams(c ManagerConfig) {
 func logStages(t StageTimings) {
 	ms := func(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
 	slog.Info("web input stages", "code", LogInputStages, "tab", t.Tab, "seq", t.Seq, "type", t.Type,
-		"dispatched_ms", ms(t.Dispatched), "frame_ms", ms(t.Frame), "fed_ms", ms(t.Fed), "encoded_ms", ms(t.Encoded), "first_byte_ms", ms(t.FirstByte))
+		"session", t.Session, "dispatched_ms", ms(t.Dispatched), "frame_ms", ms(t.Frame), "fed_ms", ms(t.Fed), "encoded_ms", ms(t.Encoded), "first_byte_ms", ms(t.FirstByte))
 }
 
 func (m *Manager) streamOf(tab string) *tabStream {

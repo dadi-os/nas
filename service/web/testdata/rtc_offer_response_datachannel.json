@@ -1,0 +1,9 @@
+{"session": "r-5be10d44", "path": "datachannel", "sdp": "v=0\r\no=- 1 1 IN IP4 100.64.0.1\r\ns=-\r\nt=0 0\r\n",
+ "ice": {"candidates": ["candidate:1 1 udp 2130706431 100.64.0.1 4000 typ host"]},
+ "data_channels": [
+  {"label": "input", "id": 0, "ordered": true},
+  {"label": "move", "id": 1, "ordered": false, "max_retransmits": 0},
+  {"label": "meta", "id": 2, "ordered": true},
+  {"label": "video", "id": 3, "ordered": true, "max_retransmits": 0}
+ ],
+ "limits": {"kbps_max": 2500, "fps_max": 30, "width_max": 1280}}

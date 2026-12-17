@@ -1,0 +1,6 @@
+{"session": "r-7f3a9c21", "tab": "t-a0000002", "path": "video", "state": "connected", "tier": 1,
+ "params": {"fps": 30, "width": 960, "kbps": 1000}, "estimate_kbps": 1450,
+ "pictures_sent": 812, "pictures_dropped": 0, "keyframes_sent": 9, "bytes_sent": 1203411,
+ "inputs": [
+  {"seq": 8, "t": "down", "client_ts": 1234.5, "received_at": 1765850000123.4, "dispatched_ms": 2.1, "frame_ms": 18.4, "fed_ms": 19.0, "encoded_ms": 27.5, "out_ms": 27.9}
+ ]}

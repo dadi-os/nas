@@ -171,7 +171,12 @@ func (t *tabInput) takePending() *InputEvent {
 // session. A discrete event (anything but a move or a viewport change) is a takeover. The batch
 // is refused whole when any event is invalid.
 func (m *Manager) Input(ctx context.Context, id string, events []InputEvent) (InputAck, error) {
-	recv := time.Now()
+	return m.input(ctx, id, events, "", time.Now())
+}
+
+// input is Input for a batch that arrived at recv, through the WebRTC session when session is
+// set.
+func (m *Manager) input(ctx context.Context, id string, events []InputEvent, session string, recv time.Time) (InputAck, error) {
 	if len(events) == 0 || len(events) > maxInputBatch {
 		return InputAck{}, invalid("a batch carries 1 to %d events", maxInputBatch)
 	}
@@ -204,7 +209,7 @@ func (m *Manager) Input(ctx context.Context, id string, events []InputEvent) (In
 		ti.setPending(&events[0])
 		err = m.flushMove(ctx, ti, h, target, id)
 	} else {
-		err = m.writeInput(ctx, ti, h, target, id, events, first, recv)
+		err = m.writeInput(ctx, ti, h, target, id, events, first, session, recv)
 	}
 	if err != nil {
 		return InputAck{}, err
@@ -246,15 +251,19 @@ func (m *Manager) flushMove(ctx context.Context, ti *tabInput, h *Hub, target, i
 	}
 }
 
-func (m *Manager) writeInput(ctx context.Context, ti *tabInput, h *Hub, target, id string, events []InputEvent, first *InputEvent, recv time.Time) error {
+func (m *Manager) writeInput(ctx context.Context, ti *tabInput, h *Hub, target, id string, events []InputEvent, first *InputEvent, session string, recv time.Time) error {
 	ti.mu.Lock()
 	ti.takePending()
 	var cause *inputCause
 	if first != nil {
-		cause = &inputCause{tab: id, seq: first.Seq, kind: first.T, recv: recv}
+		cause = &inputCause{tab: id, seq: first.Seq, kind: first.T, session: session, clientTs: first.Ts, recv: recv}
 		if s := m.streamOf(id); s != nil {
 			s.cap.expectCause(cause)
-			cause.onDone = func(c *inputCause) { m.stages(c.timings()) }
+			cause.onDone = func(c *inputCause) {
+				t := c.timings()
+				m.stages(t)
+				m.noteSessionStages(t)
+			}
 		}
 	}
 	err := m.dispatch(ctx, h, target, id, events)

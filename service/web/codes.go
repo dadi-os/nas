@@ -43,4 +43,6 @@ const (
 	LogStreamFailed    = "web_stream_failed"
 	LogStreamSlow      = "web_stream_slow"
 	LogInputStages     = "web_input_stages"
+	LogRTCSession      = "web_rtc_session"
+	LogRTCFailed       = "rtc_failed"
 )

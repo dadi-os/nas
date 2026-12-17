@@ -35,9 +35,9 @@ const (
 // StreamParams are the limits one viewer asks of a tab's stream. Viewers of one tab share an
 // encoder that runs at the lowest of each.
 type StreamParams struct {
-	FPS   int
-	Width int
-	Kbps  int
+	FPS   int `json:"fps"`
+	Width int `json:"width"`
+	Kbps  int `json:"kbps"`
 }
 
 // Encoder is an ffmpeg H.264 encoder and the options that make it emit constrained-baseline,

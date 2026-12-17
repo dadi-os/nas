@@ -1,7 +1,6 @@
 package web
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -32,8 +31,10 @@ const (
 
 // Reasons a viewer's stream ended, for the client to tell from a clean close.
 var (
-	errStreamSlow   = errors.New("viewer too slow to keep up")
-	errStreamClosed = errors.New("stream closed")
+	errStreamSlow    = errors.New("viewer too slow to keep up")
+	errStreamClosed  = errors.New("stream closed")
+	errStreamFrozen  = errors.New("tab frozen")
+	errStreamCrashed = errors.New("tab crashed")
 )
 
 // StageTimings is where one input's time went on the server, in the order its effect travels:
@@ -42,9 +43,15 @@ var (
 // first viewer's response carried it. Each is a duration since Received; a stage that never
 // happened is zero.
 type StageTimings struct {
-	Tab        string
-	Seq        int64
-	Type       string
+	Tab  string
+	Seq  int64
+	Type string
+	// Session is the WebRTC session the input came through, empty for the REST route, and
+	// ClientTs the client clock the message was stamped with.
+	Session  string
+	ClientTs float64
+	// Received is when the server received the message.
+	Received   time.Time
 	Dispatched time.Duration
 	Frame      time.Duration
 	Fed        time.Duration
@@ -54,12 +61,14 @@ type StageTimings struct {
 
 // inputCause follows one input through the stream's stages.
 type inputCause struct {
-	tab  string
-	seq  int64
-	kind string
-	mu   sync.Mutex
-	recv time.Time
-	at   [5]time.Time
+	tab      string
+	seq      int64
+	kind     string
+	session  string
+	clientTs float64
+	mu       sync.Mutex
+	recv     time.Time
+	at       [5]time.Time
 	// onDone receives the timings once the first byte has gone out.
 	onDone func(*inputCause)
 }
@@ -97,12 +106,15 @@ func (c *inputCause) timings() StageTimings {
 		}
 		return c.at[i].Sub(c.recv)
 	}
-	return StageTimings{Tab: c.tab, Seq: c.seq, Type: c.kind, Dispatched: since(stageDispatched), Frame: since(stageFrame),
+	return StageTimings{Tab: c.tab, Seq: c.seq, Type: c.kind, Session: c.session, ClientTs: c.clientTs, Received: c.recv, Dispatched: since(stageDispatched), Frame: since(stageFrame),
 		Fed: since(stageFed), Encoded: since(stageEncoded), FirstByte: since(stageFirstByte)}
 }
 
+// chunk is one access unit of a tab's stream, the cause that made its picture if an input did.
 type chunk struct {
 	data  []byte
+	key   bool
+	at    time.Time
 	cause *inputCause
 }
 
@@ -161,11 +173,13 @@ type tabStream struct {
 	meta     TabMetaEvent
 	metaSent TabMetaEvent
 	metaOut  *metaThrottle
+	watchers map[chan struct{}]struct{}
 }
 
 func (m *Manager) newTabStream(ctx context.Context, tab string, h *Hub, target string) (*tabStream, error) {
 	s := &tabStream{m: m, tab: tab, target: target, h: h, viewers: map[*StreamViewer]struct{}{},
-		wake: make(chan struct{}, 1), stop: make(chan struct{}), finished: make(chan struct{})}
+		wake: make(chan struct{}, 1), stop: make(chan struct{}), finished: make(chan struct{}),
+		watchers: map[chan struct{}]struct{}{}}
 	vp, _ := h.Viewport(target)
 	s.meta = TabMetaEvent{Type: EventTabMeta, Tab: tab, Cursor: h.Cursor(target), Scale: 1, Viewport: vp}
 	s.metaOut = newMetaThrottle(MetaInterval, func(ev TabMetaEvent) { m.sink.Publish(ev) })
@@ -211,6 +225,47 @@ func (s *tabStream) removeViewer(v *StreamViewer, reason error) {
 		s.signal()
 	}
 	s.mu.Unlock()
+}
+
+// setParams changes what one viewer asks of the stream; the encoder follows at its next
+// restart.
+func (s *tabStream) setParams(v *StreamViewer, p StreamParams) {
+	s.mu.Lock()
+	v.params = p
+	s.signal()
+	s.mu.Unlock()
+}
+
+// requestKeyframe restarts the encoder so every viewer's next output is a keyframe made from
+// the cached last picture; restarts are spaced by restartGap.
+func (s *tabStream) requestKeyframe() {
+	s.mu.Lock()
+	if !s.ended {
+		s.restart = true
+		s.signal()
+	}
+	s.mu.Unlock()
+}
+
+// watchMeta returns a channel that receives when the tab's cursor, scroll, scale, viewport or
+// applied input changes, and a function that stops watching.
+func (s *tabStream) watchMeta() (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	s.mu.Lock()
+	s.watchers[ch] = struct{}{}
+	s.mu.Unlock()
+	return ch, func() {
+		s.mu.Lock()
+		delete(s.watchers, ch)
+		s.mu.Unlock()
+	}
+}
+
+// metaNow is the tab's meta as last published.
+func (s *tabStream) metaNow() TabMetaEvent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.meta
 }
 
 func (s *tabStream) viewerParams() []StreamParams {
@@ -379,41 +434,48 @@ func (f *feeder) write(fr *frame, cause *inputCause) error {
 	return err
 }
 
-// pump reads the encoder's output, counts its access units against what was fed, and hands the
-// bytes to the viewers.
+// pump reads the encoder's output, cuts it into access units, counts them against what was fed
+// and hands them to the viewers.
 func (f *feeder) pump() {
-	var prev []byte
-	buf := make([]byte, chunkSize)
-	aud := []byte{0, 0, 1, 0x09}
-	for {
-		n, err := f.enc.out.Read(buf)
-		if n > 0 {
-			data := append([]byte{}, buf[:n]...)
-			joined := append(prev, data...)
-			var cause *inputCause
-			now := time.Now()
-			for i := 0; ; {
-				at := bytes.Index(joined[i:], aud)
-				if at < 0 {
-					break
-				}
-				i += at + 1
-				if i-1+len(aud) <= len(prev) {
-					continue
-				}
-				if rec, ok := f.pop(); ok && rec.cause != nil {
-					rec.cause.mark(stageEncoded, now)
-					if cause == nil {
-						cause = rec.cause
-					}
-				}
+	reads := make(chan []byte)
+	go func() {
+		defer close(reads)
+		buf := make([]byte, chunkSize)
+		for {
+			n, err := f.enc.out.Read(buf)
+			if n > 0 {
+				reads <- append([]byte{}, buf[:n]...)
 			}
-			keep := min(len(joined), len(aud)-1)
-			prev = append([]byte{}, joined[len(joined)-keep:]...)
-			f.s.broadcast(chunk{data: data, cause: cause})
+			if err != nil {
+				return
+			}
 		}
-		if err != nil {
-			return
+	}()
+	var asm auAssembler
+	quiet := time.NewTimer(auSettle)
+	quiet.Stop()
+	defer quiet.Stop()
+	emit := func(units []accessUnit) {
+		for _, u := range units {
+			var cause *inputCause
+			if rec, ok := f.pop(); ok && rec.cause != nil {
+				rec.cause.mark(stageEncoded, u.at)
+				cause = rec.cause
+			}
+			f.s.broadcast(chunk{data: u.data, key: u.key, at: u.at, cause: cause})
+		}
+	}
+	for {
+		select {
+		case data, ok := <-reads:
+			if !ok {
+				emit(asm.settle())
+				return
+			}
+			emit(asm.feed(data, time.Now()))
+			quiet.Reset(auSettle)
+		case <-quiet.C:
+			emit(asm.settle())
 		}
 	}
 }
@@ -609,4 +671,10 @@ func (s *tabStream) publishMetaLocked(force bool) {
 	s.meta.ServerTs = float64(time.Now().UnixMicro()) / 1000
 	s.metaSent = s.meta
 	s.metaOut.send(s.meta)
+	for w := range s.watchers {
+		select {
+		case w <- struct{}{}:
+		default:
+		}
+	}
 }

@@ -56,6 +56,8 @@ type ManagerConfig struct {
 	// ResolveFile turns a box path a file_chooser answer names into the file to attach, or
 	// refuses it. Required.
 	ResolveFile func(path string) (string, error)
+	// RTC is the WebRTC transport; nil means offers answer rtc_failed.
+	RTC *RTCTransport
 	// Stages receives the server-side stage timings of each discrete input that reached a
 	// viewer; nil logs them as web_input_stages.
 	Stages func(StageTimings)
@@ -98,6 +100,7 @@ type Manager struct {
 	prompts map[string][]promptRec
 	viewers map[string]int
 	crashed map[string]bool
+	rtc     rtcState
 	streamState
 }
 
@@ -119,6 +122,7 @@ func NewManager(c ManagerConfig) (*Manager, error) {
 		hubs: map[string]*Hub{}, live: map[string]*liveTab{}, target: map[string]string{}, locks: map[string]*sync.Mutex{},
 		opening: map[string]int{}, prompts: map[string][]promptRec{}, viewers: map[string]int{}, crashed: map[string]bool{}}
 	m.initStreams(c)
+	m.rtc = rtcState{transport: c.RTC, sessions: map[string]*rtcSession{}, perTab: map[string]int{}}
 	c.Store.SetWorkspaceStopper(m.removeWorkspace)
 	return m, nil
 }
@@ -177,16 +181,16 @@ func (m *Manager) register(lt *liveTab) {
 }
 
 // unregister forgets a live tab; events for its page are ignored from then on.
-func (m *Manager) unregister(lt *liveTab) {
+func (m *Manager) unregister(lt *liveTab, reason error) {
 	m.mu.Lock()
 	delete(m.live, lt.id)
 	delete(m.target, targetKey(lt.workspace, lt.target))
 	m.mu.Unlock()
-	m.closeStream(lt.id, errStreamClosed)
+	m.closeStream(lt.id, reason)
 }
 
 // takeLive unregisters every live tab of ws and returns them.
-func (m *Manager) takeLive(ws string) []*liveTab {
+func (m *Manager) takeLive(ws string, reason error) []*liveTab {
 	m.mu.Lock()
 	var out []*liveTab
 	for id, lt := range m.live {
@@ -198,7 +202,7 @@ func (m *Manager) takeLive(ws string) []*liveTab {
 	}
 	m.mu.Unlock()
 	for _, lt := range out {
-		m.closeStream(lt.id, errStreamClosed)
+		m.closeStream(lt.id, reason)
 	}
 	return out
 }
@@ -317,7 +321,7 @@ func (m *Manager) stopIfIdle(ws string) {
 // removeWorkspace is the store's hook for deleting a workspace: its Chromium stops before the
 // profile folder goes, and what is kept for its tabs is discarded.
 func (m *Manager) removeWorkspace(ws string, tabs []string) error {
-	for _, lt := range m.takeLive(ws) {
+	for _, lt := range m.takeLive(ws, errStreamClosed) {
 		m.dropPrompts(lt.id, "")
 	}
 	if err := m.stopProcess(ws); err != nil {
@@ -336,7 +340,11 @@ func (m *Manager) removeWorkspace(ws string, tabs []string) error {
 // abandonWorkspace gives up a workspace whose Chromium is lost or unresponsive: its process is
 // stopped and every live tab becomes state, with crash as the reason when that is crashed.
 func (m *Manager) abandonWorkspace(ws string, state TabState, crash string) {
-	lts := m.takeLive(ws)
+	reason := errStreamCrashed
+	if state == TabFrozen {
+		reason = errStreamFrozen
+	}
+	lts := m.takeLive(ws, reason)
 	if err := m.stopProcess(ws); err != nil {
 		slog.Error("stop web profile failed", "code", CodeInternal, "workspace", ws, "err", err)
 	}
@@ -707,7 +715,7 @@ func (m *Manager) removeTab(ctx context.Context, id, ws string) error {
 // is the caller's to remove.
 func (m *Manager) discardPage(ctx context.Context, id string) {
 	if lt, h := m.liveOf(id); lt != nil {
-		m.unregister(lt)
+		m.unregister(lt, errStreamClosed)
 		if h != nil {
 			cctx, cancel := context.WithTimeout(ctx, forcedCloseMax)
 			err := h.CloseTarget(cctx, lt.target)
@@ -791,7 +799,7 @@ func (m *Manager) freeze(ctx context.Context, id, reason string) (Tab, error) {
 	}
 	lt, h := m.liveOf(id)
 	if lt != nil && h == nil {
-		m.unregister(lt)
+		m.unregister(lt, errStreamCrashed)
 		m.setState(id, TabUpdate{State: to(TabCrashed), Loading: to(false), CrashReason: to("process_exit")})
 		lt = nil
 		d.State = TabCrashed
@@ -814,7 +822,7 @@ func (m *Manager) freeze(ctx context.Context, id, reason string) (Tab, error) {
 	} else {
 		version++
 	}
-	m.unregister(lt)
+	m.unregister(lt, errStreamFrozen)
 	closeErr := h.CloseTarget(ctx, lt.target)
 	m.dropPrompts(id, ClosedByFrozen)
 	m.setState(id, TabUpdate{State: to(TabFrozen), Loading: to(false), SnapshotVersion: &version})
@@ -1059,6 +1067,7 @@ func (m *Manager) dropPrompts(tab, by string) {
 
 // Shutdown freezes every live tab, so their snapshots are on disk, and stops every Chromium.
 func (m *Manager) Shutdown(ctx context.Context) {
+	m.closeSessions(ClosedShutdown)
 	m.mu.Lock()
 	ids := make([]string, 0, len(m.live))
 	for id := range m.live {
