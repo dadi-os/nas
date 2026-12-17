@@ -63,7 +63,7 @@ func TestARunnerRepairsAPoisonedTaskOnLoadAndSavesIt(t *testing.T) {
 	kit := &fakeKit{}
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "ok"})}}}
 	r, reports, dir := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "go", "")
+	view, err := r.Start("terminal", "agent-a", "go", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}

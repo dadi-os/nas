@@ -164,7 +164,7 @@ func TestPurposeKeepsTheFullFirstSteerAndViewsClipIt(t *testing.T) {
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "ok"})}}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
 	steer := strings.Repeat("sign in at example.com and ", 20) + "then read the statement from chase.com"
-	view, err := r.Start("terminal", "agent-a", "  "+steer+"  ", "")
+	view, err := r.Start("terminal", "agent-a", "  "+steer+"  ", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +192,7 @@ func TestHelperRunsToolsThenFinishes(t *testing.T) {
 		{use("u2", "finish", map[string]any{"answer": "listed", "files": []any{"/home/a.txt"}})},
 	}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "list the home", "")
+	view, err := r.Start("terminal", "agent-a", "list the home", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +229,7 @@ func TestHelperAskThenAnswerContinuesTheSameHistory(t *testing.T) {
 		{use("u2", "finish", map[string]any{"answer": "signed in"})},
 	}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "sign in", "")
+	view, err := r.Start("terminal", "agent-a", "sign in", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +263,7 @@ func TestSteerWhileWorkingJoinsBeforeTheNextStep(t *testing.T) {
 		{use("u2", "finish", map[string]any{"answer": "built with the flag"})},
 	}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "build it", "")
+	view, err := r.Start("terminal", "agent-a", "build it", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +296,7 @@ func TestIdleTasksSleepWakeOnSteerAndAreForgotten(t *testing.T) {
 		{use("u2", "finish", map[string]any{"answer": "second"})},
 	}}
 	r, reports, dir := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "first job", "")
+	view, err := r.Start("terminal", "agent-a", "first job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -339,14 +339,14 @@ func TestWakeSleepsTheLongestIdleWhenMemoryIsShort(t *testing.T) {
 		{use("u2", "finish", map[string]any{"answer": "two"})},
 	}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	first, err := r.Start("terminal", "agent-a", "one", "")
+	first, err := r.Start("terminal", "agent-a", "one", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitReport(t, reports)
 	awake = 1
 	kit.room = func() bool { return kit.sleeps >= 1 }
-	if _, err := r.Start("terminal", "agent-b", "two", ""); err != nil {
+	if _, err := r.Start("terminal", "agent-b", "two", Where{}); err != nil {
 		t.Fatal(err)
 	}
 	waitReport(t, reports)
@@ -359,7 +359,7 @@ func TestTasksReloadAsleepAfterRestart(t *testing.T) {
 	kit := &fakeKit{}
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "done"})}}}
 	r, reports, dir := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -472,7 +472,7 @@ func TestDrivePausesAtTheBoundaryAndHandBackResumesWithTheNote(t *testing.T) {
 		{use("u2", "finish", map[string]any{"answer": "carried on"})},
 	}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "sign in", "")
+	view, err := r.Start("terminal", "agent-a", "sign in", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -517,7 +517,7 @@ func TestPauseDropsAModelAnswerThatArrivesAfterIt(t *testing.T) {
 		{use("u2", "finish", map[string]any{"answer": "after the hand back"})},
 	}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -551,7 +551,7 @@ func TestPauseAnswersTheCallsAfterTheRunningOneAsNotRun(t *testing.T) {
 		{use("u3", "finish", map[string]any{"answer": "ok"})},
 	}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -579,7 +579,7 @@ func TestSteerWhilePausedIsHeldUntilResume(t *testing.T) {
 		{use("u2", "finish", map[string]any{"answer": "used the held steer"})},
 	}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -613,7 +613,7 @@ func TestStopSleepsAPausedTaskAndTellsItsAgent(t *testing.T) {
 	kit := &fakeKit{}
 	dwar := &fakeDwar{hold: make(chan struct{}), script: [][]Block{{use("u1", "finish", map[string]any{"answer": "x"})}}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -648,7 +648,7 @@ func TestPauseResumeAndStopRefuseTheWrongStatus(t *testing.T) {
 	kit := &fakeKit{}
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "done"})}}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -684,7 +684,7 @@ func TestDriveIgnoresResourcesNoAwakeTaskHolds(t *testing.T) {
 	kit := &fakeKit{}
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "done"})}}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -705,7 +705,7 @@ func TestDriveTakesAnIdleTaskAndHoldsSteersUntilHandBack(t *testing.T) {
 		{use("u2", "finish", map[string]any{"answer": "after the hand back"})},
 	}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -747,7 +747,7 @@ func TestHandBackOfAnIdleOrAskingTaskWithNoSteerKeepsItsStatusAndNote(t *testing
 		{use("u2", "finish", map[string]any{"answer": "used the note"})},
 	}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -780,7 +780,7 @@ func TestPauseTakesAnIdleTask(t *testing.T) {
 	kit := &fakeKit{}
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "done"})}}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -803,7 +803,7 @@ func TestStopOfAnIdleTaskSleepsItAndReportsOnlyDroppedSteers(t *testing.T) {
 		{use("u2", "finish", map[string]any{"answer": "second"})},
 	}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -844,7 +844,7 @@ func TestPausedIdleTaskStaysPausedAndSaysNothing(t *testing.T) {
 	kit := &fakeKit{}
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "done"})}}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -869,7 +869,7 @@ func TestPausedWorkingTaskTellsItsAgentOnceAndNothingResumesIt(t *testing.T) {
 		{use("u1", "finish", map[string]any{"answer": "after the hand back"})},
 	}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -916,7 +916,7 @@ func TestPausedIdleTaskSleepsItsResourceAndAsleepWhenHandedBack(t *testing.T) {
 	kit := &fakeKit{}
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "done"})}}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -940,7 +940,7 @@ func TestTextOnlyTurnsAreNudgedNeverFailed(t *testing.T) {
 	text := []Block{{"type": "text", "text": "thinking aloud"}}
 	dwar := &fakeDwar{script: [][]Block{text, text, text, text, text, {use("u1", "finish", map[string]any{"answer": "done"})}}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	if _, err := r.Start("terminal", "agent-a", "job", ""); err != nil {
+	if _, err := r.Start("terminal", "agent-a", "job", Where{}); err != nil {
 		t.Fatal(err)
 	}
 	if rep := waitReport(t, reports); rep.State != "done" {
@@ -952,7 +952,7 @@ func TestPausedTaskReloadsAsleepAfterRestart(t *testing.T) {
 	kit := &fakeKit{}
 	dwar := &fakeDwar{hold: make(chan struct{}), script: [][]Block{{use("u1", "finish", map[string]any{"answer": "x"})}}}
 	r, _, dir := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -977,7 +977,7 @@ func TestHaltEndsAWorkingTaskAndALaterSteerRevivesItWithItsHistory(t *testing.T)
 		{use("u2", "finish", map[string]any{"answer": "back at it"})},
 	}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1027,7 +1027,7 @@ func TestHaltOfAnIdleOrStoppedTaskIsQuietAndRepeatable(t *testing.T) {
 	kit := &fakeKit{}
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "x"})}}}
 	r, reports, dir := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1060,7 +1060,7 @@ func TestSteerRouteRevivesAHaltedTask(t *testing.T) {
 	kit := &fakeKit{}
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "x"})}, {use("u2", "finish", map[string]any{"answer": "y"})}}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1101,7 +1101,7 @@ func TestViewCarriesTheFrontPageOfAKitThatHasOne(t *testing.T) {
 	kit := &frontKit{}
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "ok"})}}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1179,7 +1179,7 @@ func TestLongFinishIsDeliveredWithItsDetailAsAFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	view, err := r.Start("terminal", "agent-a", "list", "")
+	view, err := r.Start("terminal", "agent-a", "list", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1199,7 +1199,7 @@ func TestLongFinishIsDeliveredWithItsDetailAsAFile(t *testing.T) {
 func TestFinishWithoutDetailHasNoDetailFile(t *testing.T) {
 	dwar := &fakeDwar{script: [][]Block{{use("f", "finish", map[string]any{"answer": "ok"})}}}
 	r, reports, _ := newTestRunner(t, &fakeKit{}, dwar)
-	if _, err := r.Start("terminal", "agent-a", "list", ""); err != nil {
+	if _, err := r.Start("terminal", "agent-a", "list", Where{}); err != nil {
 		t.Fatal(err)
 	}
 	if rep := waitReport(t, reports); rep.Detail != "" {
@@ -1224,7 +1224,7 @@ func (k *hostFakeKit) TakeHosts(t *Task) []string {
 func TestReportCarriesTheHostsTheKitNavigated(t *testing.T) {
 	dwar := &fakeDwar{script: [][]Block{{use("f", "finish", map[string]any{"answer": "ok"})}}}
 	r, reports, _ := newTestRunner(t, &hostFakeKit{hosts: []string{"d2l.msu.edu", "login.msu.edu"}}, dwar)
-	if _, err := r.Start("terminal", "agent-a", "read", ""); err != nil {
+	if _, err := r.Start("terminal", "agent-a", "read", Where{}); err != nil {
 		t.Fatal(err)
 	}
 	if rep := waitReport(t, reports); !slices.Equal(rep.Hosts, []string{"d2l.msu.edu", "login.msu.edu"}) {
@@ -1232,7 +1232,7 @@ func TestReportCarriesTheHostsTheKitNavigated(t *testing.T) {
 	}
 	dwar = &fakeDwar{script: [][]Block{{use("f", "finish", map[string]any{"answer": "ok"})}}}
 	r, reports, _ = newTestRunner(t, &fakeKit{}, dwar)
-	if _, err := r.Start("terminal", "agent-a", "list", ""); err != nil {
+	if _, err := r.Start("terminal", "agent-a", "list", Where{}); err != nil {
 		t.Fatal(err)
 	}
 	rep := waitReport(t, reports)
@@ -1252,7 +1252,7 @@ func TestNotReadRendersOneLinePerSource(t *testing.T) {
 		},
 	})}}}
 	r, reports, _ := newTestRunner(t, &fakeKit{}, dwar)
-	if _, err := r.Start("terminal", "agent-a", "list", ""); err != nil {
+	if _, err := r.Start("terminal", "agent-a", "list", Where{}); err != nil {
 		t.Fatal(err)
 	}
 	want := "HW3 due Nov 20\nNot read: gradescope.com: login loop\nNot read: piazza.com: dialog blocked the page"
@@ -1274,7 +1274,7 @@ func TestDetailThatCannotBeSavedIsAnErrorTheHelperSees(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Start("terminal", "agent-a", "list", ""); err != nil {
+	if _, err := r.Start("terminal", "agent-a", "list", Where{}); err != nil {
 		t.Fatal(err)
 	}
 	waitReport(t, reports)
@@ -1293,7 +1293,7 @@ func TestALongSteerOfNewPagesIsNeverCutShort(t *testing.T) {
 	script = append(script, []Block{use("fin", "finish", map[string]any{"answer": "all four pages"})})
 	dwar := &fakeDwar{script: script}
 	r, reports, _ := newTestRunner(t, &fakeKit{}, dwar)
-	if _, err := r.Start("terminal", "agent-a", "read the pages", ""); err != nil {
+	if _, err := r.Start("terminal", "agent-a", "read the pages", Where{}); err != nil {
 		t.Fatal(err)
 	}
 	if rep := waitReport(t, reports); rep.State != "done" || rep.Text != "all four pages" {
@@ -1323,7 +1323,7 @@ func TestAHelperLoopingOnTheSameFailureGetsTheNoProgressFactOnce(t *testing.T) {
 	script = append(script, []Block{use("fin", "finish", map[string]any{"answer": "stuck"})})
 	dwar := &fakeDwar{script: script}
 	r, reports, _ := newTestRunner(t, &failKit{}, dwar)
-	if _, err := r.Start("terminal", "agent-a", "click it", ""); err != nil {
+	if _, err := r.Start("terminal", "agent-a", "click it", Where{}); err != nil {
 		t.Fatal(err)
 	}
 	waitReport(t, reports)
@@ -1349,7 +1349,7 @@ func TestRepeatedResultsAreNoProgress(t *testing.T) {
 	script = append(script, []Block{use("fin", "finish", map[string]any{"answer": "done"})})
 	dwar := &fakeDwar{script: script}
 	r, reports, _ := newTestRunner(t, &fakeKit{}, dwar)
-	if _, err := r.Start("terminal", "agent-a", "go", ""); err != nil {
+	if _, err := r.Start("terminal", "agent-a", "go", Where{}); err != nil {
 		t.Fatal(err)
 	}
 	waitReport(t, reports)
@@ -1365,7 +1365,7 @@ func TestReportSavedBeforeHostsExistedReloadsWithAnEmptyHostList(t *testing.T) {
 	kit := &fakeKit{}
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "x"})}}}
 	r, reports, dir := newTestRunner(t, kit, dwar)
-	view, _ := r.Start("terminal", "agent-a", "job", "")
+	view, _ := r.Start("terminal", "agent-a", "job", Where{})
 	waitReport(t, reports)
 	file := filepath.Join(dir, "terminal-"+view.ID+".json")
 	raw, err := os.ReadFile(file)
@@ -1416,7 +1416,7 @@ func TestAStalledLiveReadDoesNotHoldTheRunnerLock(t *testing.T) {
 	kit := &stalledKit{fakeKit: &fakeKit{}, release: make(chan struct{})}
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "ok"})}}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	if _, err := r.Start("terminal", "agent-a", "look", ""); err != nil {
+	if _, err := r.Start("terminal", "agent-a", "look", Where{}); err != nil {
 		t.Fatal(err)
 	}
 	waitReport(t, reports)
@@ -1452,7 +1452,7 @@ func TestConcurrentSteersOnASleepingTaskWakeItOnceAndRunOneLoop(t *testing.T) {
 		{use("u4", "finish", map[string]any{"answer": "second"})},
 	}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "go", "")
+	view, err := r.Start("terminal", "agent-a", "go", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1609,7 +1609,7 @@ func TestTwoQuickResumesOfAParkedTaskStartOneLoop(t *testing.T) {
 		{use("u2", "finish", map[string]any{"answer": "a second loop"})},
 	}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1653,7 +1653,7 @@ func TestResumeDuringParkWaitsForTheParkAndWakesNothingStale(t *testing.T) {
 	kit := &fakeKit{sleepGate: make(chan struct{}), sleeping: make(chan struct{}, 1)}
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "done"})}}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", "")
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}

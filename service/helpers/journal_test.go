@@ -181,7 +181,7 @@ func TestRunLoopLogsSteerTurnResultAndReportAndSurvivesForget(t *testing.T) {
 		{use("u2", "finish", map[string]any{"answer": "done it"})},
 	}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "list files", "")
+	view, err := r.Start("terminal", "agent-a", "list files", Where{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +256,7 @@ func TestStateRowsRecordPauseResumeStopAndHalt(t *testing.T) {
 	kit := &fakeKit{}
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "x"})}}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, _ := r.Start("terminal", "agent-a", "job", "")
+	view, _ := r.Start("terminal", "agent-a", "job", Where{})
 	waitReport(t, reports)
 	if _, err := r.Pause("terminal", view.ID); err != nil {
 		t.Fatal(err)
@@ -296,7 +296,7 @@ func TestLogDirIsNotLoadedAsATask(t *testing.T) {
 	kit := &fakeKit{}
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "x"})}}}
 	r, reports, dir := newTestRunner(t, kit, dwar)
-	view, _ := r.Start("terminal", "agent-a", "job", "")
+	view, _ := r.Start("terminal", "agent-a", "job", Where{})
 	waitReport(t, reports)
 	if _, err := os.Stat(filepath.Join(dir, "log", "terminal-"+view.ID+".jsonl")); err != nil {
 		t.Fatal(err)
@@ -314,7 +314,7 @@ func TestLogAndUsageRoutesCoexistWithTaskRoutesAndRefuseBadInput(t *testing.T) {
 	kit := &fakeKit{}
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "x"})}}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, _ := r.Start("terminal", "agent-a", "job", "")
+	view, _ := r.Start("terminal", "agent-a", "job", Where{})
 	waitReport(t, reports)
 	mux := logMux(r)
 	if rec := get(mux, "/tasks/terminal/"+view.ID); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status"`) {

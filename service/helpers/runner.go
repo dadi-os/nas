@@ -90,12 +90,12 @@ type Kit interface {
 	Kind() string
 	Charter() string
 	Tools() []ToolSpec
-	// Wake starts the task's resource (a browser on the agent's folder with its tabs
-	// reopened, a shell in its directory).
+	// Wake starts the task's resource (its tabs in a browser workspace, a shell in its
+	// directory).
 	Wake(t *Task) error
-	// Sleep stops the task's resource and frees its memory, keeping what Wake restores.
+	// Sleep lets go of the task's resource, keeping what Wake restores.
 	Sleep(t *Task) error
-	// Halt stops the task's resource and every process it started, including background
+	// Halt ends the task's resource and every process it started, including background
 	// jobs that survive Sleep. It is safe to repeat.
 	Halt(t *Task) error
 	Call(t *Task, name string, input json.RawMessage) (string, error)
@@ -107,6 +107,42 @@ type Kit interface {
 	Room() (bool, error)
 }
 
+// holderKit is implemented by a kit whose resource several tasks may hold at once, and that
+// names it by more than Task.Resource: a browser tab held by every task attached to it.
+type holderKit interface {
+	// Holds reports whether t holds resource.
+	Holds(t *Task, resource string) bool
+}
+
+// statusKit is implemented by a kit that shows a task's status where its resource is shown.
+type statusKit interface {
+	// StatusChanged is called whenever t's status becomes status, and with "" when t is
+	// forgotten. It runs under the runner's lock, so it must not call the runner.
+	StatusChanged(t *Task, status string)
+}
+
+// parkKit is implemented by a kit that releases a paused task's resource more thoroughly than
+// Sleep does: a browser freezes the tabs the task holds.
+type parkKit interface {
+	// Park releases t's resource while t stays paused.
+	Park(t *Task) error
+}
+
+// tabbedKit is implemented by a kit whose resource is tabs.
+type tabbedKit interface {
+	// Tabs lists the tabs t holds.
+	Tabs(t *Task) []TabView
+}
+
+// TabView is a tab as a browser task's view lists it.
+type TabView struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+	URL         string `json:"url"`
+	Title       string `json:"title"`
+	State       string `json:"state"`
+}
+
 // frontPager is implemented by a kit whose resource shows one page at a time and is read live,
 // over a connection that can stall. The runner calls such a kit's State and FrontURL without
 // holding its lock, so they may use only the task's notes and the kit's own state.
@@ -116,7 +152,7 @@ type frontPager interface {
 }
 
 // Task is one helper run, addressed task/<kind>/<id>. Its fields persist across sleep and
-// Nas restarts; a kit keeps what it needs to wake in Resource, Folder, Cwd and its notes
+// Nas restarts; a kit keeps what it needs to wake in Resource, Cwd, Workspace, Tab and its notes
 // (Note, Notes), which are safe to change while the task is being listed.
 type Task struct {
 	ID    string `json:"id"`
@@ -128,8 +164,9 @@ type Task struct {
 	Purpose      string            `json:"purpose"`
 	Status       Status            `json:"status"`
 	Resource     string            `json:"resource,omitempty"`
-	Folder       string            `json:"folder,omitempty"`
 	Cwd          string            `json:"cwd,omitempty"`
+	Workspace    string            `json:"workspace,omitempty"`
+	Tab          string            `json:"tab,omitempty"`
 	Memo         map[string]string `json:"memo,omitempty"`
 	History      []Message         `json:"history"`
 	ResultSizes  map[string]int    `json:"result_sizes"`
@@ -222,6 +259,8 @@ type View struct {
 	Status    Status `json:"status"`
 	Resource  string `json:"resource,omitempty"`
 	State     string `json:"state"`
+	// Tabs are the tabs a browser task holds; omitted for other kinds.
+	Tabs []TabView `json:"tabs,omitempty"`
 	// ActiveURL is the address of the page in front in a browser task, empty for other kinds
 	// and while no page is in front.
 	ActiveURL    string    `json:"active_url,omitempty"`
@@ -329,6 +368,7 @@ func NewRunner(dir, dwarURL string, work Workspace, kits []Kit, publish func(Rep
 			t.LastReport.Hosts = []string{}
 		}
 		r.tasks[t.Kind+"/"+t.ID] = &t
+		r.announce(&t)
 		if kept, dropped := repairHistory(t.History); dropped > 0 {
 			slog.Error("helper history cut back to its last sound message", "code", "history_repaired", "task", t.Kind+"/"+t.ID, "dropped", dropped, "kept", len(kept))
 			t.History = kept
@@ -351,9 +391,11 @@ func (r *Runner) Register(mux *http.ServeMux, writeError func(http.ResponseWrite
 		writeError(w, req, http.StatusInternalServerError, "internal_error", err.Error())
 	}
 	type steerBody struct {
-		AgentID string `json:"agent_id"`
-		Message string `json:"message"`
-		Cwd     string `json:"cwd"`
+		AgentID   string `json:"agent_id"`
+		Message   string `json:"message"`
+		Cwd       string `json:"cwd"`
+		Workspace string `json:"workspace"`
+		Tab       string `json:"tab"`
 	}
 	read := func(w http.ResponseWriter, req *http.Request) (steerBody, bool) {
 		var body steerBody
@@ -368,7 +410,7 @@ func (r *Runner) Register(mux *http.ServeMux, writeError func(http.ResponseWrite
 		if !ok {
 			return
 		}
-		view, err := r.Start(req.PathValue("kind"), body.AgentID, body.Message, body.Cwd)
+		view, err := r.Start(req.PathValue("kind"), body.AgentID, body.Message, Where{Cwd: body.Cwd, Workspace: body.Workspace, Tab: body.Tab})
 		if err != nil {
 			fail(w, req, err)
 			return
@@ -489,6 +531,13 @@ func (r *Runner) record(t *Task, typ string, row entry) {
 	}
 }
 
+// announce tells t's kit what t's status now is. Callers hold r.mu.
+func (r *Runner) announce(t *Task) {
+	if sk, ok := r.kits[t.Kind].(statusKit); ok {
+		sk.StatusChanged(t, string(t.Status))
+	}
+}
+
 // newID returns a random 8-hex-digit task id.
 func newID() (string, error) {
 	b := make([]byte, 4)
@@ -515,9 +564,17 @@ func (r *Runner) kit(kind string) (Kit, error) {
 	return kit, nil
 }
 
-// Start creates a task of kind owned by agent, wakes its resource (in cwd for a terminal,
-// when given) and starts its helper on message.
-func (r *Runner) Start(kind, agent, message, cwd string) (View, error) {
+// Where says where a new task works: a terminal in Cwd, a browser task in Workspace and, when
+// Tab is given, on that tab. Empty fields take the kit's defaults.
+type Where struct {
+	Cwd       string
+	Workspace string
+	Tab       string
+}
+
+// Start creates a task of kind owned by agent, wakes its resource where says and starts its
+// helper on message.
+func (r *Runner) Start(kind, agent, message string, where Where) (View, error) {
 	kit, err := r.kit(kind)
 	if err != nil {
 		return View{}, err
@@ -529,7 +586,7 @@ func (r *Runner) Start(kind, agent, message, cwd string) (View, error) {
 	now := time.Now().UTC()
 	t := &Task{
 		ID: id, Kind: kind, Owner: agent, SteeredBy: agent, Purpose: strings.TrimSpace(message),
-		Status: StatusAsleep, Cwd: cwd, Memo: map[string]string{}, ResultSizes: map[string]int{}, Cleared: map[string]bool{},
+		Status: StatusAsleep, Cwd: where.Cwd, Workspace: where.Workspace, Tab: where.Tab, Memo: map[string]string{}, ResultSizes: map[string]int{}, Cleared: map[string]bool{},
 		CreatedAt: now, LastActivity: now,
 	}
 	r.mu.Lock()
@@ -594,6 +651,7 @@ func (r *Runner) steer(kit Kit, t *Task, agent, message string) (View, error) {
 		t.History = append(t.History, Message{Role: "user", Content: []Block{text}})
 	}
 	t.startLoop()
+	r.announce(t)
 	r.mu.Unlock()
 	if err := r.save(t); err != nil {
 		return View{}, err
@@ -630,39 +688,46 @@ func conflict(t *Task, status Status, want string) Error {
 	return Error{http.StatusConflict, "conflict", fmt.Sprintf("task/%s/%s is %s; only %s", t.Kind, t.ID, status, want)}
 }
 
-// Drive records that Ankur is acting on the resource of kind that a task holds (a browser
-// slot or a tmux session): the task counts the input as activity, so it neither sleeps nor
-// is forgotten while he drives, and a working helper is paused at its next boundary while an
-// idle or asking one is paused at once, so steers sent to it wait until he hands it back. It
-// reports whether a task changed status; input for a resource no awake task holds changes
-// nothing. It is called for every input event, so it only takes the runner's lock.
+// Drive records that Ankur is acting on the resource of kind that tasks hold (a browser tab
+// or a tmux session): every awake task holding it counts the input as activity, so it neither
+// sleeps nor is forgotten while he drives, and a working helper is paused at its next boundary
+// while an idle or asking one is paused at once, so steers sent to it wait until he hands it
+// back. Tasks that hold other tabs are not touched. It reports whether a task changed status;
+// input for a resource no awake task holds changes nothing. It is called for every input event, so it only takes the runner's lock.
 func (r *Runner) Drive(kind, resource string) bool {
 	r.mu.Lock()
-	var t *Task
+	var paused []*Task
 	for _, candidate := range r.tasks {
-		if candidate.Kind == kind && candidate.Resource == resource && candidate.Status != StatusAsleep && candidate.Status != StatusStopped {
-			t = candidate
-			break
+		if candidate.Kind != kind || candidate.Status == StatusAsleep || candidate.Status == StatusStopped || !r.holds(candidate, resource) {
+			continue
+		}
+		candidate.LastActivity = time.Now().UTC()
+		if candidate.Status == StatusPaused {
+			continue
+		}
+		candidate.pausedFrom = candidate.Status
+		candidate.pauseNoticed = false
+		candidate.parked = false
+		candidate.Status = StatusPaused
+		r.announce(candidate)
+		paused = append(paused, candidate)
+	}
+	r.mu.Unlock()
+	for _, t := range paused {
+		if err := r.save(t); err != nil {
+			slog.Error("helper save failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
 		}
 	}
-	if t == nil {
-		r.mu.Unlock()
-		return false
+	return len(paused) > 0
+}
+
+// holds reports whether t holds resource: by the kit's own answer when it has one, else when
+// resource is the task's. Callers hold r.mu.
+func (r *Runner) holds(t *Task, resource string) bool {
+	if hk, ok := r.kits[t.Kind].(holderKit); ok {
+		return hk.Holds(t, resource)
 	}
-	t.LastActivity = time.Now().UTC()
-	if t.Status == StatusPaused {
-		r.mu.Unlock()
-		return false
-	}
-	t.pausedFrom = t.Status
-	t.pauseNoticed = false
-	t.parked = false
-	t.Status = StatusPaused
-	r.mu.Unlock()
-	if err := r.save(t); err != nil {
-		slog.Error("helper save failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
-	}
-	return true
+	return t.Resource == resource
 }
 
 // Pause pauses task kind/id's helper: a working one takes no new step once the one under way
@@ -683,6 +748,7 @@ func (r *Runner) Pause(kind, id string) (View, error) {
 		t.Status = StatusPaused
 		t.LastActivity = time.Now().UTC()
 		r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "ankur took over"})
+		r.announce(t)
 	default:
 		status := t.Status
 		r.mu.Unlock()
@@ -801,6 +867,7 @@ func (r *Runner) handBackIdle(kit Kit, t *Task, note string) (View, error) {
 	}
 	t.LastActivity = time.Now().UTC()
 	r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "resume"})
+	r.announce(t)
 	if note = strings.TrimSpace(note); note != "" {
 		text := Block{"type": "text", "text": "[Hand back from Ankur]\n" + note}
 		if n := len(t.History); n > 0 && t.History[n-1].Role == "user" {
@@ -838,6 +905,7 @@ func (r *Runner) handBack(kit Kit, t *Task, summary string) {
 	t.startLoop()
 	t.LastActivity = time.Now().UTC()
 	r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "resume"})
+	r.announce(t)
 }
 
 // screenOf is what a task of the kind shows Ankur: a browser's page or a terminal's pane.
@@ -879,6 +947,7 @@ func (r *Runner) Stop(kind, id string) (View, error) {
 	r.mu.Lock()
 	t.Status = StatusAsleep
 	r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "stop"})
+	r.announce(t)
 	if !wasWorking && held == 0 {
 		t.LastActivity = time.Now().UTC()
 		r.mu.Unlock()
@@ -923,6 +992,7 @@ func (r *Runner) Halt(kind, id string) (View, error) {
 	t.resuming = false
 	t.LastActivity = time.Now().UTC()
 	r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "halt"})
+	r.announce(t)
 	r.mu.Unlock()
 	if holdsResource {
 		if err := kit.Halt(t); err != nil {
@@ -934,6 +1004,9 @@ func (r *Runner) Halt(kind, id string) (View, error) {
 		return r.view(kit, t), r.save(t)
 	}
 	text := "This task was stopped; its resource and every process it started were killed."
+	if t.Kind == "browser" {
+		text = "This task was stopped; the tabs it opened were closed."
+	}
 	if held > 0 {
 		text += fmt.Sprintf(" %d steer(s) were not read.", held)
 	}
@@ -978,6 +1051,7 @@ func (r *Runner) wake(kit Kit, t *Task) error {
 		t.Status = StatusIdle
 	}
 	r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "wake"})
+	r.announce(t)
 	r.mu.Unlock()
 	return nil
 }
@@ -1006,6 +1080,7 @@ func (r *Runner) sleep(kit Kit, t *Task, reason string) error {
 	r.mu.Lock()
 	t.Status = StatusAsleep
 	r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: reason})
+	r.announce(t)
 	r.mu.Unlock()
 	return r.save(t)
 }
@@ -1036,6 +1111,9 @@ func (r *Runner) Sweep(now time.Time) {
 			r.mu.Lock()
 			delete(r.tasks, t.Kind+"/"+t.ID)
 			r.record(t, entryState, &stateRow{Status: "forgotten", Reason: "forget"})
+			if sk, ok := kit.(statusKit); ok {
+				sk.StatusChanged(t, "")
+			}
 			r.mu.Unlock()
 			if err := os.Remove(r.path(t)); err != nil {
 				slog.Error("helper forget failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
@@ -1092,7 +1170,11 @@ func (r *Runner) parkPaused(kit Kit, t *Task) {
 			return
 		}
 	}
-	if err := kit.Sleep(t); err != nil {
+	release := kit.Sleep
+	if pk, ok := kit.(parkKit); ok {
+		release = pk.Park
+	}
+	if err := release(t); err != nil {
 		slog.Error("helper sleep failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
 		return
 	}
@@ -1159,6 +1241,7 @@ func (r *Runner) Get(kind, id string) (View, error) {
 func (r *Runner) view(kit Kit, t *Task) View {
 	r.mu.Lock()
 	pager, live := kit.(frontPager)
+	tabbed, hasTabs := kit.(tabbedKit)
 	awake := t.Status != StatusAsleep
 	state := ""
 	if awake && !live {
@@ -1173,6 +1256,9 @@ func (r *Runner) view(kit Kit, t *Task) View {
 	if awake && live {
 		v.State = kit.State(t)
 		v.ActiveURL = pager.FrontURL(t)
+	}
+	if hasTabs {
+		v.Tabs = tabbed.Tabs(t)
 	}
 	return v
 }
@@ -1576,6 +1662,7 @@ func (r *Runner) finish(t *Task, state, text string, files []string, detail stri
 	if state == "needs_input" {
 		t.Status = StatusAsking
 	}
+	r.announce(t)
 	t.LastActivity = report.At
 	resume := len(t.Pending) > 0
 	if resume {
@@ -1591,6 +1678,7 @@ func (r *Runner) finish(t *Task, state, text string, files []string, detail stri
 			t.History = append(t.History, Message{Role: "user", Content: steers})
 		}
 		t.startLoop()
+		r.announce(t)
 	}
 	r.mu.Unlock()
 	if resume {
