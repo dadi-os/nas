@@ -19,7 +19,7 @@ import (
 )
 
 const realClickPage = `<!doctype html><title>click</title><body style="margin:0;background:#fff"><div style="width:100vw;height:100vh;cursor:pointer"></div>
-<script>let n=0;document.addEventListener('mousedown',()=>{n++;document.body.style.background=n%2?'#f00':'#00f'})</script>`
+<script>let n=0;document.addEventListener('mousedown',()=>{n++;document.title='click '+n;document.body.style.background=n%2?'#f00':'#00f'})</script>`
 
 const realFilePage = `<!doctype html><title>files</title><body style="margin:0"><input id=f type=file accept=".txt,image/png" style="position:absolute;left:0;top:0;width:300px;height:300px;font-size:60px">`
 
@@ -212,6 +212,7 @@ func TestRealStreamAndInput(t *testing.T) {
 			`{"t":"up","seq":%d,"ts":2,"x":0.5,"y":0.5,"button":"left","buttons":0,"click_count":1,"delta_x":0,"delta_y":0,"modifiers":0}]}`, seq-1, seq))
 		time.Sleep(900 * time.Millisecond)
 	}
+	waitReal(t, "title set by script reaches the tab", func() bool { d, _ := m.Tab(tab); return d.Title == fmt.Sprintf("click %d", clicks) })
 	waitReal(t, "stage timings", func() bool { stagesMu.Lock(); defer stagesMu.Unlock(); return len(stages) >= clicks })
 	stagesMu.Lock()
 	var totals []time.Duration

@@ -754,6 +754,10 @@ func (h *Hub) onPageEvent(t *hubTab, method string, raw json.RawMessage) {
 			Payload string `json:"payload"`
 		}
 		if json.Unmarshal(raw, &p) == nil && p.Name == metaBinding {
+			if p.Payload == "title:" {
+				h.requestRefresh(t)
+				return
+			}
 			t.mu.Lock()
 			changed := t.cursor != p.Payload
 			t.cursor = p.Payload

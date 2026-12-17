@@ -20,8 +20,9 @@ var authPattern = map[string]any{"urlPattern": "*", "resourceType": "Document", 
 
 // cursorScript reports the computed cursor of the element under the pointer when it changes.
 // A cursor with url() images reports its fallback keyword; auto over a link, text field or
-// editable area reports what the browser would draw there.
-const cursorScript = `(()=>{if(window.__dadiCursor||typeof window.` + metaBinding + `!=="function")return;window.__dadiCursor=1;let last="";const report=(e)=>{const el=e.target;if(!(el instanceof Element))return;let c=getComputedStyle(el).cursor||"auto";if(c.includes(",")){c=c.split(",").pop().trim()}if(c==="auto"){if(el.closest("a[href]"))c="pointer";else if(el.closest("textarea,[contenteditable=''],[contenteditable='true']")||(el.closest("input")&&!/^(button|submit|reset|checkbox|radio|range|color|file|image)$/.test(el.closest("input").type)))c="text"}if(c!==last){last=c;window.` + metaBinding + `(c)}};addEventListener("mousemove",report,true);addEventListener("mouseover",report,true)})()`
+// editable area reports what the browser would draw there. It also reports (as "title:") that the
+// document title changed, because Chromium headless sends no target event for a title set by script.
+const cursorScript = `(()=>{if(window.__dadiCursor||typeof window.` + metaBinding + `!=="function")return;window.__dadiCursor=1;let last="";const report=(e)=>{const el=e.target;if(!(el instanceof Element))return;let c=getComputedStyle(el).cursor||"auto";if(c.includes(",")){c=c.split(",").pop().trim()}if(c==="auto"){if(el.closest("a[href]"))c="pointer";else if(el.closest("textarea,[contenteditable=''],[contenteditable='true']")||(el.closest("input")&&!/^(button|submit|reset|checkbox|radio|range|color|file|image)$/.test(el.closest("input").type)))c="text"}if(c!==last){last=c;window.` + metaBinding + `(c)}};addEventListener("mousemove",report,true);addEventListener("mouseover",report,true);let title=document.title;new MutationObserver(()=>{if(document.title!==title){title=document.title;window.` + metaBinding + `("title:")}}).observe(document,{subtree:true,childList:true,characterData:true})})()`
 
 // MetaInterval is the least time between two tab_meta events for one tab.
 const MetaInterval = 100 * time.Millisecond
