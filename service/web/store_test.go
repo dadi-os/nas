@@ -59,11 +59,11 @@ func (s *recordingSink) tabStates() []TabStateEvent {
 
 type failingProfiles struct {
 	Profiles
-	failRemove bool
+	failIDs map[string]bool
 }
 
-func (f failingProfiles) Remove(id string) error {
-	if f.failRemove {
+func (f *failingProfiles) Remove(id string) error {
+	if f.failIDs[id] {
 		return errors.New("disk on fire")
 	}
 	return f.Profiles.Remove(id)
@@ -325,23 +325,95 @@ func TestDeleteGroupDeletesEveryWorkspaceInIt(t *testing.T) {
 	}
 }
 
-func TestDeleteStopsWhenAProfileCannotBeRemoved(t *testing.T) {
+func TestDeleteCommitsBeforeRemovingFoldersAndAFolderLeftBehindIsSweptAtStart(t *testing.T) {
 	dir := t.TempDir()
 	sink := &recordingSink{}
-	profiles := failingProfiles{Profiles: NewDirProfiles(filepath.Join(dir, "profiles"))}
+	profiles := &failingProfiles{Profiles: NewDirProfiles(filepath.Join(dir, "profiles")), failIDs: map[string]bool{}}
 	clock := &fakeClock{t: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)}
 	s, err := Open(Options{Dir: dir, Profiles: profiles, Sink: sink, Now: clock.now})
 	if err != nil {
 		t.Fatal(err)
 	}
-	created, _ := s.CreateWorkspace(WorkspaceCreate{Name: "w", URL: "https://a.example"})
-	rev := s.Tree().Rev
-	profiles.failRemove = true
-	s.profiles = profiles
-	wantCode(t, deleteErr(s.DeleteWorkspace(created.Workspace.ID)), 500, CodeInternal)
+	g, _ := s.CreateGroup(GroupCreate{Name: "g"})
+	a, _ := s.CreateWorkspace(WorkspaceCreate{Name: "a", GroupID: &g.ID, URL: "https://a.example"})
+	b, _ := s.CreateWorkspace(WorkspaceCreate{Name: "b", GroupID: &g.ID, URL: "https://b.example"})
+	profiles.failIDs[b.Workspace.ID] = true
+	_, err = s.DeleteGroup(g.ID)
+	wantCode(t, err, 500, CodeInternal)
 	tree := s.Tree()
-	if tree.Rev != rev || len(tree.Workspaces) != 1 || len(tree.Tabs) != 1 {
-		t.Fatalf("a failed delete must change nothing: %+v", tree)
+	if len(tree.Groups) != 0 || len(tree.Workspaces) != 0 || len(tree.Tabs) != 0 {
+		t.Fatalf("the tree change is one commit and must not be half done: %+v", tree)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "profiles", a.Workspace.ID)); !os.IsNotExist(err) {
+		t.Fatal("the folder that could be removed is gone")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "profiles", b.Workspace.ID)); err != nil {
+		t.Fatal("the folder that could not be removed stays for the next start")
+	}
+	if ev := sink.events[len(sink.events)-1].(WebDeletedEvent); ev.Kind != "group" {
+		t.Fatalf("a delete that left a folder behind is still announced: %+v", ev)
+	}
+	profiles.failIDs = map[string]bool{}
+	gone, err := s.RemoveOrphanProfiles()
+	if err != nil || len(gone) != 1 || gone[0] != b.Workspace.ID {
+		t.Fatalf("orphans %v %v", gone, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "profiles", b.Workspace.ID)); !os.IsNotExist(err) {
+		t.Fatal("the orphan folder must be removed")
+	}
+}
+
+func TestOrphanScanTouchesOnlyUnownedWorkspaceFolders(t *testing.T) {
+	h := newHarness(t)
+	ws := h.workspace(t, "kept", nil)
+	root := filepath.Join(h.dir, "profiles")
+	for _, name := range []string{"w-0badf00d", "notes", "g-0badf00d", "w-xyz"} {
+		if err := os.MkdirAll(filepath.Join(root, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gone, err := h.RemoveOrphanProfiles()
+	if err != nil || len(gone) != 1 || gone[0] != "w-0badf00d" {
+		t.Fatalf("orphans %v %v", gone, err)
+	}
+	for _, name := range []string{ws.ID, "notes", "g-0badf00d", "w-xyz"} {
+		if _, err := os.Stat(filepath.Join(root, name)); err != nil {
+			t.Fatalf("%s must stay: %v", name, err)
+		}
+	}
+}
+
+func TestDeleteDoesNotHoldTheStoreLockWhileAProcessIsStopped(t *testing.T) {
+	h := newHarness(t)
+	ws := h.workspace(t, "w", nil)
+	h.tab(t, ws.ID, "https://a.example")
+	entered, release := make(chan struct{}), make(chan struct{})
+	h.SetWorkspaceStopper(func(string, []string) error {
+		close(entered)
+		<-release
+		return nil
+	})
+	done := make(chan error, 1)
+	go func() { _, err := h.DeleteWorkspace(ws.ID); done <- err }()
+	<-entered
+	treeRead := make(chan struct{})
+	go func() { h.Tree(); close(treeRead) }()
+	select {
+	case <-treeRead:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the store is locked while a Chromium is being killed")
+	}
+	_, err := h.CreateTab(ws.ID, TabCreate{URL: "https://b.example"})
+	wantCode(t, err, 409, CodeBusy)
+	if !h.Deleting(ws.ID) {
+		t.Fatal("a workspace being deleted says so")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if h.Deleting(ws.ID) {
+		t.Fatal("the mark is cleared when the delete ends")
 	}
 }
 

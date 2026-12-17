@@ -14,6 +14,9 @@ const (
 	CodeEncoderUnavailable = "encoder_unavailable"
 	// CodeStreamLimit is 429: the tab is not being streamed and MaxStreamedTabs tabs already are.
 	CodeStreamLimit = "stream_limit"
+	// CodeWebUnavailable is 503: the browser subsystem did not start, or the part a request needs
+	// is not available; the message names the cause.
+	CodeWebUnavailable = "web_unavailable"
 	// CodeFaviconNotFound is 404: the tab has no favicon on the box.
 	CodeFaviconNotFound = "favicon_not_found"
 	// CodeRTCFailed is 502: the WebRTC session could not be established.
@@ -36,6 +39,7 @@ const (
 	LogTreeWriteFailed  = "web_tree_write_failed"
 	LogTabExpired       = "web_tab_expired"
 	LogWorkspaceDeleted = "web_workspace_deleted"
+	LogProfileOrphaned  = "web_profile_orphaned"
 	LogGroupDeleted     = "web_group_deleted"
 	LogEventDropped     = "web_event_dropped"
 

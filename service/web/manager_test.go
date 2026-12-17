@@ -674,7 +674,7 @@ func TestDeleteWorkspaceStopsTheProcessBeforeRemovingTheFolder(t *testing.T) {
 	}
 }
 
-func TestDeleteGroupStopsEachWorkspaceBeforeItsFolder(t *testing.T) {
+func TestDeleteGroupStopsEveryWorkspaceBeforeAnyFolderGoes(t *testing.T) {
 	g := newMgr(t)
 	grp, err := g.store.CreateGroup(GroupCreate{Name: "G"})
 	if err != nil {
@@ -698,19 +698,19 @@ func TestDeleteGroupStopsEachWorkspaceBeforeItsFolder(t *testing.T) {
 	if len(events) != 4 {
 		t.Fatalf("events %v", events)
 	}
-	for _, id := range ids {
-		stop, remove := -1, -1
-		for i, e := range events {
+	lastStop, firstRemove := -1, len(events)
+	for i, e := range events {
+		for _, id := range ids {
 			if e == "stop "+id {
-				stop = i
+				lastStop = i
 			}
-			if e == "remove "+id {
-				remove = i
+			if e == "remove "+id && i < firstRemove {
+				firstRemove = i
 			}
 		}
-		if stop < 0 || remove < 0 || stop > remove {
-			t.Fatalf("workspace %s: stop must precede remove in %v", id, events)
-		}
+	}
+	if lastStop < 0 || lastStop > firstRemove {
+		t.Fatalf("every Chromium must stop before any folder goes: %v", events)
 	}
 }
 
@@ -838,5 +838,25 @@ func TestSessionCookiesSurviveTheProcessStopping(t *testing.T) {
 	}
 	if _, ok := params.Cookies[0]["size"]; ok {
 		t.Fatal("a field the protocol does not take was sent back")
+	}
+}
+
+func TestNothingStartsAfterShutdownBeginsAndAnExpiredContextStillStopsEveryChromium(t *testing.T) {
+	g := newMgr(t)
+	ws := g.workspace(t, "W")
+	g.tab(t, ws.ID, "https://a.example/")
+	if len(g.procs.Running()) != 1 {
+		t.Fatal("setup: one Chromium runs")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	g.Shutdown(ctx)
+	if len(g.procs.Running()) != 0 {
+		t.Fatal("an expired deadline still kills what runs")
+	}
+	_, err := g.ensureHub(context.Background(), ws.ID, nil)
+	var e Error
+	if !errors.As(err, &e) || e.Code != CodeWebUnavailable {
+		t.Fatalf("no browser starts after Shutdown begins: %v", err)
 	}
 }

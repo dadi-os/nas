@@ -84,12 +84,16 @@ type Store struct {
 	flushIn  time.Duration
 	dirty    *time.Timer
 	stopper  func(workspaceID string, tabs []string) error
+	// deleting is the ids of the workspaces and groups a delete is working on, under mu.
+	deleting map[string]bool
+	// holdObserver is told when a tab's attachments change; see SetHoldObserver.
+	holdObserver func(tab string)
 }
 
 // SetWorkspaceStopper installs the function that stops a workspace's Chromium and discards what
-// is kept for its tabs. Deleting a workspace calls it with the ids of the tabs that go with it
-// before removing the profile folder, and a failure stops the delete. It runs under the store's
-// lock, so it must not call the store. Set it before the store serves requests.
+// is kept for its tabs. Deleting a workspace or group calls it for each workspace, with the ids of
+// the tabs that go with it, before the tree changes, and a failure stops the delete. It runs
+// without the store's lock. Set it before the store serves requests.
 func (s *Store) SetWorkspaceStopper(stop func(workspaceID string, tabs []string) error) {
 	s.stopper = stop
 }
@@ -127,7 +131,7 @@ func Open(o Options) (*Store, error) {
 	if interval == 0 {
 		interval = tabStateInterval
 	}
-	s := &Store{path: path, profiles: o.Profiles, sink: o.Sink, now: o.Now, tree: tree, flushIn: o.FlushDelay}
+	s := &Store{deleting: map[string]bool{}, path: path, profiles: o.Profiles, sink: o.Sink, now: o.Now, tree: tree, flushIn: o.FlushDelay}
 	if s.flushIn == 0 {
 		s.flushIn = flushDelay
 	}
@@ -482,6 +486,9 @@ func (s *Store) UpdateGroup(id string, req GroupPatch) (Group, error) {
 		if g == nil {
 			return missing("group", id)
 		}
+		if err := s.refuseDeleting(id); err != nil {
+			return err
+		}
 		if req.Name != nil {
 			g.Name = name
 		}
@@ -500,66 +507,195 @@ func (s *Store) UpdateGroup(id string, req GroupPatch) (Group, error) {
 	return *s.tree.group(id), nil
 }
 
+// deletion is a delete in progress: the workspaces going, the group when a group goes, and the
+// ids of each workspace's tabs.
+type deletion struct {
+	group      string
+	workspaces []string
+	tabs       map[string][]string
+}
+
 // DeleteGroup deletes every workspace in the group, with its tabs, favorites and profile folder,
-// and the group itself. It returns how many favorites went.
+// and the group itself. It returns how many favorites went. See deleteAll for the order.
 func (s *Store) DeleteGroup(id string) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var gone []string
-	var favorites int
-	err := s.commit(func(t *Tree) error {
-		if t.group(id) == nil {
-			return missing("group", id)
-		}
-		for _, w := range t.Workspaces {
-			if w.GroupID != nil && *w.GroupID == id {
-				gone = append(gone, w.ID)
-			}
-		}
-		var err error
-		if favorites, err = s.removeWorkspaces(t, gone); err != nil {
-			return err
-		}
-		groups := t.Groups[:0]
-		for _, g := range t.Groups {
-			if g.ID != id {
-				groups = append(groups, g)
-			}
-		}
-		t.Groups = groups
-		return nil
-	})
+	favorites, err := s.deleteAll(id, "")
 	if err == nil {
-		slog.Info("web group deleted", "code", LogGroupDeleted, "group", id, "workspaces", len(gone), "favorites", favorites)
-		s.publishDeleted("group", id, favorites)
+		slog.Info("web group deleted", "code", LogGroupDeleted, "group", id, "favorites", favorites)
 	}
 	return favorites, err
 }
 
-func (s *Store) publishDeleted(kind, id string, favorites int) {
-	s.sink.Publish(WebDeletedEvent{Type: EventWebDeleted, Kind: kind, ID: id, FavoritesRemoved: favorites, Rev: s.tree.Rev, At: s.now().UTC()})
+// DeleteWorkspace deletes the workspace, its tabs, favorites, cookies, sign-ins and profile
+// folder. It returns how many favorites went.
+func (s *Store) DeleteWorkspace(id string) (int, error) {
+	favorites, err := s.deleteAll("", id)
+	if err == nil {
+		slog.Info("web workspace deleted", "code", LogWorkspaceDeleted, "workspace", id, "favorites", favorites)
+	}
+	return favorites, err
 }
 
-// removeWorkspaces deletes the profile folders, tabs and records of the named workspaces from t.
-// A folder that cannot be removed stops everything before the tree changes; deleting again
-// retries it. It returns how many favorites went with the tabs.
-func (s *Store) removeWorkspaces(t *Tree, ids []string) (int, error) {
-	drop := map[string]bool{}
-	for _, id := range ids {
-		if s.stopper != nil {
-			var tabs []string
-			for _, tab := range t.Tabs {
-				if tab.WorkspaceID == id {
-					tabs = append(tabs, tab.ID)
-				}
-			}
-			if err := s.stopper(id, tabs); err != nil {
+// deleteAll removes a group with its workspaces, or one workspace, in this order, never holding
+// the store's lock while a process is killed or a folder removed: every workspace is marked as
+// going (new tabs and moves into it are refused), every Chromium is stopped, the tree change is
+// committed in one write, and only then are the profile folders removed. A failure before the
+// commit leaves everything as it was; a folder that cannot be removed after it is reported, logged
+// web_profile_orphaned, and removed by RemoveOrphanProfiles at the next start.
+func (s *Store) deleteAll(group, workspace string) (int, error) {
+	d, err := s.beginDelete(group, workspace)
+	if err != nil {
+		return 0, err
+	}
+	defer s.endDelete(d)
+	if s.stopper != nil {
+		for _, id := range d.workspaces {
+			if err := s.stopper(id, d.tabs[id]); err != nil {
 				return 0, internal("stop browser of workspace %s: %v", id, err)
 			}
 		}
-		if err := s.profiles.Remove(id); err != nil {
-			return 0, internal("remove profile of workspace %s: %v", id, err)
+	}
+	s.mu.Lock()
+	var favorites int
+	err = s.commit(func(t *Tree) error {
+		if group != "" {
+			if t.group(group) == nil {
+				return missing("group", group)
+			}
+		} else if t.workspace(workspace) == nil {
+			return missing("workspace", workspace)
 		}
+		favorites = s.dropWorkspaces(t, d.workspaces)
+		if group != "" {
+			groups := t.Groups[:0]
+			for _, g := range t.Groups {
+				if g.ID != group {
+					groups = append(groups, g)
+				}
+			}
+			t.Groups = groups
+		}
+		return nil
+	})
+	rev := s.tree.Rev
+	s.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	var removeErr error
+	for _, id := range d.workspaces {
+		if err := s.profiles.Remove(id); err != nil {
+			slog.Error("web profile folder left behind", "code", LogProfileOrphaned, "workspace", id, "err", err)
+			removeErr = err
+		}
+	}
+	kind, id := "workspace", workspace
+	if group != "" {
+		kind, id = "group", group
+	}
+	s.sink.Publish(WebDeletedEvent{Type: EventWebDeleted, Kind: kind, ID: id, FavoritesRemoved: favorites, Rev: rev, At: s.now().UTC()})
+	if removeErr != nil {
+		return favorites, internal("deleted, but a profile folder could not be removed (%v); it is removed at the next start", removeErr)
+	}
+	return favorites, nil
+}
+
+func (s *Store) beginDelete(group, workspace string) (deletion, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := deletion{group: group, tabs: map[string][]string{}}
+	if group != "" {
+		if s.tree.group(group) == nil {
+			return d, missing("group", group)
+		}
+		for _, w := range s.tree.Workspaces {
+			if w.GroupID != nil && *w.GroupID == group {
+				d.workspaces = append(d.workspaces, w.ID)
+			}
+		}
+	} else {
+		if s.tree.workspace(workspace) == nil {
+			return d, missing("workspace", workspace)
+		}
+		d.workspaces = []string{workspace}
+	}
+	for _, id := range append([]string{group}, d.workspaces...) {
+		if id != "" && s.deleting[id] {
+			return d, Error{409, CodeBusy, id + " is already being deleted"}
+		}
+	}
+	for _, tab := range s.tree.Tabs {
+		d.tabs[tab.WorkspaceID] = append(d.tabs[tab.WorkspaceID], tab.ID)
+	}
+	if group != "" {
+		s.deleting[group] = true
+	}
+	for _, id := range d.workspaces {
+		s.deleting[id] = true
+	}
+	return d, nil
+}
+
+func (s *Store) endDelete(d deletion) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.deleting, d.group)
+	for _, id := range d.workspaces {
+		delete(s.deleting, id)
+	}
+}
+
+// Deleting reports whether the workspace or group is being deleted: it takes no new tabs, and
+// nothing may start its Chromium.
+func (s *Store) Deleting(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deleting[id]
+}
+
+func (s *Store) refuseDeleting(ids ...string) error {
+	for _, id := range ids {
+		if id != "" && s.deleting[id] {
+			return Error{409, CodeBusy, id + " is being deleted"}
+		}
+	}
+	return nil
+}
+
+// RemoveOrphanProfiles removes the profile folders under the profiles root that no workspace
+// owns, left by a delete that could not remove them or a crash between creating a folder and
+// saving the workspace. Each is logged web_profile_orphaned first. Only folders named like a
+// workspace id are touched. Call it before any Chromium starts.
+func (s *Store) RemoveOrphanProfiles() ([]string, error) {
+	names, err := s.profiles.List()
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	var orphans []string
+	for _, id := range names {
+		if s.tree.workspace(id) == nil && !s.deleting[id] {
+			orphans = append(orphans, id)
+		}
+	}
+	s.mu.Unlock()
+	var first error
+	for _, id := range orphans {
+		slog.Warn("web profile folder has no workspace; removing it", "code", LogProfileOrphaned, "workspace", id)
+		if err := s.profiles.Remove(id); err != nil {
+			slog.Error("remove orphan web profile failed", "code", LogProfileOrphaned, "workspace", id, "err", err)
+			if first == nil {
+				first = err
+			}
+		}
+	}
+	return orphans, first
+}
+
+// dropWorkspaces removes the named workspaces and their tabs from t and returns how many
+// favorites went with the tabs.
+func (s *Store) dropWorkspaces(t *Tree, ids []string) int {
+	drop := map[string]bool{}
+	for _, id := range ids {
 		drop[id] = true
 	}
 	workspaces := t.Workspaces[:0]
@@ -578,7 +714,7 @@ func (s *Store) removeWorkspaces(t *Tree, ids []string) (int, error) {
 		}
 	}
 	t.Tabs = tabs
-	return t.dropStaleFavorites(), nil
+	return t.dropStaleFavorites()
 }
 
 // dropStaleFavorites removes from Favorites the ids of tabs that no longer exist and returns how
@@ -629,6 +765,11 @@ func (s *Store) CreateWorkspace(req WorkspaceCreate) (WorkspaceCreated, error) {
 	err = s.commit(func(t *Tree) error {
 		if err := t.requireGroup(req.GroupID); err != nil {
 			return err
+		}
+		if req.GroupID != nil {
+			if err := s.refuseDeleting(*req.GroupID); err != nil {
+				return err
+			}
 		}
 		now := s.now().UTC()
 		w := Workspace{ID: newID("w", t.hasID), GroupID: req.GroupID, Name: name, Icon: icon, Color: color, CreatedAt: now,
@@ -703,6 +844,14 @@ func (s *Store) UpdateWorkspace(id string, req WorkspacePatch) (Workspace, error
 		if w == nil {
 			return missing("workspace", id)
 		}
+		if err := s.refuseDeleting(id); err != nil {
+			return err
+		}
+		if req.GroupID.Set && req.GroupID.Value != nil {
+			if err := s.refuseDeleting(*req.GroupID.Value); err != nil {
+				return err
+			}
+		}
 		if req.Name != nil {
 			w.Name = name
 		}
@@ -761,27 +910,6 @@ func (s *Store) Workspace(id string) (Workspace, bool) {
 	return *w, true
 }
 
-// DeleteWorkspace deletes the workspace, its tabs, favorites, cookies, sign-ins and profile
-// folder. It returns how many favorites went.
-func (s *Store) DeleteWorkspace(id string) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var favorites int
-	err := s.commit(func(t *Tree) error {
-		if t.workspace(id) == nil {
-			return missing("workspace", id)
-		}
-		var err error
-		favorites, err = s.removeWorkspaces(t, []string{id})
-		return err
-	})
-	if err == nil {
-		slog.Info("web workspace deleted", "code", LogWorkspaceDeleted, "workspace", id, "favorites", favorites)
-		s.publishDeleted("workspace", id, favorites)
-	}
-	return favorites, err
-}
-
 // place puts tab in its pinned partition: last when after is nil, first when it is "", else
 // after the named sibling.
 func placeTab(t *Tree, tab *Tab, after *string) error {
@@ -828,6 +956,9 @@ func (s *Store) CreateTabBy(workspace string, req TabCreate, createdBy string) (
 	err := s.commit(func(t *Tree) error {
 		if t.workspace(workspace) == nil {
 			return missing("workspace", workspace)
+		}
+		if err := s.refuseDeleting(workspace); err != nil {
+			return err
 		}
 		tab := s.newTab(t, workspace, req.URL, req.Pinned, s.now().UTC())
 		tab.CreatedBy = createdBy
@@ -893,6 +1024,9 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 		if req.WorkspaceID != nil && *req.WorkspaceID != tab.WorkspaceID {
 			if t.workspace(*req.WorkspaceID) == nil {
 				return missing("workspace", *req.WorkspaceID)
+			}
+			if err := s.refuseDeleting(*req.WorkspaceID, tab.WorkspaceID); err != nil {
+				return err
 			}
 			reopenedID := newID("t", t.hasID)
 			reopened := Tab{ID: reopenedID, WorkspaceID: *req.WorkspaceID, Pinned: pinned, Favorite: favorite, Where: WhereBox,
@@ -1053,6 +1187,9 @@ func (s *Store) AdoptTab(workspace string, seed TabSeed, after string) (Tab, err
 	err := s.commit(func(t *Tree) error {
 		if t.workspace(workspace) == nil {
 			return missing("workspace", workspace)
+		}
+		if err := s.refuseDeleting(workspace); err != nil {
+			return err
 		}
 		now := s.now().UTC()
 		tab := s.newTab(t, workspace, seed.URL, false, now)

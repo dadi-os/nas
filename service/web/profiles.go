@@ -16,6 +16,8 @@ type Profiles interface {
 	Remove(workspaceID string) error
 	// Dir is the folder Chromium runs on for the workspace.
 	Dir(workspaceID string) (string, error)
+	// List returns the ids of the folders that look like workspace profiles.
+	List() ([]string, error)
 }
 
 // dirProfiles keeps one folder per workspace under root.
@@ -47,4 +49,21 @@ func (d dirProfiles) Remove(workspaceID string) error {
 		return err
 	}
 	return os.RemoveAll(p)
+}
+
+func (d dirProfiles) List() ([]string, error) {
+	entries, err := os.ReadDir(d.root)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() && idPattern.MatchString(e.Name()) && e.Name()[0] == 'w' {
+			out = append(out, e.Name())
+		}
+	}
+	return out, nil
 }

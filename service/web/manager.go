@@ -113,6 +113,10 @@ type Manager struct {
 	imuIcons    sync.Mutex
 	iconCalls   map[string]*iconCall
 	iconFailed  map[string]time.Time
+	// resized holds the tabs a viewer sized while a paused task held them, under mu.
+	resized map[string]bool
+	// closing is set when Shutdown begins; no Chromium starts after it.
+	closing atomic.Bool
 	streamState
 }
 
@@ -137,8 +141,9 @@ func NewManager(c ManagerConfig) (*Manager, error) {
 		iconResolve: func(ctx context.Context, host string) ([]net.IP, error) {
 			return net.DefaultResolver.LookupIP(ctx, "ip", host)
 		},
-		iconBackoff: []time.Duration{time.Second, 4 * time.Second}, iconCalls: map[string]*iconCall{}, iconFailed: map[string]time.Time{}}
+		iconBackoff: []time.Duration{time.Second, 4 * time.Second}, iconCalls: map[string]*iconCall{}, iconFailed: map[string]time.Time{}, resized: map[string]bool{}}
 	m.initStreams(c)
+	c.Store.SetHoldObserver(m.holdChanged)
 	m.rtc = rtcState{transport: c.RTC, sessions: map[string]*rtcSession{}, perTab: map[string]int{}}
 	c.Store.SetWorkspaceStopper(m.removeWorkspace)
 	return m, nil
@@ -201,6 +206,7 @@ func (m *Manager) register(lt *liveTab) {
 func (m *Manager) unregister(lt *liveTab, reason error) {
 	m.mu.Lock()
 	delete(m.live, lt.id)
+	delete(m.resized, lt.id)
 	delete(m.iconSources, lt.id)
 	delete(m.target, targetKey(lt.workspace, lt.target))
 	m.mu.Unlock()
@@ -264,6 +270,12 @@ func (m *Manager) ensureHub(ctx context.Context, ws string, permissions map[stri
 	l := m.wsLock(ws)
 	l.Lock()
 	defer l.Unlock()
+	if m.closing.Load() {
+		return nil, Error{503, CodeWebUnavailable, "Nas is shutting down; no browser starts now"}
+	}
+	if m.store.Deleting(ws) {
+		return nil, Error{409, CodeBusy, "workspace " + ws + " is being deleted"}
+	}
 	m.mu.Lock()
 	h, restart := m.hubs[ws], m.crashed[ws]
 	m.mu.Unlock()
@@ -1129,7 +1141,11 @@ func (m *Manager) dropPrompts(tab, by string) {
 }
 
 // Shutdown freezes every live tab, so their snapshots are on disk, and stops every Chromium.
+// No Chromium starts once it begins. It stops waiting when ctx ends: the tabs not yet frozen stay
+// as the tree last recorded them (frozen at the next start) and each remaining Chromium is
+// killed without the graceful quit that saves its session cookies.
 func (m *Manager) Shutdown(ctx context.Context) {
+	m.closing.Store(true)
 	m.closeSessions(ClosedShutdown)
 	m.mu.Lock()
 	ids := make([]string, 0, len(m.live))
@@ -1150,7 +1166,13 @@ func (m *Manager) Shutdown(ctx context.Context) {
 		l.Unlock()
 	}
 	for _, ws := range m.procs.Running() {
-		if err := m.stopProcess(ws); err != nil {
+		var err error
+		if ctx.Err() != nil {
+			err = m.procs.Stop(ws)
+		} else {
+			err = m.stopProcess(ws)
+		}
+		if err != nil {
 			slog.Error("stop web profile at shutdown failed", "code", CodeInternal, "workspace", ws, "err", err)
 		}
 	}
