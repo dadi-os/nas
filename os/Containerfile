@@ -4,6 +4,7 @@ WORKDIR /src
 COPY service/go.mod service/go.sum ./
 COPY service/*.go ./
 COPY service/helpers ./helpers
+COPY service/web ./web
 RUN CGO_ENABLED=0 go build -o /nas .
 
 # Headscale and the Tailscale rpm below are pinned as a pair; os/test/mesh-smoke.sh gates every change to either.
