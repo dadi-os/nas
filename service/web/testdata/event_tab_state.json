@@ -1,5 +1,5 @@
 {
   "type": "tab_state", "tab": "t-a0000002", "rev": 42, "state": "live", "url": "https://school.example/quiz/7?q=2",
   "title": "Quiz 7, question 2", "loading": false, "can_back": true, "can_forward": false,
-  "favicon_url": "https://school.example/favicon.ico", "snapshot_version": 1, "expires_at": "2026-12-18T02:00:00Z"
+  "favicon_url": "/web/tabs/t-a0000002/favicon?v=9c01d7e2a4b86f35", "snapshot_version": 1, "expires_at": "2026-12-18T02:00:00Z"
 }

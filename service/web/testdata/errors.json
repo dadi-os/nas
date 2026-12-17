@@ -9,5 +9,6 @@
   "profile_unavailable": {"status": 502, "body": {"error": {"type": "profile_unavailable", "message": "chromium did not start: <stderr>"}}},
   "encoder_unavailable": {"status": 503, "body": {"error": {"type": "encoder_unavailable", "message": "no video encoder opened"}}},
   "stream_limit": {"status": 429, "body": {"error": {"type": "stream_limit", "message": "2 tabs are already streamed; close one first"}}},
-  "rtc_failed": {"status": 502, "body": {"error": {"type": "rtc_failed", "message": "could not establish the session"}}}
+  "rtc_failed": {"status": 502, "body": {"error": {"type": "rtc_failed", "message": "could not establish the session"}}},
+  "favicon_not_found": {"status": 404, "body": {"error": {"type": "favicon_not_found", "message": "tab t-a0000002 has no favicon"}}}
 }

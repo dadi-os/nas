@@ -8,6 +8,7 @@ import (
 // Event types published on GET /events.
 const (
 	EventWebChanged      = "web_changed"
+	EventWebDeleted      = "web_deleted"
 	EventTabState        = "tab_state"
 	EventTabPrompt       = "tab_prompt"
 	EventTabPromptClosed = "tab_prompt_closed"
@@ -21,6 +22,18 @@ type WebChangedEvent struct {
 	Type string    `json:"type"`
 	Rev  int64     `json:"rev"`
 	At   time.Time `json:"at"`
+}
+
+// WebDeletedEvent says a workspace or group was deleted and how many favorites went with it,
+// so every client can tell its user. It accompanies the web_changed event of the same commit.
+// Kind is workspace or group.
+type WebDeletedEvent struct {
+	Type             string    `json:"type"`
+	Kind             string    `json:"kind"`
+	ID               string    `json:"id"`
+	FavoritesRemoved int       `json:"favorites_removed"`
+	Rev              int64     `json:"rev"`
+	At               time.Time `json:"at"`
 }
 
 // TabStateEvent carries every volatile field of a tab; a client replaces them on the tab it

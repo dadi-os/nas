@@ -14,6 +14,8 @@ const (
 	CodeEncoderUnavailable = "encoder_unavailable"
 	// CodeStreamLimit is 429: the tab is not being streamed and MaxStreamedTabs tabs already are.
 	CodeStreamLimit = "stream_limit"
+	// CodeFaviconNotFound is 404: the tab has no favicon on the box.
+	CodeFaviconNotFound = "favicon_not_found"
 	// CodeRTCFailed is 502: the WebRTC session could not be established.
 	CodeRTCFailed = "rtc_failed"
 )

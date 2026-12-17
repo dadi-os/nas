@@ -20,6 +20,14 @@ const (
 	TabCrashed TabState = "crashed"
 )
 
+// WhereBox is the only value of Tab.Where today: the tab's page runs in a Chromium on the box.
+// The local engine adds another value later.
+const WhereBox = "box"
+
+// WorkspaceColors is the fixed palette of Workspace.Color. A client maps each token to its own
+// shade; the server stores only the token.
+var WorkspaceColors = []string{"red", "orange", "yellow", "green", "teal", "blue", "purple", "pink", "gray"}
+
 // Group holds workspaces. It is flat: groups never contain groups.
 type Group struct {
 	ID   string `json:"id"`
@@ -34,6 +42,12 @@ type Workspace struct {
 	// GroupID is null for a workspace that sits at the top level.
 	GroupID *string `json:"group_id"`
 	Name    string  `json:"name"`
+	// Icon is an emoji (up to 8 characters, no letters or digits) or a symbol name (lowercase
+	// letters, digits and hyphens, up to 32 characters). Omitted when none is set: the client
+	// derives a neutral look.
+	Icon string `json:"icon,omitempty"`
+	// Color is one of WorkspaceColors. Omitted when none is set.
+	Color string `json:"color,omitempty"`
 	// Order is the zero-based position among the workspaces of the same group (or among the
 	// top-level ones).
 	Order     int       `json:"order"`
@@ -50,18 +64,27 @@ type Attachment struct {
 	Status string `json:"status"`
 }
 
-// Tab is a page in a workspace. Pinned tabs sort above unpinned ones and never expire.
+// Tab is a page in a workspace. Pinned tabs sort above unpinned ones and never expire. A
+// favorite is a pinned tab that is also listed in Tree.Favorites.
 type Tab struct {
 	ID          string `json:"id"`
 	WorkspaceID string `json:"workspace_id"`
 	// Order is the zero-based position among the tabs of the same workspace and pinned flag.
-	Order  int      `json:"order"`
-	Pinned bool     `json:"pinned"`
-	State  TabState `json:"state"`
+	Order  int  `json:"order"`
+	Pinned bool `json:"pinned"`
+	// Favorite implies Pinned and never expires. A favorite keeps its Order among the pinned
+	// tabs of its workspace, so unfavoriting returns it to that place; its place among all
+	// favorites is its index in Tree.Favorites.
+	Favorite bool `json:"favorite"`
+	// Where is WhereBox.
+	Where string   `json:"where"`
+	State TabState `json:"state"`
 	// Loading is true while the page navigates, over any state.
-	Loading    bool   `json:"loading"`
-	URL        string `json:"url"`
-	Title      string `json:"title"`
+	Loading bool   `json:"loading"`
+	URL     string `json:"url"`
+	Title   string `json:"title"`
+	// FaviconURL is the relative path /web/tabs/{id}/favicon?v=<version>, present once the box
+	// holds an icon for the page; the version changes when the icon does.
 	FaviconURL string `json:"favicon_url,omitempty"`
 	// SnapshotVersion is 0 until a snapshot exists and changes whenever it is replaced.
 	SnapshotVersion int  `json:"snapshot_version"`
@@ -91,7 +114,9 @@ type Tree struct {
 	Rev        int64       `json:"rev"`
 	Groups     []Group     `json:"groups"`
 	Workspaces []Workspace `json:"workspaces"`
-	Tabs       []Tab       `json:"tabs"`
+	// Favorites lists the ids of the tabs with Favorite set, in display order across workspaces.
+	Favorites []string `json:"favorites"`
+	Tabs      []Tab    `json:"tabs"`
 }
 
 // TabDetail is GET /web/tabs/{id}: the tab and its open prompts.
@@ -134,11 +159,20 @@ func (n *NullableString) UnmarshalJSON(b []byte) error {
 }
 
 // WorkspaceCreate is the body of POST /web/workspaces. Name is required. GroupID null or absent
-// puts the workspace at the top level. URL, when present, opens the workspace's first tab.
+// puts the workspace at the top level. URL, when present, opens the workspace's first tab. Icon
+// and Color are validated as on Workspace.
 type WorkspaceCreate struct {
 	Name    string  `json:"name"`
 	GroupID *string `json:"group_id,omitempty"`
 	URL     string  `json:"url,omitempty"`
+	Icon    string  `json:"icon,omitempty"`
+	Color   string  `json:"color,omitempty"`
+}
+
+// DeleteResult is the body of the 200 answer to DELETE /web/workspaces/{id} and
+// DELETE /web/groups/{id}: how many favorites went with what was deleted.
+type DeleteResult struct {
+	FavoritesRemoved int `json:"favorites_removed"`
 }
 
 // WorkspaceCreated is the response of POST /web/workspaces; Tab is present when a URL was given.
@@ -154,6 +188,9 @@ type WorkspacePatch struct {
 	Name    *string        `json:"name,omitempty"`
 	GroupID NullableString `json:"group_id"`
 	Order   *int           `json:"order,omitempty"`
+	// Icon and Color replace the workspace's; an empty string clears them.
+	Icon  *string `json:"icon,omitempty"`
+	Color *string `json:"color,omitempty"`
 	// Permissions replaces the whole permission policy; an empty object denies everything.
 	Permissions *map[string]string `json:"permissions,omitempty"`
 }
@@ -198,11 +235,18 @@ type TabCreate struct {
 // TabPatch is the body of PATCH /web/tabs/{id}. Pinned and After change the tab in place. A
 // WorkspaceID other than the tab's own moves it: the tab is reopened in the destination
 // profile under a new id. Pinning places a tab last among the pinned; unpinning places it first
-// among the unpinned and starts its 36 hours afresh.
+// among the unpinned, starts its 36 hours afresh and clears Favorite.
+//
+// Favorite true pins the tab and lists it in Tree.Favorites at FavoriteAfter: absent puts it
+// last, null first, a tab id after that favorite. FavoriteAfter alone moves a favorite. Favorite
+// false removes it from the list and leaves it pinned where it was. A move keeps Favorite and
+// the tab's place in the list. Only a user can set Favorite.
 type TabPatch struct {
-	Pinned      *bool   `json:"pinned,omitempty"`
-	After       *string `json:"after,omitempty"`
-	WorkspaceID *string `json:"workspace_id,omitempty"`
+	Pinned        *bool          `json:"pinned,omitempty"`
+	After         *string        `json:"after,omitempty"`
+	WorkspaceID   *string        `json:"workspace_id,omitempty"`
+	Favorite      *bool          `json:"favorite,omitempty"`
+	FavoriteAfter NullableString `json:"favorite_after"`
 }
 
 // TabPatched is the response of PATCH /web/tabs/{id}. Reopened is true when the tab moved to

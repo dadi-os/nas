@@ -57,6 +57,9 @@ func TestFixturesRoundTrip(t *testing.T) {
 		{"tab_patched_moved.json", &TabPatched{}},
 		{"workspace_created.json", &WorkspaceCreated{}},
 		{"event_web_changed.json", &WebChangedEvent{}},
+		{"event_web_deleted.json", &WebDeletedEvent{}},
+		{"workspace_deleted.json", &DeleteResult{}},
+		{"workspace_create_identity.json", &WorkspaceCreate{}},
 		{"event_tab_state.json", &TabStateEvent{}},
 		{"event_tab_prompt_closed.json", &TabPromptClosedEvent{}},
 		{"event_tab_download.json", &TabDownloadEvent{}},
@@ -209,7 +212,7 @@ func TestErrorFixtures(t *testing.T) {
 	}
 	strictDecode(t, fixture(t, "errors.json"), &all)
 	for _, code := range []string{CodeInvalidRequest, CodeNotFound, CodeConflict, CodeBusy, CodeInternal,
-		CodeFrozen, CodePromptClosed, CodeProfileUnavailable, CodeEncoderUnavailable, CodeRTCFailed, CodeStreamLimit} {
+		CodeFrozen, CodePromptClosed, CodeProfileUnavailable, CodeEncoderUnavailable, CodeRTCFailed, CodeStreamLimit, CodeFaviconNotFound} {
 		e, ok := all[code]
 		if !ok {
 			t.Errorf("no error fixture for %s", code)
@@ -226,5 +229,41 @@ func TestWorkspacePatchPermissionsFixtureDecodes(t *testing.T) {
 	strictDecode(t, fixture(t, "workspace_patch_permissions.json"), &p)
 	if p.Permissions == nil || (*p.Permissions)["geolocation"] != PermissionGranted {
 		t.Fatalf("%+v", p)
+	}
+}
+
+func TestTabPatchFavoriteFixturesDecode(t *testing.T) {
+	var after, first TabPatch
+	strictDecode(t, fixture(t, "tab_patch_favorite.json"), &after)
+	strictDecode(t, fixture(t, "tab_patch_favorite_first.json"), &first)
+	if after.Favorite == nil || !*after.Favorite || !after.FavoriteAfter.Set || after.FavoriteAfter.Value == nil || *after.FavoriteAfter.Value != "t-a0000001" {
+		t.Fatalf("%+v", after)
+	}
+	if first.Favorite == nil || !first.FavoriteAfter.Set || first.FavoriteAfter.Value != nil {
+		t.Fatalf("%+v", first)
+	}
+}
+
+func TestWorkspacePatchIdentityFixtureDecodes(t *testing.T) {
+	var p WorkspacePatch
+	strictDecode(t, fixture(t, "workspace_patch_identity.json"), &p)
+	if p.Icon == nil || *p.Icon != "flask" || p.Color == nil || *p.Color != "teal" {
+		t.Fatalf("%+v", p)
+	}
+}
+
+func TestTreeFixtureFavoritesAndIdentity(t *testing.T) {
+	var tree Tree
+	strictDecode(t, fixture(t, "tree.json"), &tree)
+	if len(tree.Favorites) != 1 {
+		t.Fatalf("favorites %v", tree.Favorites)
+	}
+	for _, tab := range tree.Tabs {
+		if tab.Favorite != (tab.ID == tree.Favorites[0]) || (tab.Favorite && !tab.Pinned) || tab.Where != WhereBox {
+			t.Errorf("tab %s favorite=%v pinned=%v where=%q", tab.ID, tab.Favorite, tab.Pinned, tab.Where)
+		}
+	}
+	if err := validateTree(tree); err != nil {
+		t.Fatal(err)
 	}
 }
