@@ -64,6 +64,9 @@ func TestFixturesRoundTrip(t *testing.T) {
 		{"rtc_offer_request.json", &RTCOfferRequest{}},
 		{"rtc_offer_response.json", &RTCOfferResponse{}},
 		{"datachannel_move.json", &PointerMessage{}},
+		{"tab_navigate_url.json", &TabNavigate{}},
+		{"tab_navigate_action.json", &TabNavigate{}},
+		{"prompt_answer.json", &PromptAnswer{}},
 	}
 	for _, c := range cases {
 		t.Run(c.file, func(t *testing.T) { assertRoundTrip(t, c.file, c.into) })
@@ -193,5 +196,13 @@ func TestErrorFixtures(t *testing.T) {
 		if e.Body.Error.Type != code || e.Body.Error.Message == "" {
 			t.Errorf("fixture %s: body %+v", code, e.Body)
 		}
+	}
+}
+
+func TestWorkspacePatchPermissionsFixtureDecodes(t *testing.T) {
+	var p WorkspacePatch
+	strictDecode(t, fixture(t, "workspace_patch_permissions.json"), &p)
+	if p.Permissions == nil || (*p.Permissions)["geolocation"] != PermissionGranted {
+		t.Fatalf("%+v", p)
 	}
 }

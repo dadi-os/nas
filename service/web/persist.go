@@ -130,6 +130,9 @@ func validateTree(t Tree) error {
 		if err := validateName(w.Name); err != nil {
 			return fmt.Errorf("workspace %s: %w", w.ID, err)
 		}
+		if err := validatePermissions(w.Permissions); err != nil {
+			return fmt.Errorf("workspace %s: %w", w.ID, err)
+		}
 		partition := "workspaces:"
 		if w.GroupID != nil {
 			if !groups[*w.GroupID] {

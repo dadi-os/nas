@@ -38,6 +38,9 @@ type Workspace struct {
 	// top-level ones).
 	Order     int       `json:"order"`
 	CreatedAt time.Time `json:"created_at"`
+	// Permissions is the workspace's permission policy: permission name to granted or denied,
+	// applied to every tab. A permission not named is denied. Omitted when empty.
+	Permissions map[string]string `json:"permissions,omitempty"`
 }
 
 // Attachment says a helper task holds a tab. Status is the task's helper status: working,
@@ -148,6 +151,30 @@ type WorkspacePatch struct {
 	Name    *string        `json:"name,omitempty"`
 	GroupID NullableString `json:"group_id"`
 	Order   *int           `json:"order,omitempty"`
+	// Permissions replaces the whole permission policy; an empty object denies everything.
+	Permissions *map[string]string `json:"permissions,omitempty"`
+}
+
+// TabNavigate is the body of POST /web/tabs/{id}/navigate: exactly one of URL (http, https or
+// about:blank) and Action (back, forward, reload or stop).
+type TabNavigate struct {
+	URL    string `json:"url,omitempty"`
+	Action string `json:"action,omitempty"`
+}
+
+// Navigation actions.
+const (
+	NavBack    = "back"
+	NavForward = "forward"
+	NavReload  = "reload"
+	NavStop    = "stop"
+)
+
+// PromptAnswer is the body of POST /web/tabs/{id}/prompts/{pid} for a dialog or beforeunload
+// prompt: Accept answers OK (or leave the page); Text is the reply to a prompt() dialog.
+type PromptAnswer struct {
+	Accept bool   `json:"accept"`
+	Text   string `json:"text,omitempty"`
 }
 
 // TabCreate is the body of POST /web/workspaces/{id}/tabs. After is the id of the tab to

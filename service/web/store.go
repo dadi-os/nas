@@ -79,6 +79,15 @@ type Store struct {
 	throttle *tabThrottle
 	flushIn  time.Duration
 	dirty    *time.Timer
+	stopper  func(workspaceID string, tabs []string) error
+}
+
+// SetWorkspaceStopper installs the function that stops a workspace's Chromium and discards what
+// is kept for its tabs. Deleting a workspace calls it with the ids of the tabs that go with it
+// before removing the profile folder, and a failure stops the delete. It runs under the store's
+// lock, so it must not call the store. Set it before the store serves requests.
+func (s *Store) SetWorkspaceStopper(stop func(workspaceID string, tabs []string) error) {
+	s.stopper = stop
 }
 
 // Open loads the tree under o.Dir, creating it when absent. A tree file that is damaged or
@@ -492,6 +501,17 @@ func (s *Store) DeleteGroup(id string) error {
 func (s *Store) removeWorkspaces(t *Tree, ids []string) error {
 	drop := map[string]bool{}
 	for _, id := range ids {
+		if s.stopper != nil {
+			var tabs []string
+			for _, tab := range t.Tabs {
+				if tab.WorkspaceID == id {
+					tabs = append(tabs, tab.ID)
+				}
+			}
+			if err := s.stopper(id, tabs); err != nil {
+				return internal("stop browser of workspace %s: %v", id, err)
+			}
+		}
 		if err := s.profiles.Remove(id); err != nil {
 			return internal("remove profile of workspace %s: %v", id, err)
 		}
@@ -583,8 +603,13 @@ func (s *Store) newTab(t *Tree, workspace, rawURL string, pinned bool, now time.
 
 // UpdateWorkspace renames, regroups or reorders a workspace.
 func (s *Store) UpdateWorkspace(id string, req WorkspacePatch) (Workspace, error) {
-	if req.Name == nil && !req.GroupID.Set && req.Order == nil {
+	if req.Name == nil && !req.GroupID.Set && req.Order == nil && req.Permissions == nil {
 		return Workspace{}, invalid("nothing to change")
+	}
+	if req.Permissions != nil {
+		if err := validatePermissions(*req.Permissions); err != nil {
+			return Workspace{}, invalid("%v", err)
+		}
 	}
 	var name string
 	if req.Name != nil {
@@ -602,6 +627,15 @@ func (s *Store) UpdateWorkspace(id string, req WorkspacePatch) (Workspace, error
 		}
 		if req.Name != nil {
 			w.Name = name
+		}
+		if req.Permissions != nil {
+			w.Permissions = nil
+			if len(*req.Permissions) > 0 {
+				w.Permissions = map[string]string{}
+				for k, v := range *req.Permissions {
+					w.Permissions[k] = v
+				}
+			}
 		}
 		group := w.GroupID
 		if req.GroupID.Set {
@@ -630,6 +664,17 @@ func (s *Store) UpdateWorkspace(id string, req WorkspacePatch) (Workspace, error
 		return Workspace{}, err
 	}
 	return *s.tree.workspace(id), nil
+}
+
+// Workspace returns one workspace.
+func (s *Store) Workspace(id string) (Workspace, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := s.tree.workspace(id)
+	if w == nil {
+		return Workspace{}, false
+	}
+	return *w, true
 }
 
 // DeleteWorkspace deletes the workspace, its tabs, cookies, sign-ins and profile folder.
@@ -818,6 +863,49 @@ func (s *Store) DeleteTab(id string) error {
 		s.throttle.forget(id)
 	}
 	return err
+}
+
+// TabSeed describes a tab created by the browser itself, as a popup is.
+type TabSeed struct {
+	URL       string
+	CreatedBy string
+	OpenedBy  string
+	State     TabState
+	Attached  []Attachment
+}
+
+// AdoptTab adds a tab that already exists in Chromium, such as a popup, right after the tab
+// named after in its workspace's unpinned tabs (last when after is empty or not found).
+func (s *Store) AdoptTab(workspace string, seed TabSeed, after string) (Tab, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out Tab
+	err := s.commit(func(t *Tree) error {
+		if t.workspace(workspace) == nil {
+			return missing("workspace", workspace)
+		}
+		now := s.now().UTC()
+		tab := s.newTab(t, workspace, seed.URL, false, now)
+		tab.State, tab.CreatedBy, tab.OpenedBy = seed.State, seed.CreatedBy, seed.OpenedBy
+		tab.Attached = append([]Attachment{}, seed.Attached...)
+		t.Tabs = append(t.Tabs, tab)
+		added := &t.Tabs[len(t.Tabs)-1]
+		var anchor *string
+		for _, sib := range t.siblingTabs(workspace, false, tab.ID) {
+			if sib.ID == after {
+				anchor = &after
+			}
+		}
+		if err := placeTab(t, added, anchor); err != nil {
+			return err
+		}
+		out = *added
+		return nil
+	})
+	if err != nil {
+		return Tab{}, err
+	}
+	return exposeTab(*s.tree.tab(out.ID)), nil
 }
 
 // SetAttached records which helper tasks hold a tab.

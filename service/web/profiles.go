@@ -14,6 +14,8 @@ type Profiles interface {
 	// Remove deletes the folder with its cookies and sign-ins; removing a missing one is not an
 	// error.
 	Remove(workspaceID string) error
+	// Dir is the folder Chromium runs on for the workspace.
+	Dir(workspaceID string) (string, error)
 }
 
 // dirProfiles keeps one folder per workspace under root.
@@ -28,6 +30,8 @@ func (d dirProfiles) path(workspaceID string) (string, error) {
 	}
 	return filepath.Join(d.root, workspaceID), nil
 }
+
+func (d dirProfiles) Dir(workspaceID string) (string, error) { return d.path(workspaceID) }
 
 func (d dirProfiles) Allocate(workspaceID string) error {
 	p, err := d.path(workspaceID)
