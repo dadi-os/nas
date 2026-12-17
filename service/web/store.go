@@ -18,8 +18,12 @@ import (
 	"unicode"
 )
 
-// TabLifetime is how long an unpinned tab lives after its last activity.
-const TabLifetime = 36 * time.Hour
+// Tab lifetimes: an unpinned tab of Ankur's lives UserTabLifetime after its last use, an agent's
+// tab AgentTabLifetime.
+const (
+	UserTabLifetime  = 36 * time.Hour
+	AgentTabLifetime = time.Hour
+)
 
 const (
 	maxNameRunes = 80
@@ -88,13 +92,9 @@ type Store struct {
 	deleting map[string]bool
 	// agentMu serializes EnsureAgentWorkspace so one agent never gets two workspaces.
 	agentMu sync.Mutex
-	// agentTasks is, per agent, the helper tasks that keep its workspace live, under mu.
-	agentTasks map[string]map[string]bool
 	// legacyGrouped is the workspaces a schema 1 tree had in groups, until adoption has reported
 	// which of them no agent claimed. BRIDGE.
 	legacyGrouped []string
-	// holdObserver is told when a tab's attachments change; see SetHoldObserver.
-	holdObserver func(tab string)
 }
 
 // SetWorkspaceStopper installs the function that stops a workspace's Chromium and discards what
@@ -121,11 +121,11 @@ func Open(o Options) (*Store, error) {
 		return nil, err
 	}
 	if migrated != nil {
-		backup, err := backupLegacyTree(path)
+		backup, err := backupLegacyTree(path, migrated.From)
 		if err != nil {
 			return nil, fmt.Errorf("back up %s before migrating it: %w", path, err)
 		}
-		slog.Info("web tree schema 1 kept for a rollback", "code", LogTreeMigrated, "backup", backup)
+		slog.Info("web tree kept for a rollback", "code", LogTreeMigrated, "backup", backup)
 		if err := writeTree(path, tree); err != nil {
 			return nil, fmt.Errorf("write migrated %s: %w", path, err)
 		}
@@ -136,16 +136,13 @@ func Open(o Options) (*Store, error) {
 		if tab.State == TabLive || tab.State == TabWaking {
 			tab.State, tab.Loading = TabFrozen, false
 		}
-		if tab.Attached == nil {
-			tab.Attached = []Attachment{}
-		}
 		tab.Where = WhereBox
 	}
 	if tree.Favorites == nil {
 		tree.Favorites = []string{}
 	}
 	normalize(&tree)
-	applyLive(&tree, nil)
+	applyLive(&tree)
 	var grouped []string
 	if migrated != nil {
 		grouped = migrated.Grouped
@@ -154,7 +151,7 @@ func Open(o Options) (*Store, error) {
 	if interval == 0 {
 		interval = tabStateInterval
 	}
-	s := &Store{legacyGrouped: grouped, deleting: map[string]bool{}, agentTasks: map[string]map[string]bool{}, path: path, profiles: o.Profiles, sink: o.Sink, now: o.Now, tree: tree, flushIn: o.FlushDelay}
+	s := &Store{legacyGrouped: grouped, deleting: map[string]bool{}, path: path, profiles: o.Profiles, sink: o.Sink, now: o.Now, tree: tree, flushIn: o.FlushDelay}
 	if s.flushIn == 0 {
 		s.flushIn = flushDelay
 	}
@@ -226,9 +223,6 @@ func (t Tree) clone() Tree {
 		Workspaces: append([]Workspace{}, t.Workspaces...),
 		Favorites:  append([]string{}, t.Favorites...),
 		Tabs:       append([]Tab{}, t.Tabs...)}
-	for i := range c.Tabs {
-		c.Tabs[i].Attached = append([]Attachment{}, c.Tabs[i].Attached...)
-	}
 	return c
 }
 
@@ -325,11 +319,27 @@ func (s *Store) view(t Tree) Tree {
 	return out
 }
 
+// isAgentTab reports whether an agent made the tab: it lives AgentTabLifetime and is never
+// frozen, pinned or favorited.
+func isAgentTab(t Tab) bool { return strings.HasPrefix(t.CreatedBy, "agent:") }
+
+func lifetimeOf(t Tab) time.Duration {
+	if isAgentTab(t) {
+		return AgentTabLifetime
+	}
+	return UserTabLifetime
+}
+
+// exposeTab fills the fields a client reads that are computed: expires_at and domain.
 func exposeTab(t Tab) Tab {
 	t.ExpiresAt = nil
 	if !t.Pinned {
-		at := t.LastActiveAt.Add(TabLifetime)
+		at := t.LastUsedAt.Add(lifetimeOf(t))
 		t.ExpiresAt = &at
+	}
+	t.Domain = ""
+	if u, err := url.Parse(t.URL); err == nil {
+		t.Domain = u.Hostname()
 	}
 	return t
 }
@@ -349,7 +359,7 @@ func (s *Store) commit(fn func(t *Tree) error) error {
 		return err
 	}
 	normalize(&next)
-	applyLive(&next, s.agentTasks)
+	applyLive(&next)
 	next.Rev++
 	if err := writeTree(s.path, next); err != nil {
 		slog.Error("write web tree failed", "code", LogTreeWriteFailed, "err", err)
@@ -655,8 +665,7 @@ func (s *Store) createWorkspace(req WorkspaceCreate, owner *Owner) (WorkspaceCre
 // newTab builds a tab, last in its pinned partition of workspace.
 func (s *Store) newTab(t *Tree, workspace, rawURL string, pinned bool, now time.Time) Tab {
 	return Tab{ID: newID("t", t.hasID), WorkspaceID: workspace, Order: len(t.siblingTabs(workspace, pinned, "")),
-		Pinned: pinned, Where: WhereBox, State: TabFrozen, URL: rawURL, CreatedBy: "user", CreatedAt: now, LastActiveAt: now,
-		Attached: []Attachment{}}
+		Pinned: pinned, Where: WhereBox, State: TabFrozen, URL: rawURL, CreatedBy: "user", CreatedAt: now, LastUsedAt: now}
 }
 
 // UpdateWorkspace renames or reorders a workspace, or changes its look or permission policy.
@@ -816,7 +825,6 @@ func (s *Store) Tab(id string) (TabDetail, error) {
 		return TabDetail{}, missing("tab", id)
 	}
 	out := exposeTab(*tab)
-	out.Attached = append([]Attachment{}, out.Attached...)
 	return TabDetail{Tab: out, Prompts: []Prompt{}}, nil
 }
 
@@ -862,7 +870,7 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 			reopenedID := newID("t", t.hasID)
 			reopened := Tab{ID: reopenedID, WorkspaceID: *req.WorkspaceID, Pinned: pinned, Favorite: favorite, Where: WhereBox,
 				State: TabFrozen, URL: tab.URL, Title: tab.Title, FaviconURL: movedFavicon(tab.FaviconURL, reopenedID), CreatedBy: tab.CreatedBy,
-				CreatedAt: now, LastActiveAt: now, Attached: []Attachment{}}
+				CreatedAt: now, LastUsedAt: now}
 			if tab.Favorite {
 				if err := t.replaceFavorite(id, reopened.ID, favorite); err != nil {
 					return err
@@ -897,7 +905,7 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 			if pinned != tab.Pinned {
 				tab.Pinned = pinned
 				if !pinned {
-					tab.LastActiveAt = now
+					tab.LastUsedAt = now
 					if after == nil {
 						empty := ""
 						after = &empty
@@ -1006,7 +1014,6 @@ type TabSeed struct {
 	CreatedBy string
 	OpenedBy  string
 	State     TabState
-	Attached  []Attachment
 }
 
 // AdoptTab adds a tab that already exists in Chromium, such as a popup, right after the tab
@@ -1025,7 +1032,6 @@ func (s *Store) AdoptTab(workspace string, seed TabSeed, after string) (Tab, err
 		now := s.now().UTC()
 		tab := s.newTab(t, workspace, seed.URL, false, now)
 		tab.State, tab.CreatedBy, tab.OpenedBy = seed.State, seed.CreatedBy, seed.OpenedBy
-		tab.Attached = append([]Attachment{}, seed.Attached...)
 		t.Tabs = append(t.Tabs, tab)
 		added := &t.Tabs[len(t.Tabs)-1]
 		var anchor *string
@@ -1044,20 +1050,6 @@ func (s *Store) AdoptTab(workspace string, seed TabSeed, after string) (Tab, err
 		return Tab{}, err
 	}
 	return exposeTab(*s.tree.tab(out.ID)), nil
-}
-
-// SetAttached records which helper tasks hold a tab.
-func (s *Store) SetAttached(id string, attached []Attachment) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.commit(func(t *Tree) error {
-		tab := t.tab(id)
-		if tab == nil {
-			return missing("tab", id)
-		}
-		tab.Attached = append([]Attachment{}, attached...)
-		return nil
-	})
 }
 
 // TabUpdate changes the volatile fields of a tab; nil fields are left alone. Activity moves the
@@ -1122,15 +1114,34 @@ func (s *Store) UpdateTab(id string, u TabUpdate) error {
 		tab.CanForward = *u.CanForward
 	}
 	if u.Activity {
-		tab.LastActiveAt = s.now().UTC()
+		tab.LastUsedAt = s.now().UTC()
 	}
-	t := exposeTab(*tab)
-	s.throttle.send(TabStateEvent{Type: EventTabState, Tab: t.ID, Rev: s.tree.Rev, State: t.State, URL: t.URL,
-		Title: t.Title, Loading: t.Loading, CanBack: t.CanBack, CanForward: t.CanForward, FaviconURL: t.FaviconURL,
-		SnapshotVersion: t.SnapshotVersion, CrashReason: t.CrashReason, ExpiresAt: t.ExpiresAt})
+	s.sendState(*tab)
 	if s.dirty == nil {
 		s.dirty = time.AfterFunc(s.flushIn, s.flush)
 	}
+	return nil
+}
+
+// sendState publishes the volatile fields of tab. Callers hold mu.
+func (s *Store) sendState(tab Tab) {
+	t := exposeTab(tab)
+	s.throttle.send(TabStateEvent{Type: EventTabState, Tab: t.ID, Rev: s.tree.Rev, State: t.State, URL: t.URL, Domain: t.Domain,
+		Title: t.Title, Loading: t.Loading, CanBack: t.CanBack, CanForward: t.CanForward, FaviconURL: t.FaviconURL,
+		SnapshotVersion: t.SnapshotVersion, CrashReason: t.CrashReason, LastUsedAt: t.LastUsedAt, ExpiresAt: t.ExpiresAt, Driving: t.Driving})
+}
+
+// SetDriving says a browser helper is working on the tab (d), or that none is (nil). It is
+// volatile like the rest of tab_state: not stored, no new rev, announced as a tab_state event.
+func (s *Store) SetDriving(id string, d *Driving) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tab := s.tree.tab(id)
+	if tab == nil {
+		return missing("tab", id)
+	}
+	tab.Driving = d
+	s.sendState(*tab)
 	return nil
 }
 
@@ -1146,37 +1157,15 @@ func (s *Store) flush() {
 	}
 }
 
-// holdsTab reports whether a working or paused helper task holds the tab: the governor does not
-// freeze it.
-func holdsTab(t Tab) bool {
-	for _, a := range t.Attached {
-		if a.Status == "working" || a.Status == "paused" {
-			return true
-		}
-	}
-	return false
-}
-
-// keptByTask reports whether a helper task that is not stopped holds the tab (working, paused,
-// idle, asking, or asleep until it is forgotten): the sweep does not expire it.
-func keptByTask(t Tab) bool {
-	for _, a := range t.Attached {
-		if a.Status != "" && a.Status != "stopped" {
-			return true
-		}
-	}
-	return false
-}
-
-// Sweep deletes the unpinned tabs idle for TabLifetime, in one commit, and returns their ids. A
-// pinned tab, a tab a task that is not stopped holds, and every workspace stay.
+// Sweep deletes the unpinned tabs unused for their lifetime, in one commit, and returns their ids.
+// A pinned tab, a tab a helper is working on, and every workspace stay.
 func (s *Store) Sweep() ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
 	var gone []string
 	for _, tab := range s.tree.Tabs {
-		if !tab.Pinned && !keptByTask(tab) && now.Sub(tab.LastActiveAt) > TabLifetime {
+		if !tab.Pinned && tab.Driving == nil && now.Sub(tab.LastUsedAt) > lifetimeOf(tab) {
 			gone = append(gone, tab.ID)
 		}
 	}
@@ -1284,42 +1273,13 @@ func (s *Store) RemoveAgentWorkspace(agent string) (AgentWorkspaceRemoval, error
 		}
 		return AgentWorkspaceRemoval{}, err
 	}
-	s.mu.Lock()
-	delete(s.agentTasks, agent)
-	s.mu.Unlock()
 	slog.Info("web agent workspace removed", "code", LogAgentWorkspaceRemoved, "agent", agent, "workspace", id)
 	return AgentWorkspaceRemoval{Removed: true, WorkspaceID: id}, nil
 }
 
-// SetAgentTask records whether task, a browser task of agent, keeps the agent's workspace live: it
-// does while it is working, paused, idle or asking. Any other status, or "" for a forgotten task,
-// lets go. It commits only when a workspace's Live changes.
-func (s *Store) SetAgentTask(agent, task string, live bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tasks := s.agentTasks[agent]
-	if live {
-		if tasks == nil {
-			tasks = map[string]bool{}
-			s.agentTasks[agent] = tasks
-		}
-		tasks[task] = true
-	} else {
-		delete(tasks, task)
-		if len(tasks) == 0 {
-			delete(s.agentTasks, agent)
-		}
-	}
-	probe := s.tree.clone()
-	if !applyLive(&probe, s.agentTasks) {
-		return nil
-	}
-	return s.commit(func(*Tree) error { return nil })
-}
-
-// applyLive sets Live on every agent workspace of t from its tabs and tasks, and on no other, and
-// reports whether any value changed.
-func applyLive(t *Tree, tasks map[string]map[string]bool) bool {
+// applyLive sets Live on every agent workspace of t from its tabs, and on no other, and reports
+// whether any value changed.
+func applyLive(t *Tree) bool {
 	hasTab := map[string]bool{}
 	for _, tab := range t.Tabs {
 		hasTab[tab.WorkspaceID] = true
@@ -1329,7 +1289,7 @@ func applyLive(t *Tree, tasks map[string]map[string]bool) bool {
 		w := &t.Workspaces[i]
 		var want *bool
 		if w.Owner != nil {
-			live := hasTab[w.ID] || len(tasks[w.Owner.AgentID]) > 0
+			live := hasTab[w.ID]
 			want = &live
 		}
 		if (want == nil) != (w.Live == nil) || want != nil && *want != *w.Live {
@@ -1341,7 +1301,7 @@ func applyLive(t *Tree, tasks map[string]map[string]bool) bool {
 }
 
 func systemOwned(what string) error {
-	return Error{403, CodeSystemOwned, what + " belongs to an agent; take over its tabs from the tab viewer and hand them back instead"}
+	return Error{403, CodeSystemOwned, what + " belongs to an agent; you may watch, use and close its tabs but not change them"}
 }
 
 // userWorkspace is nil unless id names a workspace the user's API may not change, which are the

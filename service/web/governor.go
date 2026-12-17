@@ -32,10 +32,14 @@ const (
 	maxReclaimSteps = 32
 )
 
+// msgBrowserFull is the message of the busy error that says nothing more can be reclaimed.
+const msgBrowserFull = "browser is full"
+
 // Log codes of the governor.
 const (
 	LogMemoryReclaimed = "web_memory_reclaimed"
 	LogTabFrozen       = "web_tab_frozen"
+	LogTabEvicted      = "web_tab_evicted"
 )
 
 // MemoryUsage is the browsers slice's memory use against its limit, in bytes. Limit is the
@@ -111,9 +115,10 @@ func (c CgroupMemory) Read() (MemoryUsage, error) {
 	return out, nil
 }
 
-// Admission and reclaim. Before a Chromium starts or a tab wakes, admit makes room under the
-// slice's limit: it freezes the least recently active tabs that nobody views or holds, then
-// stops workspaces left without a live tab, and reports busy when nothing more can be taken.
+// Admission and reclaim. Before a Chromium starts or a tab opens or wakes, admit makes room under
+// the slice's limit: it freezes the least recently used of Ankur's tabs that nobody views, then
+// stops workspaces left without a live tab, then closes the least recently used agent tab no
+// helper is working on, and reports busy ("browser is full") when nothing more can be taken.
 // When the cap on running workspaces is full a start also needs one workspace to go.
 
 func (m *Manager) readMemory() (MemoryUsage, error) {
@@ -139,13 +144,13 @@ func (m *Manager) admit(ctx context.Context, ws string, startsProcess bool, exem
 			return nil
 		}
 		if !m.reclaimOne(ctx, exempt, capFull) {
-			return Error{409, CodeBusy, "the browser has no room for another tab; close one or wait"}
+			return Error{409, CodeBusy, msgBrowserFull}
 		}
 		if err := m.settle(ctx, need, capFull); err != nil {
 			return err
 		}
 	}
-	return Error{409, CodeBusy, "the browser has no room for another tab; close one or wait"}
+	return Error{409, CodeBusy, msgBrowserFull}
 }
 
 // settle waits up to settleWait for the slice to show the memory a reclaim freed.
@@ -176,36 +181,61 @@ func (m *Manager) reclaimOne(ctx context.Context, exempt string, capFull bool) b
 		}
 		return m.evictWorkspace(ctx, exempt)
 	}
-	if m.freezeLRU(ctx, exempt, "memory") {
+	if m.freezeLRU(ctx, exempt, "memory") || m.stopIdleWorkspace() {
 		return true
 	}
-	return m.stopIdleWorkspace()
+	return m.evictAgentLRU(ctx, exempt)
 }
 
-// eligible lists live tabs that may be frozen, least recently active first: not held by a
-// working or paused task, not viewed, and not exempt.
+// eligible lists live tabs that may be frozen or, for an agent's, closed, least recently used
+// first: not worked on by a helper, not viewed, and not exempt.
 func (m *Manager) eligible(exempt string) []Tab {
 	tree := m.store.Tree()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []Tab
 	for _, t := range tree.Tabs {
-		if _, live := m.live[t.ID]; live && t.ID != exempt && m.viewers[t.ID] == 0 && !holdsTab(t) {
+		if _, live := m.live[t.ID]; live && t.ID != exempt && m.viewers[t.ID] == 0 && t.Driving == nil {
 			out = append(out, t)
 		}
 	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].LastActiveAt.Before(out[j].LastActiveAt) })
+	sort.SliceStable(out, func(i, j int) bool { return out[i].LastUsedAt.Before(out[j].LastUsedAt) })
 	return out
 }
 
 // freezeLRU freezes the least recently active eligible tab whose lock is free.
 func (m *Manager) freezeLRU(ctx context.Context, exempt, reason string) bool {
 	for _, t := range m.eligible(exempt) {
-		if m.tryFreeze(ctx, t.ID, reason) {
+		if !isAgentTab(t) && m.tryFreeze(ctx, t.ID, reason) {
 			return true
 		}
 	}
 	return false
+}
+
+// evictAgentLRU closes the least recently used agent tab whose lock is free. The agent finds out
+// when it next steers the tab: the handle is gone.
+func (m *Manager) evictAgentLRU(ctx context.Context, exempt string) bool {
+	for _, t := range m.eligible(exempt) {
+		if isAgentTab(t) && m.tryEvict(ctx, t) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) tryEvict(ctx context.Context, t Tab) bool {
+	l := m.tabLock(t.ID)
+	if !l.TryLock() {
+		return false
+	}
+	defer l.Unlock()
+	if err := m.removeAgentTab(ctx, t.ID, t.WorkspaceID); err != nil {
+		slog.Error("evict web tab for memory failed", "code", CodeInternal, "tab", t.ID, "err", err)
+		return false
+	}
+	slog.Info("web memory reclaimed", "code", LogTabEvicted, "tab", t.ID, "how", "closed")
+	return true
 }
 
 func (m *Manager) tryFreeze(ctx context.Context, id, reason string) bool {
@@ -237,8 +267,8 @@ func (m *Manager) stopIdleWorkspace() bool {
 	return false
 }
 
-// evictWorkspace freezes every tab of the least recently active workspace whose tabs may all
-// be frozen, which stops its Chromium.
+// evictWorkspace freezes (Ankur's tabs) or closes (an agent's) every tab of the least recently
+// used workspace whose live tabs may all go, which stops its Chromium.
 func (m *Manager) evictWorkspace(ctx context.Context, exempt string) bool {
 	byWS := map[string][]Tab{}
 	for _, t := range m.eligible(exempt) {
@@ -250,7 +280,7 @@ func (m *Manager) evictWorkspace(ctx context.Context, exempt string) bool {
 		if m.liveCount(ws) != len(tabs) {
 			continue
 		}
-		if at := tabs[len(tabs)-1].LastActiveAt; best == "" || at.Before(bestAt) {
+		if at := tabs[len(tabs)-1].LastUsedAt; best == "" || at.Before(bestAt) {
 			best, bestAt = ws, at
 		}
 	}
@@ -259,7 +289,11 @@ func (m *Manager) evictWorkspace(ctx context.Context, exempt string) bool {
 	}
 	froze := false
 	for _, t := range byWS[best] {
-		froze = m.tryFreeze(ctx, t.ID, "workspace limit") || froze
+		if isAgentTab(t) {
+			froze = m.tryEvict(ctx, t) || froze
+		} else {
+			froze = m.tryFreeze(ctx, t.ID, "workspace limit") || froze
+		}
 	}
 	return froze
 }

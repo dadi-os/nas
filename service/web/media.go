@@ -62,14 +62,13 @@ type RTCLimits struct {
 
 // Input message types on the input and move channels.
 const (
-	InputMove     = "move"
-	InputDown     = "down"
-	InputUp       = "up"
-	InputWheel    = "wheel"
-	InputKeyDown  = "key_down"
-	InputKeyUp    = "key_up"
-	InputText     = "text"
-	InputViewport = "viewport"
+	InputMove    = "move"
+	InputDown    = "down"
+	InputUp      = "up"
+	InputWheel   = "wheel"
+	InputKeyDown = "key_down"
+	InputKeyUp   = "key_up"
+	InputText    = "text"
 	// InputComposition is an IME composition in progress; a text message commits it.
 	InputComposition = "composition"
 	// InputKeyframe asks, on the input channel of a datachannel-path session, for a keyframe
@@ -132,14 +131,6 @@ type Viewport struct {
 	Width  int     `json:"width"`
 	Height int     `json:"height"`
 	DPR    float64 `json:"dpr"`
-}
-
-// ViewportMessage is viewport on the input channel.
-type ViewportMessage struct {
-	T   string  `json:"t"`
-	Seq int64   `json:"seq"`
-	Ts  float64 `json:"ts"`
-	Viewport
 }
 
 // Meta message types on the meta channel.

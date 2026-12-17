@@ -483,30 +483,6 @@ func (h *Hub) CloseTarget(ctx context.Context, target string) error {
 	return h.browser(ctx, "Target.closeTarget", map[string]any{"targetId": target}, nil)
 }
 
-// SetViewport resizes a page's emulated viewport. The size is recorded before it is sent so that
-// a document committing meanwhile reapplies this size and not the previous one.
-func (h *Hub) SetViewport(ctx context.Context, target string, vp Viewport) error {
-	h.mu.Lock()
-	t := h.tabs[target]
-	h.mu.Unlock()
-	if t == nil {
-		return fmt.Errorf("target %s is not attached", target)
-	}
-	t.mu.Lock()
-	previous := t.viewport
-	t.viewport = vp
-	t.mu.Unlock()
-	if err := h.Call(ctx, target, "Emulation.setDeviceMetricsOverride", metrics(vp), nil); err != nil {
-		t.mu.Lock()
-		if t.viewport == vp {
-			t.viewport = previous
-		}
-		t.mu.Unlock()
-		return err
-	}
-	return nil
-}
-
 // CallBatch runs commands in a page's kept session back to back, in order, and waits for all
 // the answers.
 func (h *Hub) CallBatch(ctx context.Context, target string, calls []Command) error {

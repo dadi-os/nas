@@ -1,5 +1,5 @@
 {"tab": {"id": "t-b0000009", "workspace_id": "w-22222222", "order": 1, "pinned": false, "favorite": false, "where": "box", "state": "frozen", "loading": false,
   "url": "https://school.example/quiz/7", "title": "Quiz 7", "snapshot_version": 0, "can_back": false, "can_forward": false,
-  "created_by": "user", "created_at": "2026-12-16T12:00:00Z", "last_active_at": "2026-12-16T14:05:00Z",
-  "expires_at": "2026-12-18T02:05:00Z", "attached": []},
+  "created_by": "user", "created_at": "2026-12-16T12:00:00Z", "last_used_at": "2026-12-16T14:05:00Z",
+  "expires_at": "2026-12-18T02:05:00Z"},
  "reopened": true, "previous_id": "t-a0000002"}

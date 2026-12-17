@@ -3,27 +3,12 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"sync"
 	"testing"
+	"time"
 )
-
-type recordingDriver struct {
-	mu   sync.Mutex
-	tabs []string
-}
-
-func (d *recordingDriver) Drive(tab string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.tabs = append(d.tabs, tab)
-}
-
-func (d *recordingDriver) driven() []string {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return slices.Clone(d.tabs)
-}
 
 func TestHubSharesTheSessionsOfFramesInOtherProcesses(t *testing.T) {
 	g := newMgr(t)
@@ -80,8 +65,6 @@ func TestTaskHandledClosesPromptsAsTheTaskNotTheUser(t *testing.T) {
 	f := g.chromium(ws.ID)
 	f.raiseDialog(f.targetBySession("SESSION2"), "confirm", "sure?")
 	eventually(t, "prompt", func() bool { return len(g.get(t, tab.ID).Prompts) == 1 })
-	drive := &recordingDriver{}
-	g.driver = drive
 	g.TaskHandled(tab.ID, PromptDialog)
 	if len(g.get(t, tab.ID).Prompts) != 0 {
 		t.Fatal("the prompt the task handled must be gone")
@@ -97,41 +80,30 @@ func TestTaskHandledClosesPromptsAsTheTaskNotTheUser(t *testing.T) {
 	if !slices.Equal(by, []string{ClosedByTask}) {
 		t.Fatalf("closed by %v", by)
 	}
-	if len(drive.driven()) != 0 {
-		t.Fatal("a task answering is not a takeover")
-	}
 }
 
-func TestPersonDrivingATabIsAnnouncedAndRecordedButWatchingIsNot(t *testing.T) {
+func TestInputCountsAsUseButAPointerMoveDoesNot(t *testing.T) {
 	g := newMgr(t)
 	ws := g.workspace(t, "W")
-	tab := g.tab(t, ws.ID, "https://a.example/")
-	drive := &recordingDriver{}
-	g.driver = drive
+	tab, err := g.CreateTabBy(context.Background(), ws.ID, TabCreate{URL: "https://a.example/"}, "agent:researcher")
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx := context.Background()
+	used := g.get(t, tab.ID).LastUsedAt
+	g.clock.advance(10 * time.Minute)
 	if _, err := g.Input(ctx, tab.ID, []InputEvent{{T: InputMove, Seq: 1, X: 0.5, Y: 0.5, Button: "none"}}); err != nil {
 		t.Fatal(err)
 	}
-	if len(drive.driven()) != 0 || g.get(t, tab.ID).UserTouchedAt != nil {
-		t.Fatal("a pointer move is not a takeover")
-	}
-	if err := g.Navigate(ctx, tab.ID, TabNavigate{URL: "https://b.example/"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.SetViewport(ctx, tab.ID, Viewport{Width: 800, Height: 600, DPR: 1}); err != nil {
-		t.Fatal(err)
-	}
-	if got := drive.driven(); len(got) != 1 {
-		t.Fatalf("a viewport change is watching, not driving: %v", got)
+	if !g.get(t, tab.ID).LastUsedAt.Equal(used) {
+		t.Fatal("a pointer move is not use")
 	}
 	if _, err := g.Input(ctx, tab.ID, []InputEvent{{T: InputDown, Seq: 2, X: 0.5, Y: 0.5, Button: "left", ClickCount: 1}}); err != nil {
 		t.Fatal(err)
 	}
-	if got := drive.driven(); !slices.Equal(got, []string{tab.ID, tab.ID}) {
-		t.Fatalf("driven %v", got)
-	}
-	if g.get(t, tab.ID).UserTouchedAt == nil {
-		t.Fatal("driving a tab must record when it was touched")
+	got := g.get(t, tab.ID)
+	if !got.LastUsedAt.Equal(used.Add(10*time.Minute)) || got.ExpiresAt == nil || !got.ExpiresAt.Equal(got.LastUsedAt.Add(time.Hour)) {
+		t.Fatalf("a click is use and an agent tab expires an hour after it: %+v", got.Tab)
 	}
 }
 
@@ -144,61 +116,119 @@ func TestCreateTabByRecordsWhoMadeTheTab(t *testing.T) {
 	}
 }
 
-func TestAttachmentsRecordEachTasksStatusAndKeepTabsFromTheGovernor(t *testing.T) {
+func TestAgentTabsExpireAnHourAfterUseAndUserTabsAfter36Hours(t *testing.T) {
 	g := newMgr(t)
 	ws := g.workspace(t, "W")
-	one := g.tab(t, ws.ID, "https://a.example/")
-	two := g.tab(t, ws.ID, "https://b.example/")
-	for _, a := range []struct{ tab, task, status string }{
-		{one.ID, "task/browser/a", "working"}, {one.ID, "task/browser/b", "idle"}, {two.ID, "task/browser/b", "idle"},
-	} {
-		if err := g.store.Attach(a.tab, Attachment{Task: a.task, Status: a.status}); err != nil {
+	ctx := context.Background()
+	agent, err := g.CreateTabBy(ctx, ws.ID, TabCreate{URL: "https://a.example/"}, "agent:researcher")
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy, err := g.CreateTabBy(ctx, ws.ID, TabCreate{URL: "https://b.example/"}, "agent:researcher")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := g.tab(t, ws.ID, "https://c.example/")
+	if err := g.SetDriving(busy.ID, &Driving{Task: "task/browser/1", Since: g.clock.now(), Instruction: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	g.clock.advance(59 * time.Minute)
+	if err := g.Sweep(ctx); err != nil || len(g.store.Tree().Tabs) != 3 {
+		t.Fatalf("nothing expires inside the hour: %v", err)
+	}
+	g.clock.advance(2 * time.Minute)
+	if err := g.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]bool{}
+	for _, tab := range g.store.Tree().Tabs {
+		ids[tab.ID] = true
+	}
+	if ids[agent.ID] || !ids[busy.ID] || !ids[user.ID] {
+		t.Fatalf("the idle agent tab goes, the one a helper works on and the user's stay: %v", ids)
+	}
+	if err := g.SetDriving(busy.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(g.store.Tree().Tabs) != 1 {
+		t.Fatal("once the helper ends, the tab's own clock decides")
+	}
+	g.clock.advance(36 * time.Hour)
+	if err := g.Sweep(ctx); err != nil || len(g.store.Tree().Tabs) != 0 {
+		t.Fatalf("a user tab lasts 36 hours: %v", err)
+	}
+}
+
+func TestFullPoolClosesTheLeastRecentlyUsedAgentTabWithNoHelperAndNeverFreezesOne(t *testing.T) {
+	g := newMgr(t)
+	ws := g.workspace(t, "W")
+	ctx := context.Background()
+	open := func(url string) Tab {
+		tab, err := g.CreateTabBy(ctx, ws.ID, TabCreate{URL: url}, "agent:researcher")
+		if err != nil {
 			t.Fatal(err)
 		}
+		g.clock.advance(time.Minute)
+		return tab
 	}
-	if got := g.store.TabsOf("task/browser/b"); len(got) != 2 {
-		t.Fatalf("tabs of b: %+v", got)
-	}
-	if !g.store.HeldBy("task/browser/a", one.ID) || g.store.HeldBy("task/browser/a", two.ID) {
-		t.Fatal("HeldBy")
-	}
-	if err := g.store.SetTaskStatus("task/browser/b", "paused"); err != nil {
+	oldest, newer, working := open("https://a.example/"), open("https://b.example/"), open("https://c.example/")
+	if err := g.SetDriving(working.ID, &Driving{Task: "task/browser/1", Since: g.clock.now(), Instruction: "x"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, a := range g.get(t, two.ID).Attached {
-		if a.Status != "paused" {
-			t.Fatalf("status %+v", a)
+	g.mem.limit = profileBase + 3*tabReserve + 1
+	fourth, err := g.CreateTabBy(ctx, ws.ID, TabCreate{URL: "https://d.example/"}, "agent:researcher")
+	if err != nil || fourth.State != TabLive {
+		t.Fatalf("%+v %v", fourth, err)
+	}
+	if _, err := g.store.Tab(oldest.ID); err == nil {
+		t.Fatal("the least recently used agent tab is closed to make room")
+	}
+	for _, id := range []string{newer.ID, working.ID} {
+		if d, err := g.store.Tab(id); err != nil || d.State != TabLive {
+			t.Fatalf("tab %s must stay live, never frozen: %+v %v", id, d.Tab, err)
 		}
 	}
-	if err := g.store.SetTaskStatus("task/browser/b", "paused"); err != nil {
+	if err := g.SetDriving(newer.ID, &Driving{Task: "task/browser/2", Since: g.clock.now(), Instruction: "y"}); err != nil {
 		t.Fatal(err)
 	}
-	rev := g.store.Tree().Rev
-	if err := g.store.SetTaskStatus("task/browser/b", "paused"); err != nil || g.store.Tree().Rev != rev {
-		t.Fatal("an unchanged status must not commit")
-	}
-	for _, tab := range g.eligible("") {
-		if tab.ID == one.ID || tab.ID == two.ID {
-			t.Fatalf("tab %s is held by a working or paused task and must not be freezable", tab.ID)
-		}
-	}
-	if err := g.store.SetTaskStatus("task/browser/b", "idle"); err != nil {
+	if err := g.SetDriving(fourth.ID, &Driving{Task: "task/browser/3", Since: g.clock.now(), Instruction: "z"}); err != nil {
 		t.Fatal(err)
 	}
-	var eligible []string
-	for _, tab := range g.eligible("") {
-		eligible = append(eligible, tab.ID)
+	_, err = g.CreateTabBy(ctx, ws.ID, TabCreate{URL: "https://e.example/"}, "agent:researcher")
+	var e Error
+	if !errors.As(err, &e) || e.Code != CodeBusy || e.Message != "browser is full" {
+		t.Fatalf("with every tab working the steer gets an ordinary error: %v", err)
 	}
-	if !slices.Contains(eligible, two.ID) || slices.Contains(eligible, one.ID) {
-		t.Fatalf("eligible %v: an idle task's tab may freeze, a working one's may not", eligible)
-	}
-	if err := g.store.SetTaskStatus("task/browser/b", ""); err != nil {
+}
+
+func TestAgentTabsRefuseFreezeAndWakeFromTheUserAPI(t *testing.T) {
+	g := newMgr(t)
+	ws := g.workspace(t, "W")
+	tab, err := g.CreateTabBy(context.Background(), ws.ID, TabCreate{URL: "https://a.example/"}, "agent:researcher")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if len(g.store.TabsOf("task/browser/b")) != 0 {
-		t.Fatal("a forgotten task holds nothing")
+	var e Error
+	if _, err := g.Freeze(context.Background(), tab.ID); !errors.As(err, &e) || e.Code != CodeSystemOwned {
+		t.Fatalf("freeze: %v", err)
 	}
-	if err := g.store.Detach("task/browser/a", one.ID); err != nil || len(g.get(t, one.ID).Attached) != 0 {
-		t.Fatalf("detach: %v %+v", err, g.get(t, one.ID).Attached)
+	if _, err := g.Wake(context.Background(), tab.ID); !errors.As(err, &e) || e.Code != CodeSystemOwned {
+		t.Fatalf("wake: %v", err)
+	}
+}
+
+func TestACrashedAgentTabIsGoneNotCrashed(t *testing.T) {
+	g := newMgr(t)
+	ws := g.workspace(t, "W")
+	tab, err := g.CreateTabBy(context.Background(), ws.ID, TabCreate{URL: "https://a.example/"}, "agent:researcher")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.setState(tab.ID, TabUpdate{State: to(TabCrashed), CrashReason: to("oom")})
+	if _, err := g.store.Tab(tab.ID); err == nil {
+		t.Fatal("an agent tab that crashed is removed")
 	}
 }

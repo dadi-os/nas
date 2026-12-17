@@ -7,7 +7,6 @@
     {"t": "key_down", "seq": 11, "ts": 1260.0, "key": "a", "code": "KeyA", "key_code": 65, "text": "a"},
     {"t": "key_up", "seq": 12, "ts": 1265.0, "key": "a", "code": "KeyA", "key_code": 65},
     {"t": "composition", "seq": 13, "ts": 1270.0, "text": "にほ", "selection_start": 2, "selection_end": 2},
-    {"t": "text", "seq": 14, "ts": 1280.0, "text": "日本"},
-    {"t": "viewport", "seq": 15, "ts": 1290.0, "width": 1280, "height": 720, "dpr": 2}
+    {"t": "text", "seq": 14, "ts": 1280.0, "text": "日本"}
   ]
 }

@@ -80,7 +80,6 @@ func TestFixturesRoundTrip(t *testing.T) {
 		{"prompt_answer_file_chooser_cancel.json", &PromptAnswer{}},
 		{"input_request.json", &InputRequest{}},
 		{"input_ack.json", &InputAck{}},
-		{"viewport_request.json", &Viewport{}},
 		{"event_tab_meta.json", &TabMetaEvent{}},
 	}
 	for _, c := range cases {
@@ -127,23 +126,21 @@ func TestTreeFixtureCoversEveryTabState(t *testing.T) {
 	var tree Tree
 	strictDecode(t, fixture(t, "tree.json"), &tree)
 	seen := map[TabState]bool{}
-	var loading, paused, pinned, expiring bool
+	var loading, driving, pinned, expiring bool
 	for _, tab := range tree.Tabs {
 		seen[tab.State] = true
 		loading = loading || tab.Loading
 		pinned = pinned || tab.Pinned
 		expiring = expiring || tab.ExpiresAt != nil
-		for _, a := range tab.Attached {
-			paused = paused || a.Status == "paused"
-		}
+		driving = driving || tab.Driving != nil
 	}
 	for _, s := range []TabState{TabLive, TabFrozen, TabWaking, TabCrashed} {
 		if !seen[s] {
 			t.Errorf("tree fixture has no %s tab", s)
 		}
 	}
-	if !loading || !paused || !pinned || !expiring {
-		t.Errorf("fixture misses a case: loading=%v paused=%v pinned=%v expiring=%v", loading, paused, pinned, expiring)
+	if !loading || !driving || !pinned || !expiring {
+		t.Errorf("fixture misses a case: loading=%v driving=%v pinned=%v expiring=%v", loading, driving, pinned, expiring)
 	}
 }
 
@@ -164,9 +161,6 @@ func TestDataChannelFixturesDecode(t *testing.T) {
 			strictDecode(t, raw, &m)
 		case InputText:
 			var m TextMessage
-			strictDecode(t, raw, &m)
-		case InputViewport:
-			var m ViewportMessage
 			strictDecode(t, raw, &m)
 		case InputComposition:
 			var m CompositionMessage

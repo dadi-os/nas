@@ -133,11 +133,8 @@ func TestRealStreamAndInput(t *testing.T) {
 		}
 		return resp
 	}
-	if resp := do("PUT", "/web/tabs/"+tab+"/viewport", `{"width":640,"height":360,"dpr":1}`); resp.StatusCode != 204 {
-		t.Fatalf("viewport: %d", resp.StatusCode)
-	}
-	if v := evalString(t, g, tab, "window.innerWidth+'x'+window.innerHeight"); v != "640x360" {
-		t.Fatalf("viewport not applied: %s", v)
+	if v := evalString(t, g, tab, "window.innerWidth+'x'+window.innerHeight"); v != "1920x1080" {
+		t.Fatalf("every tab renders at the browser default size: %s", v)
 	}
 
 	ctx, stop := context.WithCancel(context.Background())

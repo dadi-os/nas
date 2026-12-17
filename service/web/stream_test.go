@@ -161,17 +161,10 @@ func mouseCalls(f *fakeChromium) (types []string, xs []float64) {
 	return
 }
 
-type driveLog struct {
-	mu   sync.Mutex
-	tabs []string
-}
-
-func (d *driveLog) Drive(tab string) { d.mu.Lock(); d.tabs = append(d.tabs, tab); d.mu.Unlock() }
-
 func TestInputIsReplayedInOrderAsFractionsOfTheViewport(t *testing.T) {
 	g, tab, f, _ := liveFake(t)
-	drive := &driveLog{}
-	g.driver = drive
+	used := g.get(t, tab.ID).LastUsedAt
+	g.clock.advance(time.Minute)
 	ack, err := g.Input(context.Background(), tab.ID, []InputEvent{
 		{T: InputMove, Seq: 1, X: .25, Y: .5, Button: "none"},
 		{T: InputMove, Seq: 2, X: .5, Y: .5, Button: "none"},
@@ -209,11 +202,13 @@ func TestInputIsReplayedInOrderAsFractionsOfTheViewport(t *testing.T) {
 	if len(f.called("Target.getTargets")) != 1 {
 		t.Fatal("input must not list targets again")
 	}
-	if len(drive.tabs) != 1 || drive.tabs[0] != tab.ID {
-		t.Fatalf("a batch with discrete events drives the tab once: %v", drive.tabs)
+	if !g.get(t, tab.ID).LastUsedAt.After(used) {
+		t.Fatal("a batch with discrete events counts as use")
 	}
-	if _, err := g.Input(context.Background(), tab.ID, []InputEvent{{T: InputMove, Seq: 10, X: .1, Y: .1, Button: "none"}}); err != nil || len(drive.tabs) != 1 {
-		t.Fatalf("moves are not a takeover: %v %v", err, drive.tabs)
+	after := g.get(t, tab.ID).LastUsedAt
+	g.clock.advance(time.Minute)
+	if _, err := g.Input(context.Background(), tab.ID, []InputEvent{{T: InputMove, Seq: 10, X: .1, Y: .1, Button: "none"}}); err != nil || !g.get(t, tab.ID).LastUsedAt.Equal(after) {
+		t.Fatalf("moves are not use: %v", err)
 	}
 }
 
@@ -254,25 +249,6 @@ func TestMovesAreLatestWinsWhileAnotherRequestWrites(t *testing.T) {
 	}
 	if types, xs := mouseCalls(f); len(types) != 1 || xs[0] != .9*1920 {
 		t.Fatalf("only the newest position is written: %v %v", types, xs)
-	}
-}
-
-func TestViewportResizesThePageAndPausesNobody(t *testing.T) {
-	g, tab, f, _ := liveFake(t)
-	drive := &driveLog{}
-	g.driver = drive
-	if err := g.SetViewport(context.Background(), tab.ID, Viewport{Width: 1280, Height: 720, DPR: 2}); err != nil {
-		t.Fatal(err)
-	}
-	calls := f.called("Emulation.setDeviceMetricsOverride")
-	var p map[string]any
-	_ = json.Unmarshal(calls[len(calls)-1].Params, &p)
-	if p["width"] != 1280.0 || p["height"] != 720.0 || p["deviceScaleFactor"] != 2.0 || len(drive.tabs) != 0 {
-		t.Fatalf("%v %v", p, drive.tabs)
-	}
-	var e Error
-	if err := g.SetViewport(context.Background(), tab.ID, Viewport{Width: 10, Height: 720, DPR: 1}); !errors.As(err, &e) || e.Code != CodeInvalidRequest {
-		t.Fatalf("%v", err)
 	}
 }
 
@@ -651,37 +627,4 @@ func lastMetrics(f *fakeChromium) map[string]any {
 	var p map[string]any
 	_ = json.Unmarshal(calls[len(calls)-1].Params, &p)
 	return p
-}
-
-func TestViewportStaysAtTheHelpersSizeWhileAnUnpausedTaskHoldsTheTab(t *testing.T) {
-	g, tab, f, _ := liveFake(t)
-	if err := g.store.Attach(tab.ID, Attachment{Task: "task/browser/1", Status: "working"}); err != nil {
-		t.Fatal(err)
-	}
-	before := len(f.called("Emulation.setDeviceMetricsOverride"))
-	err := g.SetViewport(context.Background(), tab.ID, Viewport{Width: 800, Height: 600, DPR: 1})
-	var e Error
-	if !errors.As(err, &e) || e.Status != 409 || e.Code != CodeConflict || !strings.Contains(e.Message, "scale") {
-		t.Fatalf("%v", err)
-	}
-	if len(f.called("Emulation.setDeviceMetricsOverride")) != before {
-		t.Fatal("a refused resize must not reach the page")
-	}
-}
-
-func TestPausedTaskTabFollowsTheViewerAndRevertsOnResume(t *testing.T) {
-	g, tab, f, _ := liveFake(t)
-	if err := g.store.Attach(tab.ID, Attachment{Task: "task/browser/1", Status: "paused"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.SetViewport(context.Background(), tab.ID, Viewport{Width: 800, Height: 600, DPR: 1}); err != nil {
-		t.Fatal(err)
-	}
-	if p := lastMetrics(f); p["width"] != 800.0 {
-		t.Fatalf("%v", p)
-	}
-	if err := g.store.SetTaskStatus("task/browser/1", "working"); err != nil {
-		t.Fatal(err)
-	}
-	eventually(t, "size reverts", func() bool { return lastMetrics(f)["width"] == float64(DefaultViewport.Width) })
 }

@@ -164,7 +164,6 @@ type tabStream struct {
 	viewers  map[*StreamViewer]struct{}
 	current  StreamParams
 	restart  bool
-	vpDirty  bool
 	ended    bool
 	wake     chan struct{}
 	stop     chan struct{}
@@ -349,8 +348,6 @@ func (s *tabStream) run() {
 		}
 		p := lowest(s.viewerParams())
 		s.restart, s.current = false, p
-		dirty := s.vpDirty
-		s.vpDirty = false
 		s.mu.Unlock()
 		if wait := restartGap - time.Since(lastStart); wait > 0 {
 			select {
@@ -360,16 +357,6 @@ func (s *tabStream) run() {
 			}
 		}
 		lastStart = time.Now()
-		if dirty {
-			vp, _ := s.h.Viewport(s.target)
-			ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
-			err := s.cap.restart(ctx, vp)
-			cancel()
-			if err != nil {
-				s.failAll(fmt.Errorf("follow the viewport: %w", err))
-				return
-			}
-		}
 		end, err := s.cycle(p)
 		switch end {
 		case endStop:
@@ -614,20 +601,10 @@ func (s *tabStream) reconsider(running StreamParams) (cycleEnd, bool) {
 		s.ended = true
 		return endStop, true
 	}
-	if s.restart || s.vpDirty || lowest(s.viewerParams()) != running {
+	if s.restart || lowest(s.viewerParams()) != running {
 		return endRestart, true
 	}
 	return 0, false
-}
-
-// viewportChanged makes the capture and encoder follow the page's new size.
-func (s *tabStream) viewportChanged(vp Viewport) {
-	s.mu.Lock()
-	s.vpDirty = true
-	s.meta.Viewport = vp
-	s.signal()
-	s.publishMetaLocked(false)
-	s.mu.Unlock()
 }
 
 func (s *tabStream) noteFrame(fr *frame) {

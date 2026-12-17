@@ -28,7 +28,7 @@ func (m *Manager) targetOpened(h *Hub, target, opener string, s TargetState) {
 	if url == "" {
 		url = "about:blank"
 	}
-	tab, err := m.store.AdoptTab(od.WorkspaceID, TabSeed{URL: url, CreatedBy: od.CreatedBy, OpenedBy: ol.id, State: TabLive, Attached: od.Attached}, ol.id)
+	tab, err := m.store.AdoptTab(od.WorkspaceID, TabSeed{URL: url, CreatedBy: od.CreatedBy, OpenedBy: ol.id, State: TabLive}, ol.id)
 	if err != nil {
 		slog.Error("adopt popup failed", "code", CodeInternal, "workspace", h.workspace, "target", target, "err", err)
 		go h.CloseTarget(context.Background(), target)

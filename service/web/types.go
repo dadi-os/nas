@@ -50,10 +50,9 @@ type Workspace struct {
 	Color string `json:"color,omitempty"`
 	// Owner is present only on an agent's workspace.
 	Owner *Owner `json:"owner,omitempty"`
-	// Live is present only on an agent's workspace and says whether to show it: the agent has a
-	// browser task that is working, paused, idle or asking, or the workspace has a tab. An agent
-	// workspace that is not live still exists and keeps its sign-ins. Nas maintains it and
-	// publishes a change as a web_changed event.
+	// Live is present only on an agent's workspace and says whether to show it: the workspace
+	// has a tab. An agent workspace that is not live still exists and keeps its sign-ins. Nas
+	// maintains it and publishes a change as a web_changed event.
 	Live *bool `json:"live,omitempty"`
 	// Order is the zero-based position among the user workspaces, or among the agent workspaces
 	// for those with an Owner.
@@ -64,11 +63,14 @@ type Workspace struct {
 	Permissions map[string]string `json:"permissions,omitempty"`
 }
 
-// Attachment says a helper task holds a tab. Status is the task's helper status: working,
-// paused, idle, asking, asleep or stopped.
-type Attachment struct {
-	Task   string `json:"task"`
-	Status string `json:"status"`
+// Driving says a browser helper is working on an agent tab: the run (task/browser/<id>, the id
+// POST /tasks/browser/<id>/interrupt takes), when it started and the instruction it was
+// steered with, cut to 500 characters. It is present only while the run works and is not
+// stored: a restart clears it.
+type Driving struct {
+	Task        string    `json:"task"`
+	Since       time.Time `json:"since"`
+	Instruction string    `json:"instruction"`
 }
 
 // Tab is a page in a workspace. Pinned tabs sort above unpinned ones and never expire. A
@@ -89,7 +91,10 @@ type Tab struct {
 	// Loading is true while the page navigates, over any state.
 	Loading bool   `json:"loading"`
 	URL     string `json:"url"`
-	Title   string `json:"title"`
+	// Domain is the host name of URL, omitted while the tab has no page (about:blank). For an
+	// agent tab it is what a client shows.
+	Domain string `json:"domain,omitempty"`
+	Title  string `json:"title"`
 	// FaviconURL is the relative path /web/tabs/{id}/favicon?v=<version>, present once the box
 	// holds an icon for the page; the version changes when the icon does.
 	FaviconURL string `json:"favicon_url,omitempty"`
@@ -102,15 +107,16 @@ type Tab struct {
 	// CreatedBy is user or agent:<id>.
 	CreatedBy string `json:"created_by"`
 	// OpenedBy is the id of the tab that opened this one as a popup.
-	OpenedBy     string    `json:"opened_by,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	LastActiveAt time.Time `json:"last_active_at"`
-	// UserTouchedAt is when a person last drove the tab (a click, key, navigation, prompt answer
-	// or resize); omitted until then.
-	UserTouchedAt *time.Time `json:"user_touched_at,omitempty"`
-	// ExpiresAt is LastActiveAt plus 36 hours; omitted for a pinned tab.
-	ExpiresAt *time.Time   `json:"expires_at,omitempty"`
-	Attached  []Attachment `json:"attached"`
+	OpenedBy  string    `json:"opened_by,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	// LastUsedAt is when the tab was last used: for an agent tab the start or end of a steer or
+	// input from Ankur; for his own tab any activity.
+	LastUsedAt time.Time `json:"last_used_at"`
+	// ExpiresAt is LastUsedAt plus 1 hour for an agent tab and plus 36 hours for a user tab;
+	// omitted for a pinned tab.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	// Driving is present while a browser helper works on the tab.
+	Driving *Driving `json:"driving,omitempty"`
 }
 
 // Tree is GET /web/tree. User workspaces come first by Order, then agent workspaces by Order;

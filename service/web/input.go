@@ -50,7 +50,7 @@ type InputAck struct {
 	AckSeq int64 `json:"ack_seq"`
 }
 
-func (e InputEvent) discrete() bool { return e.T != InputMove && e.T != InputViewport }
+func (e InputEvent) discrete() bool { return e.T != InputMove }
 
 func (e InputEvent) pointer() bool {
 	return e.T == InputMove || e.T == InputDown || e.T == InputUp || e.T == InputWheel
@@ -69,7 +69,7 @@ func validInput(e InputEvent) error {
 				return invalid("pointer coordinates must be finite")
 			}
 		}
-	case InputKeyDown, InputKeyUp, InputText, InputViewport, InputComposition:
+	case InputKeyDown, InputKeyUp, InputText, InputComposition:
 	default:
 		return invalid("unknown event type %q", e.T)
 	}
@@ -333,17 +333,7 @@ func (m *Manager) dispatch(ctx context.Context, h *Hub, target, id string, event
 		return nil
 	}
 	for _, e := range events {
-		if e.T != InputViewport {
-			calls = append(calls, inputCommands(e, vp)...)
-			continue
-		}
-		if err := flush(); err != nil {
-			return err
-		}
-		if err := m.SetViewport(ctx, id, Viewport{Width: e.Width, Height: e.Height, DPR: e.DPR}); err != nil {
-			return err
-		}
-		vp = m.viewportOf(h, target)
+		calls = append(calls, inputCommands(e, vp)...)
 	}
 	return flush()
 }

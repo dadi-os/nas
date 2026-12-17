@@ -54,10 +54,8 @@ type ManagerConfig struct {
 	MaxStreams int
 	// Masker passes every snapshot before it is stored; nil stores pictures as they are.
 	Masker Masker
-	// Driver is told when the person drives a tab; nil pauses no task.
-	Driver TabDriver
-	// HaltAgent stops the browser tasks of an agent whose workspace is being removed; nil stops
-	// none.
+	// HaltAgent interrupts the browser runs of an agent whose workspace is being removed; nil
+	// interrupts none.
 	HaltAgent func(agent string)
 	// ResolveFile turns a box path a file_chooser answer names into the file to attach, or
 	// refuses it. Required.
@@ -116,9 +114,7 @@ type Manager struct {
 	imuIcons    sync.Mutex
 	iconCalls   map[string]*iconCall
 	iconFailed  map[string]time.Time
-	// resized holds the tabs a viewer sized while a paused task held them, under mu.
-	resized   map[string]bool
-	haltAgent func(agent string)
+	haltAgent   func(agent string)
 	// closing is set when Shutdown begins; no Chromium starts after it.
 	closing atomic.Bool
 	streamState
@@ -145,9 +141,8 @@ func NewManager(c ManagerConfig) (*Manager, error) {
 		iconResolve: func(ctx context.Context, host string) ([]net.IP, error) {
 			return net.DefaultResolver.LookupIP(ctx, "ip", host)
 		},
-		iconBackoff: []time.Duration{time.Second, 4 * time.Second}, iconCalls: map[string]*iconCall{}, iconFailed: map[string]time.Time{}, resized: map[string]bool{}, haltAgent: c.HaltAgent}
+		iconBackoff: []time.Duration{time.Second, 4 * time.Second}, iconCalls: map[string]*iconCall{}, iconFailed: map[string]time.Time{}, haltAgent: c.HaltAgent}
 	m.initStreams(c)
-	c.Store.SetHoldObserver(m.holdChanged)
 	m.rtc = rtcState{transport: c.RTC, sessions: map[string]*rtcSession{}, perTab: map[string]int{}}
 	c.Store.SetWorkspaceStopper(m.removeWorkspace)
 	return m, nil
@@ -210,7 +205,6 @@ func (m *Manager) register(lt *liveTab) {
 func (m *Manager) unregister(lt *liveTab, reason error) {
 	m.mu.Lock()
 	delete(m.live, lt.id)
-	delete(m.resized, lt.id)
 	delete(m.iconSources, lt.id)
 	delete(m.target, targetKey(lt.workspace, lt.target))
 	m.mu.Unlock()
@@ -263,7 +257,33 @@ func (m *Manager) setState(id string, u TabUpdate) {
 		if !errors.As(err, &e) || e.Code != CodeNotFound {
 			slog.Error("update web tab failed", "code", CodeInternal, "tab", id, "err", err)
 		}
+		return
 	}
+	if u.State != nil && *u.State == TabCrashed {
+		if d, err := m.store.Tab(id); err == nil && isAgentTab(d.Tab) {
+			if err := m.store.DeleteTab(id); err != nil {
+				slog.Error("remove crashed agent tab failed", "code", CodeInternal, "tab", id, "err", err)
+			}
+		}
+	}
+}
+
+// Use counts an input of Ankur's on the tab as use, which restarts its expiry clock.
+func (m *Manager) Use(id string) { m.setState(id, TabUpdate{Activity: true}) }
+
+// SetDriving marks the tab as worked on by a helper (d), or no longer (nil).
+func (m *Manager) SetDriving(id string, d *Driving) error { return m.store.SetDriving(id, d) }
+
+// removeAgentTab closes an agent tab, and the popups it opened, and forgets them.
+func (m *Manager) removeAgentTab(ctx context.Context, id, ws string) error {
+	for _, t := range m.store.Tree().Tabs {
+		if t.OpenedBy == id {
+			if err := m.removeTab(ctx, t.ID, t.WorkspaceID); err != nil {
+				return err
+			}
+		}
+	}
+	return m.removeTab(ctx, id, ws)
 }
 
 func to[T any](v T) *T { return &v }
@@ -440,7 +460,7 @@ func (m *Manager) CreateTabBy(ctx context.Context, workspace string, req TabCrea
 }
 
 func (m *Manager) openNew(ctx context.Context, id string) (Tab, error) {
-	tab, err := m.Wake(ctx, id)
+	tab, err := m.wakeTab(ctx, id)
 	if err != nil {
 		if delErr := m.store.DeleteTab(id); delErr != nil {
 			slog.Error("remove web tab that failed to open failed", "code", CodeInternal, "tab", id, "err", delErr)
@@ -494,6 +514,22 @@ func (m *Manager) Tab(id string) (TabDetail, error) {
 // Wake opens a frozen or crashed tab in a new page on its last URL: it is waking while the
 // workspace's Chromium starts and the page loads, then live. A live tab is returned as is.
 func (m *Manager) Wake(ctx context.Context, id string) (Tab, error) {
+	if err := m.refuseAgentTab(id); err != nil {
+		return Tab{}, err
+	}
+	return m.wakeTab(ctx, id)
+}
+
+// refuseAgentTab is the user API's answer to freezing or waking an agent's tab: those tabs are
+// never frozen.
+func (m *Manager) refuseAgentTab(id string) error {
+	if d, err := m.store.Tab(id); err == nil && isAgentTab(d.Tab) {
+		return systemOwned("tab " + id)
+	}
+	return nil
+}
+
+func (m *Manager) wakeTab(ctx context.Context, id string) (Tab, error) {
 	l := m.tabLock(id)
 	l.Lock()
 	defer l.Unlock()
@@ -854,6 +890,9 @@ func (m *Manager) RunSweeper(stop <-chan struct{}, every time.Duration) {
 // Freeze snapshots a live tab, closes its page and records it frozen; the workspace's Chromium
 // stops when no live tab is left. A frozen tab is returned as is.
 func (m *Manager) Freeze(ctx context.Context, id string) (Tab, error) {
+	if err := m.refuseAgentTab(id); err != nil {
+		return Tab{}, err
+	}
 	l := m.tabLock(id)
 	l.Lock()
 	defer l.Unlock()

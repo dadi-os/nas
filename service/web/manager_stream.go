@@ -8,15 +8,6 @@ import (
 	"time"
 )
 
-// TabDriver is told when the person drives a tab: a click, key or other discrete input, a
-// navigation, a prompt answered or a viewport change, but never a pointer move or a stream being
-// watched. An implementation pauses every task that holds the tab and counts the input as
-// activity; it is called for every such input, so it must be cheap. Until one is configured
-// nothing is paused.
-type TabDriver interface {
-	Drive(tab string)
-}
-
 // Masker hides what must not be stored in a picture of a tab, such as vault values, before a
 // snapshot is written. It returns the picture to store or an error, in which case nothing is
 // stored.
@@ -36,7 +27,6 @@ type streamState struct {
 	ffmpeg     string
 	encoder    Encoder
 	masker     Masker
-	driver     TabDriver
 	resolve    func(string) (string, error)
 	stages     func(StageTimings)
 	imu        sync.Mutex
@@ -45,7 +35,7 @@ type streamState struct {
 
 func (m *Manager) initStreams(c ManagerConfig) {
 	m.streamState = streamState{streams: map[string]*tabStream{}, maxStreams: c.MaxStreams, ffmpeg: c.FFmpeg, encoder: c.Encoder,
-		masker: c.Masker, driver: c.Driver, resolve: c.ResolveFile, stages: c.Stages, inputs: map[string]*tabInput{}}
+		masker: c.Masker, resolve: c.ResolveFile, stages: c.Stages, inputs: map[string]*tabInput{}}
 	if m.maxStreams == 0 {
 		m.maxStreams = MaxStreamedTabs
 	}
@@ -141,68 +131,7 @@ func (m *Manager) cursorChanged(h *Hub, target, cursor string) {
 	}
 }
 
-// SetViewport resizes a live tab's page to the viewer's size and makes its stream follow.
-func (m *Manager) SetViewport(ctx context.Context, id string, vp Viewport) error {
-	if vp.Width < 100 || vp.Width > 7680 || vp.Height < 100 || vp.Height > 4320 || vp.DPR < 0.5 || vp.DPR > 4 {
-		return invalid("viewport width and height must be 100 to 7680 and 4320, dpr 0.5 to 4")
-	}
-	h, target, err := m.requireLive(id)
-	if err != nil {
-		return err
-	}
-	if m.store.ActiveHold(id) {
-		return Error{409, CodeConflict, fmt.Sprintf("tab %s is being worked on and keeps its size; scale the picture instead", id)}
-	}
-	if d, err := m.store.Tab(id); err == nil && len(d.Attached) > 0 {
-		m.mu.Lock()
-		m.resized[id] = true
-		m.mu.Unlock()
-	}
-	m.store.Touch(id)
-	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
-	defer cancel()
-	if err := h.SetViewport(ctx, target, vp); err != nil {
-		return internal("resize tab %s: %v", id, err)
-	}
-	if s := m.streamOf(id); s != nil {
-		s.viewportChanged(vp)
-	}
-	return nil
-}
-
-// holdChanged gives a tab its helper's size back when a task takes it up again after the
-// viewer resized it while the task was paused.
-func (m *Manager) holdChanged(id string) {
-	m.mu.Lock()
-	was := m.resized[id]
-	m.mu.Unlock()
-	if !was || !m.store.ActiveHold(id) {
-		return
-	}
-	m.mu.Lock()
-	delete(m.resized, id)
-	m.mu.Unlock()
-	h, target, err := m.requireLive(id)
-	if err != nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
-	defer cancel()
-	if err := h.SetViewport(ctx, target, DefaultViewport); err != nil {
-		slog.Warn("revert tab size failed", "code", CodeInternal, "tab", id, "err", err)
-		return
-	}
-	if s := m.streamOf(id); s != nil {
-		s.viewportChanged(DefaultViewport)
-	}
-}
-
-func (m *Manager) drive(id string) {
-	m.store.Touch(id)
-	if m.driver != nil {
-		m.driver.Drive(id)
-	}
-}
+func (m *Manager) drive(id string) { m.Use(id) }
 
 // snapshotImage is a live tab's picture and scroll for a snapshot: the stream's cached last
 // frame when the tab is watched, else one screenshot, passed through the masker.

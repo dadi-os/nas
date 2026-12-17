@@ -204,7 +204,7 @@ func TestPinAndUnpinOrdering(t *testing.T) {
 	if err != nil || patched.Reopened {
 		t.Fatalf("unpin: %+v %v", patched, err)
 	}
-	if !patched.Tab.LastActiveAt.Equal(h.clock.now()) {
+	if !patched.Tab.LastUsedAt.Equal(h.clock.now()) {
 		t.Fatal("unpinning must restart the 36 hours")
 	}
 	if got := tabIDs(h.Tree(), ws.ID, false); !equalIDs(got, []string{c.ID, b.ID}) {
@@ -246,9 +246,6 @@ func TestMovingATabReopensItUnderANewID(t *testing.T) {
 	if _, err := h.PatchTab(moving.ID, TabPatch{Pinned: ptr(true)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.SetAttached(moving.ID, []Attachment{{Task: "task/browser/1", Status: "idle"}}); err != nil {
-		t.Fatal(err)
-	}
 	h.clock.advance(time.Hour)
 	patched, err := h.PatchTab(moving.ID, TabPatch{WorkspaceID: &two.ID})
 	if err != nil {
@@ -257,7 +254,7 @@ func TestMovingATabReopensItUnderANewID(t *testing.T) {
 	if !patched.Reopened || patched.PreviousID != moving.ID || patched.Tab.ID == moving.ID || patched.Tab.WorkspaceID != two.ID {
 		t.Fatalf("patched %+v", patched)
 	}
-	if !patched.Tab.Pinned || patched.Tab.URL != moving.URL || len(patched.Tab.Attached) != 0 || patched.Tab.SnapshotVersion != 0 {
+	if !patched.Tab.Pinned || patched.Tab.URL != moving.URL || patched.Tab.SnapshotVersion != 0 {
 		t.Fatalf("reopened tab %+v", patched.Tab)
 	}
 	tree := h.Tree()
@@ -405,7 +402,7 @@ func TestExpiryRemovesOnlyIdleUnpinnedTabs(t *testing.T) {
 	old, pinned, held, fresh := h.tab(t, ws.ID, "https://old.example"), h.tab(t, ws.ID, "https://pinned.example"),
 		h.tab(t, ws.ID, "https://held.example"), h.tab(t, ws.ID, "https://fresh.example")
 	h.PatchTab(pinned.ID, TabPatch{Pinned: ptr(true)})
-	h.SetAttached(held.ID, []Attachment{{Task: "task/browser/2", Status: "paused"}})
+	h.SetDriving(held.ID, &Driving{Task: "task/browser/2"})
 	h.clock.advance(35 * time.Hour)
 	if err := h.UpdateTab(fresh.ID, TabUpdate{Activity: true}); err != nil {
 		t.Fatal(err)
@@ -424,7 +421,7 @@ func TestExpiryRemovesOnlyIdleUnpinnedTabs(t *testing.T) {
 		t.Fatalf("tree after sweep %+v", tree)
 	}
 	h.clock.advance(100 * time.Hour)
-	if err := h.SetAttached(held.ID, nil); err != nil {
+	if err := h.SetDriving(held.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	gone, _ = h.Sweep()
@@ -533,7 +530,7 @@ func TestDamagedTreeFileIsRejected(t *testing.T) {
 		`"workspaces":[{"id":"w-00000001","name":"W","order":0,"created_at":"2026-12-16T12:00:00Z"}],"favorites":[],"tabs":[]}`
 	cases := map[string]string{
 		"not json":            `{"schema":2,"rev":`,
-		"wrong schema":        `{"schema":3,"rev":0,"workspaces":[],"tabs":[]}`,
+		"wrong schema":        `{"schema":4,"rev":0,"workspaces":[],"tabs":[]}`,
 		"unknown field":       `{"schema":2,"rev":0,"workspaces":[],"tabs":[],"extra":1}`,
 		"groups in schema 2":  `{"schema":2,"rev":0,"groups":[],"workspaces":[],"tabs":[]}`,
 		"dangling workspace":  `{"schema":2,"rev":0,"workspaces":[],"tabs":[{"id":"t-00000001","workspace_id":"w-00000009","state":"frozen","created_by":"user"}]}`,
@@ -669,12 +666,12 @@ func TestLegacyTreeWithGroupsIsFlattenedOnce(t *testing.T) {
 	if got := strings.Join(names, ","); got != "Personal,Math,finance" || tree.Rev != 8 || len(tree.Tabs) != 1 {
 		t.Fatalf("flattened tree %s rev %d tabs %d", got, tree.Rev, len(tree.Tabs))
 	}
-	if kept, err := os.ReadFile(filepath.Join(dir, legacyBackupName)); err != nil || string(kept) != legacy {
+	if kept, err := os.ReadFile(filepath.Join(dir, legacyBackupName(legacySchemaVersion))); err != nil || string(kept) != legacy {
 		t.Fatalf("the schema 1 file is kept untouched for a rollback: %v", err)
 	}
 	raw, _ := os.ReadFile(filepath.Join(dir, "tree.json"))
-	if !strings.Contains(string(raw), `"schema": 2`) || strings.Contains(string(raw), "group") {
-		t.Fatalf("the file is rewritten as schema 2 right away: %s", raw)
+	if !strings.Contains(string(raw), `"schema": 3`) || strings.Contains(string(raw), "group") {
+		t.Fatalf("the file is rewritten as schema 3 right away: %s", raw)
 	}
 	adopted, already, missing, err := s.AdoptAgentOwners(map[string]string{"finance": "w-00000001", "ghost": "w-00000099"})
 	if err != nil || adopted != 1 || already != 0 || missing != 1 {
@@ -710,23 +707,8 @@ func TestAgentWorkspaceLivenessFollowsTabsAndTasks(t *testing.T) {
 		t.Fatal("workspace missing")
 		return false
 	}
-	rev := h.Tree().Rev
 	if live() {
-		t.Fatal("a new agent workspace with no task and no tab is not live")
-	}
-	if err := h.SetAgentTask("finance", "task/browser/1", true); err != nil || !live() || h.Tree().Rev != rev+1 {
-		t.Fatalf("a working task makes it live and bumps rev once: %v", err)
-	}
-	if err := h.SetAgentTask("finance", "task/browser/2", true); err != nil || h.Tree().Rev != rev+1 {
-		t.Fatalf("a second task changes nothing visible, so nothing is committed: %v", err)
-	}
-	h.SetAgentTask("finance", "task/browser/1", false)
-	if !live() {
-		t.Fatal("one task still keeps it live")
-	}
-	h.SetAgentTask("finance", "task/browser/2", false)
-	if live() {
-		t.Fatal("no tasks and no tabs: not live")
+		t.Fatal("a new agent workspace with no tab is not live")
 	}
 	tab, err := h.CreateTabBy(ws, TabCreate{URL: "https://a.example"}, "agent:finance")
 	if err != nil || !live() {
@@ -741,7 +723,6 @@ func TestRemoveAgentWorkspaceDeletesTabsAndProfileAndIsIdempotent(t *testing.T) 
 	h := newHarness(t)
 	ws, _ := h.EnsureAgentWorkspace("finance", "finance")
 	h.tab(t, ws, "https://a.example")
-	h.SetAgentTask("finance", "task/browser/1", true)
 	out, err := h.RemoveAgentWorkspace("finance")
 	if err != nil || !out.Removed || out.WorkspaceID != ws || h.profileExists(ws) || len(h.Tree().Tabs) != 0 || len(h.Tree().Workspaces) != 0 {
 		t.Fatalf("%+v %v", out, err)
@@ -749,26 +730,20 @@ func TestRemoveAgentWorkspaceDeletesTabsAndProfileAndIsIdempotent(t *testing.T) 
 	if out, err = h.RemoveAgentWorkspace("finance"); err != nil || out.Removed {
 		t.Fatalf("a second removal is a no-op: %+v %v", out, err)
 	}
-	again, _ := h.EnsureAgentWorkspace("finance", "finance")
-	for _, w := range h.Tree().Workspaces {
-		if w.ID == again && *w.Live {
-			t.Fatal("a task forgotten with the workspace must not keep the new one live")
-		}
-	}
 }
 
 func TestTheSchema1BackupIsNeverOverwritten(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "tree.json")
 	os.WriteFile(path, []byte("first"), 0o600)
-	if _, err := backupLegacyTree(path); err != nil {
+	if _, err := backupLegacyTree(path, legacySchemaVersion); err != nil {
 		t.Fatal(err)
 	}
 	os.WriteFile(path, []byte("second"), 0o600)
-	if _, err := backupLegacyTree(path); err != nil {
+	if _, err := backupLegacyTree(path, legacySchemaVersion); err != nil {
 		t.Fatal(err)
 	}
-	if kept, _ := os.ReadFile(filepath.Join(dir, legacyBackupName)); string(kept) != "first" {
+	if kept, _ := os.ReadFile(filepath.Join(dir, legacyBackupName(legacySchemaVersion))); string(kept) != "first" {
 		t.Fatalf("backup was replaced: %q", kept)
 	}
 	if left, _ := filepath.Glob(filepath.Join(dir, "*.tmp")); len(left) != 0 {
@@ -776,21 +751,22 @@ func TestTheSchema1BackupIsNeverOverwritten(t *testing.T) {
 	}
 }
 
-func TestSweepKeepsTabsHeldByAnyTaskThatIsNotStopped(t *testing.T) {
-	h := newHarness(t)
-	ws := h.workspace(t, "w")
-	statuses := []string{"working", "paused", "idle", "asking", "asleep", "stopped"}
-	tabs := map[string]Tab{}
-	for _, st := range statuses {
-		tab := h.tab(t, ws.ID, "https://"+st+".example")
-		if err := h.Attach(tab.ID, Attachment{Task: "task/browser/" + st, Status: st}); err != nil {
-			t.Fatal(err)
-		}
-		tabs[st] = tab
+func TestASchema2TreeIsUpgradedKeepingItsBackup(t *testing.T) {
+	dir := t.TempDir()
+	old := `{"schema":2,"rev":7,"workspaces":[{"id":"w-11111111","name":"W","order":0,"created_at":"2026-12-01T09:00:00Z"}],"favorites":[],"tabs":[
+ {"id":"t-a0000001","workspace_id":"w-11111111","order":0,"pinned":false,"favorite":false,"where":"box","state":"frozen","loading":false,"url":"https://a.example/","title":"A","snapshot_version":0,"can_back":false,"can_forward":false,"created_by":"agent:x","created_at":"2026-12-01T09:00:00Z","last_active_at":"2026-12-16T11:30:00Z","user_touched_at":"2026-12-16T11:31:00Z","attached":[{"task":"task/browser/1","status":"asleep"}]}]}`
+	if err := os.WriteFile(filepath.Join(dir, "tree.json"), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	h.clock.advance(TabLifetime + time.Hour)
-	gone, err := h.Sweep()
-	if err != nil || len(gone) != 1 || gone[0] != tabs["stopped"].ID {
-		t.Fatalf("only the stopped task's tab expires: %v %v", gone, err)
+	h := openHarness(t, dir, &fakeClock{t: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)})
+	tabs := h.Tree().Tabs
+	if len(tabs) != 1 || !tabs[0].LastUsedAt.Equal(time.Date(2026, 12, 16, 11, 30, 0, 0, time.UTC)) {
+		t.Fatalf("tabs %+v", tabs)
+	}
+	if kept, _ := os.ReadFile(filepath.Join(dir, legacyBackupName(agentTabSchemaVersion))); string(kept) != old {
+		t.Fatalf("the schema 2 file must be kept: %q", kept)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(dir, "tree.json")); !strings.Contains(string(raw), `"schema": 3`) || strings.Contains(string(raw), "attached") {
+		t.Fatalf("tree.json was not rewritten: %s", raw)
 	}
 }

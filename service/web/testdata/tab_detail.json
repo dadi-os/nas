@@ -1,6 +1,6 @@
 {"id": "t-a0000002", "workspace_id": "w-11111111", "order": 0, "pinned": false, "favorite": false, "where": "box",
  "state": "live", "loading": true, "url": "https://school.example/quiz/7", "title": "Quiz 7",
  "snapshot_version": 0, "can_back": false, "can_forward": false,
- "created_by": "user", "created_at": "2026-12-16T12:00:00Z", "last_active_at": "2026-12-16T13:58:00Z",
- "expires_at": "2026-12-18T01:58:00Z", "attached": [],
+ "created_by": "user", "created_at": "2026-12-16T12:00:00Z", "last_used_at": "2026-12-16T13:58:00Z",
+ "expires_at": "2026-12-18T01:58:00Z",
  "prompts": [{"id": "p-0002", "kind": "beforeunload", "created_at": "2026-12-16T14:00:03Z", "payload": {"message": "Changes you made may not be saved."}}]}

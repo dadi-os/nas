@@ -90,14 +90,6 @@ func (c *capture) start(ctx context.Context, vp Viewport) error {
 	return c.h.Call(ctx, c.target, "Page.startScreencast", map[string]any{"format": "jpeg", "quality": screencastQuality, "maxWidth": w, "maxHeight": h, "everyNthFrame": 1}, nil)
 }
 
-// restart makes the screencast follow a new viewport.
-func (c *capture) restart(ctx context.Context, vp Viewport) error {
-	if err := c.h.Call(ctx, c.target, "Page.stopScreencast", nil, nil); err != nil {
-		return err
-	}
-	return c.start(ctx, vp)
-}
-
 func (c *capture) event(method string, raw json.RawMessage) {
 	if method != "Page.screencastFrame" {
 		return

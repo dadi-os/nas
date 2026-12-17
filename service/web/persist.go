@@ -12,10 +12,14 @@ import (
 )
 
 // schemaVersion is the version of the tree file.
-const schemaVersion = 2
+const schemaVersion = 3
 
-// legacySchemaVersion is the tree file that still had workspace groups.
-const legacySchemaVersion = 1
+// legacySchemaVersion is the tree file that still had workspace groups; agentTabSchemaVersion is
+// the one whose tabs carried helper attachments and last_active_at.
+const (
+	legacySchemaVersion   = 1
+	agentTabSchemaVersion = 2
+)
 
 var idPattern = regexp.MustCompile(`^[wt]-[0-9a-f]{8}$`)
 
@@ -27,6 +31,8 @@ type treeFile struct {
 
 // groupsDropped says a tree file with workspace groups was converted to flat workspaces.
 type groupsDropped struct {
+	// From is the schema the file had.
+	From   int
 	Groups int
 	// Grouped is the ids of the workspaces that sat in a group.
 	Grouped []string
@@ -58,6 +64,12 @@ func readTree(path string) (Tree, *groupsDropped, error) {
 			return Tree{}, nil, fmt.Errorf("parse %s: %w", path, err)
 		}
 		tree = f.Tree
+	case agentTabSchemaVersion:
+		var f treeFile
+		if err := decodeStrict(upgradeAgentTabs(raw), &f); err != nil {
+			return Tree{}, nil, fmt.Errorf("parse %s: %w", path, err)
+		}
+		tree, dropped = f.Tree, &groupsDropped{From: agentTabSchemaVersion}
 	case legacySchemaVersion:
 		if tree, dropped, err = flattenLegacy(raw); err != nil {
 			return Tree{}, nil, fmt.Errorf("parse %s: %w", path, err)
@@ -71,15 +83,16 @@ func readTree(path string) (Tree, *groupsDropped, error) {
 	return tree, dropped, nil
 }
 
-// legacyBackupName is the copy of the schema 1 tree.json kept beside it, which the previous Nas
-// image reads after a rollback.
-const legacyBackupName = "tree.schema1.json"
+// legacyBackupName is the copy of the tree.json of schema from kept beside it, which the previous
+// Nas image reads after a rollback.
+func legacyBackupName(from int) string { return fmt.Sprintf("tree.schema%d.json", from) }
 
-// backupLegacyTree copies the tree file at path to legacyBackupName in the same directory, once:
-// an existing copy is never replaced. The copy is complete on disk before it appears.
+// backupLegacyTree copies the tree file at path, of schema from, to legacyBackupName in the same
+// directory, once: an existing copy is never replaced. The copy is complete on disk before it
+// appears.
 //
 // BRIDGE: goes with flattenLegacy.
-func backupLegacyTree(path string) (string, error) {
+func backupLegacyTree(path string, from int) (string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
@@ -101,7 +114,7 @@ func backupLegacyTree(path string) (string, error) {
 	if err := tmp.Close(); err != nil {
 		return "", err
 	}
-	backup := filepath.Join(dir, legacyBackupName)
+	backup := filepath.Join(dir, legacyBackupName(from))
 	if err := os.Link(tmp.Name(), backup); err != nil && !os.IsExist(err) {
 		return "", err
 	}
@@ -112,6 +125,37 @@ func decodeStrict(raw []byte, into any) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	return dec.Decode(into)
+}
+
+// upgradeAgentTabs rewrites the tabs of a schema 2 file for schema 3: helper attachments and
+// user_touched_at go, last_active_at becomes last_used_at. A file it cannot read is returned as
+// it is, for the strict decode to report.
+//
+// BRIDGE: remove with flattenLegacy once every box has run the schema 3 Nas.
+func upgradeAgentTabs(raw []byte) []byte {
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return raw
+	}
+	tabs, _ := doc["tabs"].([]any)
+	for _, t := range tabs {
+		tab, ok := t.(map[string]any)
+		if !ok {
+			continue
+		}
+		delete(tab, "attached")
+		delete(tab, "user_touched_at")
+		if at, found := tab["last_active_at"]; found {
+			tab["last_used_at"] = at
+			delete(tab, "last_active_at")
+		}
+	}
+	doc["schema"] = schemaVersion
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return raw
+	}
+	return out
 }
 
 // legacyTree is the tree file of schema 1, in which workspaces sat in groups.
@@ -175,12 +219,16 @@ func flattenLegacy(raw []byte) (Tree, *groupsDropped, error) {
 		p.w.Order = i
 		tree.Workspaces = append(tree.Workspaces, p.w)
 	}
-	return tree, &groupsDropped{Groups: len(old.Groups), Grouped: grouped}, nil
+	return tree, &groupsDropped{From: legacySchemaVersion, Groups: len(old.Groups), Grouped: grouped}, nil
 }
 
 // writeTree writes t to path through a temporary file and a rename, so a crash leaves the old
 // file or the new one.
 func writeTree(path string, t Tree) error {
+	t.Tabs = append([]Tab(nil), t.Tabs...)
+	for i := range t.Tabs {
+		t.Tabs[i].Driving = nil
+	}
 	raw, err := json.MarshalIndent(treeFile{Schema: schemaVersion, Tree: t}, "", "  ")
 	if err != nil {
 		return err

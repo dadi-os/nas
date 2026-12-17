@@ -1,4 +1,4 @@
 {
   "type": "tab_meta", "tab": "t-a0000002", "cursor": "pointer", "scroll_x": 0, "scroll_y": 412, "scale": 1,
-  "viewport": {"width": 1280, "height": 720, "dpr": 2}, "ack_seq": 12, "frame_seq": 931, "server_ts": 1765850000123.4
+  "viewport": {"width": 1920, "height": 1080, "dpr": 1}, "ack_seq": 12, "frame_seq": 931, "server_ts": 1765850000123.4
 }

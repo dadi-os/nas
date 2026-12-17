@@ -201,12 +201,6 @@ func Register(mux *http.ServeMux, m *Manager,
 			reply(w, r, http.StatusOK, ack, err)
 		}
 	})
-	mux.HandleFunc("PUT /web/tabs/{id}/viewport", func(w http.ResponseWriter, r *http.Request) {
-		var req Viewport
-		if decode(w, r, &req) {
-			done(w, r, m.SetViewport(r.Context(), r.PathValue("id"), req))
-		}
-	})
 	mux.HandleFunc("GET /web/tabs/{id}/stream", func(w http.ResponseWriter, r *http.Request) {
 		p, err := streamParams(r)
 		if err != nil {

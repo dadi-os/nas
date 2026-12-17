@@ -46,6 +46,7 @@ type TabStateEvent struct {
 	Rev             int64      `json:"rev"`
 	State           TabState   `json:"state"`
 	URL             string     `json:"url"`
+	Domain          string     `json:"domain,omitempty"`
 	Title           string     `json:"title"`
 	Loading         bool       `json:"loading"`
 	CanBack         bool       `json:"can_back"`
@@ -53,7 +54,10 @@ type TabStateEvent struct {
 	FaviconURL      string     `json:"favicon_url,omitempty"`
 	SnapshotVersion int        `json:"snapshot_version"`
 	CrashReason     string     `json:"crash_reason,omitempty"`
+	LastUsedAt      time.Time  `json:"last_used_at"`
 	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
+	// Driving is present while a helper works on the tab; absent means none does.
+	Driving *Driving `json:"driving,omitempty"`
 }
 
 // Prompt kinds.

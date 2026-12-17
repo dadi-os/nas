@@ -467,7 +467,7 @@ func TestSweepClosesPagesOfExpiredUnpinnedTabsOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g.clock.advance(TabLifetime + time.Hour)
+	g.clock.advance(UserTabLifetime + time.Hour)
 	if err := g.Sweep(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -477,7 +477,7 @@ func TestSweepClosesPagesOfExpiredUnpinnedTabsOnly(t *testing.T) {
 	if g.get(t, pinned.ID).State != TabLive || g.chromium(ws.ID) == nil {
 		t.Fatal("a pinned tab and its page stay")
 	}
-	g.clock.advance(1000 * TabLifetime)
+	g.clock.advance(1000 * UserTabLifetime)
 	if err := g.Sweep(context.Background()); err != nil || g.get(t, pinned.ID).State != TabLive {
 		t.Fatalf("a pinned tab never expires: %v", err)
 	}
@@ -551,7 +551,7 @@ func TestRetainedAndHeldTabsAreNotFrozenByTheGovernor(t *testing.T) {
 	g.mem.limit = 2*profileBase + 2*tabReserve + 10
 	w3 := g.workspace(t, "three")
 	release := g.Retain(a.ID)
-	if err := g.store.SetAttached(b.ID, []Attachment{{Task: "k1", Status: "working"}}); err != nil {
+	if err := g.store.SetDriving(b.ID, &Driving{Task: "task/browser/1"}); err != nil {
 		t.Fatal(err)
 	}
 	_, err := g.CreateTab(context.Background(), w3.ID, TabCreate{URL: "https://c.example/"})
@@ -590,7 +590,7 @@ func TestGovernorStopsAnIdleWorkspaceWhenNothingElseCanBeFrozen(t *testing.T) {
 	g := newMgr(t)
 	w1, w2 := g.workspace(t, "one"), g.workspace(t, "two")
 	held := g.tab(t, w1.ID, "https://a.example/")
-	if err := g.store.SetAttached(held.ID, []Attachment{{Task: "k", Status: "working"}}); err != nil {
+	if err := g.store.SetDriving(held.ID, &Driving{Task: "task/browser/1"}); err != nil {
 		t.Fatal(err)
 	}
 	g.procs.running[w2.ID] = newFakeChromium(t)
@@ -736,14 +736,11 @@ func TestInputThatOpensADialogIsDeliveredAndInputAtTheDialogIsDropped(t *testing
 	}
 }
 
-func TestViewportIsHeldWhenSomethingResizesThePage(t *testing.T) {
+func TestDefaultViewportIsHeldWhenSomethingResizesThePage(t *testing.T) {
 	g := newMgr(t)
 	ws := g.workspace(t, "W")
-	tab := g.tab(t, ws.ID, "https://a.example/")
+	g.tab(t, ws.ID, "https://a.example/")
 	f := g.chromium(ws.ID)
-	if err := g.SetViewport(context.Background(), tab.ID, Viewport{Width: 700, Height: 500, DPR: 1}); err != nil {
-		t.Fatal(err)
-	}
 	tg := f.targetBySession("SESSION2")
 	sets := func() int { return len(f.called("Emulation.setDeviceMetricsOverride")) }
 	before := sets()
@@ -753,14 +750,14 @@ func TestViewportIsHeldWhenSomethingResizesThePage(t *testing.T) {
 		t.Fatalf("a resize that left the page at its size must not set it again: %d", sets()-before)
 	}
 	f.mu.Lock()
-	f.metrics[tg.id] = [2]float64{1920, 1080}
+	f.metrics[tg.id] = [2]float64{700, 500}
 	f.mu.Unlock()
 	f.event(tg.sid, "Page.frameResized", map[string]any{})
 	eventually(t, "viewport held", func() bool { return sets() == before+1 })
 	calls := f.called("Emulation.setDeviceMetricsOverride")
 	var params map[string]any
 	_ = json.Unmarshal(calls[len(calls)-1].Params, &params)
-	if params["width"] != float64(700) || params["height"] != float64(500) {
+	if params["width"] != float64(1920) || params["height"] != float64(1080) {
 		t.Fatalf("reapplied %v", params)
 	}
 }
