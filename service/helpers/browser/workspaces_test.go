@@ -49,7 +49,7 @@ func TestAgentWorkspaceIsMadeOnFirstUseOwnedByItsAgentAndKeptByIdentity(t *testi
 	}
 }
 
-func TestLegacyAgentRecordGivesWorkspacesTheirOwnerOnceAndTouchesNoProfile(t *testing.T) {
+func TestLegacyAgentRecordGivesWorkspacesTheirOwnerKeepsTheFileAndTouchesNoProfile(t *testing.T) {
 	h := newTree(t, "unused")
 	user, err := h.store.CreateWorkspace(web.WorkspaceCreate{Name: "agent-a"})
 	if err != nil {
@@ -64,7 +64,7 @@ func TestLegacyAgentRecordGivesWorkspacesTheirOwnerOnceAndTouchesNoProfile(t *te
 	record := filepath.Join(h.dir, "agents.json")
 	writeFile(t, record, `{"group":"g-00000001","workspaces":{"agent-a":"`+user.Workspace.ID+`","agent-b":"`+other.Workspace.ID+`","agent-gone":"w-deadbeef"}}`)
 	agents := NewAgents(h.m)
-	if err := agents.AdoptLegacyOwners(record); err != nil {
+	if err := AdoptLegacyOwners(h.store, record); err != nil {
 		t.Fatal(err)
 	}
 	for ws, agent := range map[string]string{user.Workspace.ID: "agent-a", other.Workspace.ID: "agent-b"} {
@@ -72,14 +72,14 @@ func TestLegacyAgentRecordGivesWorkspacesTheirOwnerOnceAndTouchesNoProfile(t *te
 			t.Fatalf("%s did not take its owner: %q %v", agent, got, ok)
 		}
 	}
-	if _, err := os.Stat(record); !os.IsNotExist(err) {
-		t.Fatal("the record goes once it is settled")
+	if _, err := os.Stat(record); err != nil {
+		t.Fatalf("the record stays until the BRIDGE is removed, so the previous image can still map agents: %v", err)
 	}
 	if raw, err := os.ReadFile(filepath.Join(dir, "Default", "Cookies")); err != nil || string(raw) != "sign-in" {
 		t.Fatalf("the profile is untouched: %q %v", raw, err)
 	}
 	rev := h.store.Tree().Rev
-	if err := agents.AdoptLegacyOwners(record); err != nil || h.store.Tree().Rev != rev {
+	if err := AdoptLegacyOwners(h.store, record); err != nil || h.store.Tree().Rev != rev {
 		t.Fatalf("a second run does nothing: %v", err)
 	}
 }
@@ -416,5 +416,40 @@ func TestTaskStatusKeepsItsAgentsWorkspaceLiveOnlyWhileItIsAwake(t *testing.T) {
 	k.StatusChanged(other, "working")
 	if live() {
 		t.Fatal("another agent's task must not light this workspace")
+	}
+}
+
+func TestAdoptionRefusesAnUnreadableRecordAndLeavesIt(t *testing.T) {
+	h := newTree(t, "unused")
+	record := filepath.Join(h.dir, "agents.json")
+	writeFile(t, record, `{not json`)
+	if err := AdoptLegacyOwners(h.store, record); err == nil {
+		t.Fatal("an unreadable record must fail so the browser does not start and agents get no second workspace")
+	}
+	if raw, _ := os.ReadFile(record); string(raw) != `{not json` {
+		t.Fatalf("the record is left as it was: %q", raw)
+	}
+	if err := AdoptLegacyOwners(h.store, filepath.Join(h.dir, "none.json")); err != nil {
+		t.Fatalf("no record is nothing to adopt: %v", err)
+	}
+}
+
+func TestAdoptionClearsPinsAndFavoritesSoAgentTabsCanExpire(t *testing.T) {
+	h := newTree(t, "unused")
+	ws, _ := h.store.CreateWorkspace(web.WorkspaceCreate{Name: "agent-a"})
+	tab, err := h.store.CreateTab(ws.Workspace.ID, web.TabCreate{URL: "https://a.example", Pinned: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	yes := true
+	if _, err := h.store.PatchTab(tab.ID, web.TabPatch{Favorite: &yes}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := h.store.AdoptAgentOwners(map[string]string{"agent-a": ws.Workspace.ID}); err != nil {
+		t.Fatal(err)
+	}
+	tree := h.store.Tree()
+	if tree.Tabs[0].Pinned || tree.Tabs[0].Favorite || len(tree.Favorites) != 0 {
+		t.Fatalf("agent tabs are never pinned: %+v %v", tree.Tabs[0], tree.Favorites)
 	}
 }

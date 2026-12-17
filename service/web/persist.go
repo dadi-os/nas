@@ -26,7 +26,11 @@ type treeFile struct {
 }
 
 // groupsDropped says a tree file with workspace groups was converted to flat workspaces.
-type groupsDropped struct{ Groups int }
+type groupsDropped struct {
+	Groups int
+	// Grouped is the ids of the workspaces that sat in a group.
+	Grouped []string
+}
 
 // readTree loads and validates the tree at path. A missing file is an empty tree at rev 0; a
 // file that does not parse or breaks a rule is an error. A file of the legacy schema is converted
@@ -65,6 +69,43 @@ func readTree(path string) (Tree, *groupsDropped, error) {
 		return Tree{}, nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return tree, dropped, nil
+}
+
+// legacyBackupName is the copy of the schema 1 tree.json kept beside it, which the previous Nas
+// image reads after a rollback.
+const legacyBackupName = "tree.schema1.json"
+
+// backupLegacyTree copies the tree file at path to legacyBackupName in the same directory, once:
+// an existing copy is never replaced. The copy is complete on disk before it appears.
+//
+// BRIDGE: goes with flattenLegacy.
+func backupLegacyTree(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "tree-backup-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(raw); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	backup := filepath.Join(dir, legacyBackupName)
+	if err := os.Link(tmp.Name(), backup); err != nil && !os.IsExist(err) {
+		return "", err
+	}
+	return backup, nil
 }
 
 func decodeStrict(raw []byte, into any) error {
@@ -108,6 +149,7 @@ func flattenLegacy(raw []byte) (Tree, *groupsDropped, error) {
 		group int
 	}
 	var all []placed
+	var grouped []string
 	for _, w := range old.Workspaces {
 		group := -1
 		if w.GroupID != nil {
@@ -116,6 +158,9 @@ func flattenLegacy(raw []byte) (Tree, *groupsDropped, error) {
 				return Tree{}, nil, fmt.Errorf("workspace %s is in unknown group %q", w.ID, *w.GroupID)
 			}
 			group = order
+		}
+		if w.GroupID != nil {
+			grouped = append(grouped, w.ID)
 		}
 		all = append(all, placed{w.Workspace, group})
 	}
@@ -130,7 +175,7 @@ func flattenLegacy(raw []byte) (Tree, *groupsDropped, error) {
 		p.w.Order = i
 		tree.Workspaces = append(tree.Workspaces, p.w)
 	}
-	return tree, &groupsDropped{Groups: len(old.Groups)}, nil
+	return tree, &groupsDropped{Groups: len(old.Groups), Grouped: grouped}, nil
 }
 
 // writeTree writes t to path through a temporary file and a rename, so a crash leaves the old

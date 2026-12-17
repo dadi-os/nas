@@ -43,6 +43,10 @@ func startWeb(webDir, browserCgroup string, host *hostRuntime, changes *changeBu
 	if _, err := store.RemoveOrphanProfiles(); err != nil {
 		slog.Error("orphan browser profile folders remain", "code", web.LogProfileOrphaned, "err", err)
 	}
+	if err := browser.AdoptLegacyOwners(store, filepath.Join(webDir, "agents.json")); err != nil {
+		_ = store.Close()
+		return nil, fmt.Errorf("legacy agent workspaces were not given their owner, so no agent may browse until the next start succeeds (the tree and agents.json are untouched): %w", err)
+	}
 	encoder, err := web.SelectEncoder(context.Background(), web.Encoders, web.FFmpegProbe("ffmpeg"))
 	if err != nil {
 		slog.Error("web streams unavailable", "code", web.CodeEncoderUnavailable, "err", err)
@@ -56,9 +60,6 @@ func startWeb(webDir, browserCgroup string, host *hostRuntime, changes *changeBu
 	}
 	manager.StartRTC(web.RTCConfig{UDPPort: rtcPort, Interfaces: rtcInterfaces}, stop)
 	agents := browser.NewAgents(manager)
-	if err := agents.AdoptLegacyOwners(filepath.Join(webDir, "agents.json")); err != nil {
-		slog.Error("legacy agent workspaces were not given their owner; the next start tries again", "code", web.LogAgentOwnersAdopted, "err", err)
-	}
 	if err := browser.MigrateLegacyProfiles(agents, web.NewDirProfiles(profiles), host.browsersDir, webDir); err != nil {
 		slog.Error("some legacy browser folders were not moved; each is logged above", "code", browser.LogLegacyFailed, "err", err)
 	}

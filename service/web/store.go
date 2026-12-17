@@ -90,6 +90,9 @@ type Store struct {
 	agentMu sync.Mutex
 	// agentTasks is, per agent, the helper tasks that keep its workspace live, under mu.
 	agentTasks map[string]map[string]bool
+	// legacyGrouped is the workspaces a schema 1 tree had in groups, until adoption has reported
+	// which of them no agent claimed. BRIDGE.
+	legacyGrouped []string
 	// holdObserver is told when a tab's attachments change; see SetHoldObserver.
 	holdObserver func(tab string)
 }
@@ -118,6 +121,11 @@ func Open(o Options) (*Store, error) {
 		return nil, err
 	}
 	if migrated != nil {
+		backup, err := backupLegacyTree(path)
+		if err != nil {
+			return nil, fmt.Errorf("back up %s before migrating it: %w", path, err)
+		}
+		slog.Info("web tree schema 1 kept for a rollback", "code", LogTreeMigrated, "backup", backup)
 		if err := writeTree(path, tree); err != nil {
 			return nil, fmt.Errorf("write migrated %s: %w", path, err)
 		}
@@ -138,11 +146,15 @@ func Open(o Options) (*Store, error) {
 	}
 	normalize(&tree)
 	applyLive(&tree, nil)
+	var grouped []string
+	if migrated != nil {
+		grouped = migrated.Grouped
+	}
 	interval := o.TabStateInterval
 	if interval == 0 {
 		interval = tabStateInterval
 	}
-	s := &Store{deleting: map[string]bool{}, agentTasks: map[string]map[string]bool{}, path: path, profiles: o.Profiles, sink: o.Sink, now: o.Now, tree: tree, flushIn: o.FlushDelay}
+	s := &Store{legacyGrouped: grouped, deleting: map[string]bool{}, agentTasks: map[string]map[string]bool{}, path: path, profiles: o.Profiles, sink: o.Sink, now: o.Now, tree: tree, flushIn: o.FlushDelay}
 	if s.flushIn == 0 {
 		s.flushIn = flushDelay
 	}
@@ -1134,7 +1146,8 @@ func (s *Store) flush() {
 	}
 }
 
-// holdsTab reports whether a working or paused helper task holds the tab.
+// holdsTab reports whether a working or paused helper task holds the tab: the governor does not
+// freeze it.
 func holdsTab(t Tab) bool {
 	for _, a := range t.Attached {
 		if a.Status == "working" || a.Status == "paused" {
@@ -1144,15 +1157,26 @@ func holdsTab(t Tab) bool {
 	return false
 }
 
+// keptByTask reports whether a helper task that is not stopped holds the tab (working, paused,
+// idle, asking, or asleep until it is forgotten): the sweep does not expire it.
+func keptByTask(t Tab) bool {
+	for _, a := range t.Attached {
+		if a.Status != "" && a.Status != "stopped" {
+			return true
+		}
+	}
+	return false
+}
+
 // Sweep deletes the unpinned tabs idle for TabLifetime, in one commit, and returns their ids. A
-// pinned tab, a tab a working or paused task holds, and every workspace stay.
+// pinned tab, a tab a task that is not stopped holds, and every workspace stay.
 func (s *Store) Sweep() ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
 	var gone []string
 	for _, tab := range s.tree.Tabs {
-		if !tab.Pinned && !holdsTab(tab) && now.Sub(tab.LastActiveAt) > TabLifetime {
+		if !tab.Pinned && !keptByTask(tab) && now.Sub(tab.LastActiveAt) > TabLifetime {
 			gone = append(gone, tab.ID)
 		}
 	}
@@ -1363,16 +1387,20 @@ func (s *Store) AdoptAgentOwners(agentToWorkspace map[string]string) (adopted, a
 			switch {
 			case w == nil || agent == "":
 				missing++
+				slog.Warn("legacy agent entry names a workspace that is gone", "code", LogAgentOwnerUnmatched, "agent", agent, "workspace", ws)
 			case w.Owner != nil && w.Owner.AgentID == agent:
 				already++
 			case w.Owner != nil:
 				missing++
+				slog.Warn("legacy agent entry names a workspace another agent owns", "code", LogAgentOwnerUnmatched, "agent", agent, "workspace", ws)
 			default:
 				if _, taken := t.agentWorkspace(agent); taken {
 					missing++
+					slog.Warn("legacy agent entry skipped: the agent already has another workspace", "code", LogAgentOwnerUnmatched, "agent", agent, "workspace", ws)
 					continue
 				}
 				w.Owner = &Owner{Kind: OwnerAgent, AgentID: agent}
+				t.unpinWorkspace(ws)
 				adopted++
 			}
 		}
@@ -1382,7 +1410,36 @@ func (s *Store) AdoptAgentOwners(agentToWorkspace map[string]string) (adopted, a
 		return nil
 	})
 	if errors.Is(err, errNoChange) {
-		return adopted, already, missing, nil
+		err = nil
+	}
+	if err == nil {
+		s.reportUnclaimed()
 	}
 	return adopted, already, missing, err
+}
+
+// unpinWorkspace clears Pinned and Favorite on the tabs of a workspace that became an agent's, and
+// drops them from Favorites: agent tabs are never pinned, so they can expire.
+func (t *Tree) unpinWorkspace(id string) {
+	for i := range t.Tabs {
+		if tab := &t.Tabs[i]; tab.WorkspaceID == id && (tab.Pinned || tab.Favorite) {
+			tab.Pinned, tab.Favorite = false, false
+			t.removeFavorite(tab.ID)
+		}
+	}
+}
+
+// reportUnclaimed logs once the workspaces that were in a group before the migration and that no
+// agent claimed, so they can be seen and removed by hand. Nothing is deleted. The caller holds mu.
+func (s *Store) reportUnclaimed() {
+	var ids []string
+	for _, id := range s.legacyGrouped {
+		if w := s.tree.workspace(id); w != nil && w.Owner == nil {
+			ids = append(ids, id)
+		}
+	}
+	s.legacyGrouped = nil
+	if len(ids) > 0 {
+		slog.Warn("workspaces that were in a group have no agent owner", "code", LogAgentOwnerUnmatched, "count", len(ids), "workspaces", ids)
+	}
 }

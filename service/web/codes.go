@@ -45,6 +45,7 @@ const (
 	LogProfileOrphaned       = "web_profile_orphaned"
 	LogAgentWorkspaceRemoved = "web_agent_workspace_removed"
 	LogAgentOwnersAdopted    = "web_agent_owners_adopted"
+	LogAgentOwnerUnmatched   = "web_agent_owner_unmatched"
 	LogTreeMigrated          = "web_tree_migrated"
 	LogEventDropped          = "web_event_dropped"
 

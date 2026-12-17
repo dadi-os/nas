@@ -669,6 +669,9 @@ func TestLegacyTreeWithGroupsIsFlattenedOnce(t *testing.T) {
 	if got := strings.Join(names, ","); got != "Personal,Math,finance" || tree.Rev != 8 || len(tree.Tabs) != 1 {
 		t.Fatalf("flattened tree %s rev %d tabs %d", got, tree.Rev, len(tree.Tabs))
 	}
+	if kept, err := os.ReadFile(filepath.Join(dir, legacyBackupName)); err != nil || string(kept) != legacy {
+		t.Fatalf("the schema 1 file is kept untouched for a rollback: %v", err)
+	}
 	raw, _ := os.ReadFile(filepath.Join(dir, "tree.json"))
 	if !strings.Contains(string(raw), `"schema": 2`) || strings.Contains(string(raw), "group") {
 		t.Fatalf("the file is rewritten as schema 2 right away: %s", raw)
@@ -751,5 +754,43 @@ func TestRemoveAgentWorkspaceDeletesTabsAndProfileAndIsIdempotent(t *testing.T) 
 		if w.ID == again && *w.Live {
 			t.Fatal("a task forgotten with the workspace must not keep the new one live")
 		}
+	}
+}
+
+func TestTheSchema1BackupIsNeverOverwritten(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tree.json")
+	os.WriteFile(path, []byte("first"), 0o600)
+	if _, err := backupLegacyTree(path); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(path, []byte("second"), 0o600)
+	if _, err := backupLegacyTree(path); err != nil {
+		t.Fatal(err)
+	}
+	if kept, _ := os.ReadFile(filepath.Join(dir, legacyBackupName)); string(kept) != "first" {
+		t.Fatalf("backup was replaced: %q", kept)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*.tmp")); len(left) != 0 {
+		t.Fatalf("temporary files left: %v", left)
+	}
+}
+
+func TestSweepKeepsTabsHeldByAnyTaskThatIsNotStopped(t *testing.T) {
+	h := newHarness(t)
+	ws := h.workspace(t, "w")
+	statuses := []string{"working", "paused", "idle", "asking", "asleep", "stopped"}
+	tabs := map[string]Tab{}
+	for _, st := range statuses {
+		tab := h.tab(t, ws.ID, "https://"+st+".example")
+		if err := h.Attach(tab.ID, Attachment{Task: "task/browser/" + st, Status: st}); err != nil {
+			t.Fatal(err)
+		}
+		tabs[st] = tab
+	}
+	h.clock.advance(TabLifetime + time.Hour)
+	gone, err := h.Sweep()
+	if err != nil || len(gone) != 1 || gone[0] != tabs["stopped"].ID {
+		t.Fatalf("only the stopped task's tab expires: %v %v", gone, err)
 	}
 }
