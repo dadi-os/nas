@@ -37,8 +37,11 @@ type fakeChromium struct {
 	// page does whose click handler calls alert: Chromium answers the command only after the
 	// dialog closes.
 	dialogOnPress string
-	dialog        map[string]string
-	closing       map[string]bool
+	// metrics is each page's emulated size, as Emulation.setDeviceMetricsOverride last set it;
+	// a page without one is 1920x1080.
+	metrics map[string][2]float64
+	dialog  map[string]string
+	closing map[string]bool
 	// frameJPEG, when set, is what a started screencast sends first and what a screenshot returns.
 	frameJPEG []byte
 	nextFrame int
@@ -264,6 +267,26 @@ func (f *fakeChromium) handle(msg cdpMessage) {
 		}
 	}
 	switch msg.Method {
+	case "Emulation.setDeviceMetricsOverride":
+		if tg != nil {
+			w, _ := p["width"].(float64)
+			h, _ := p["height"].(float64)
+			f.mu.Lock()
+			if f.metrics == nil {
+				f.metrics = map[string][2]float64{}
+			}
+			f.metrics[tg.id] = [2]float64{w, h}
+			f.mu.Unlock()
+		}
+		f.reply(msg.ID, msg.SessionID, map[string]any{}, "")
+	case "Page.getLayoutMetrics":
+		size := [2]float64{1920, 1080}
+		f.mu.Lock()
+		if m, ok := f.metrics[tg.id]; ok {
+			size = m
+		}
+		f.mu.Unlock()
+		f.reply(msg.ID, msg.SessionID, map[string]any{"cssVisualViewport": map[string]any{"clientWidth": size[0], "clientHeight": size[1]}}, "")
 	case "Browser.getVersion":
 		f.reply(msg.ID, "", map[string]any{"product": "HeadlessChrome/159.0.8154.58",
 			"userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36"}, "")
