@@ -820,3 +820,31 @@ func TestNothingStartsAfterShutdownBeginsAndAnExpiredContextStillStopsEveryChrom
 		t.Fatalf("no browser starts after Shutdown begins: %v", err)
 	}
 }
+
+func TestRemovingAnAgentWorkspaceHaltsItsTasksBeforeTheProfileGoes(t *testing.T) {
+	g := newMgr(t)
+	ws, err := g.store.EnsureAgentWorkspace("finance", "finance")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.CreateTabBy(context.Background(), ws, TabCreate{URL: "https://a.example/"}, "agent:finance"); err != nil {
+		t.Fatal(err)
+	}
+	var halted []string
+	g.haltAgent = func(agent string) {
+		halted = append(halted, agent)
+		if _, ok := g.store.Workspace(ws); !ok {
+			t.Error("tasks must be halted while the workspace still exists")
+		}
+	}
+	if out, err := g.RemoveAgentWorkspace("nobody"); err != nil || out.Removed || len(halted) != 0 {
+		t.Fatalf("an agent without a workspace halts nothing: %+v %v %v", out, err, halted)
+	}
+	out, err := g.RemoveAgentWorkspace("finance")
+	if err != nil || !out.Removed || len(halted) != 1 || halted[0] != "finance" {
+		t.Fatalf("%+v %v %v", out, err, halted)
+	}
+	if len(g.procs.Running()) != 0 || len(g.store.Tree().Tabs) != 0 {
+		t.Fatal("its Chromium stops and its tabs go")
+	}
+}
