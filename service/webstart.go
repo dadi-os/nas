@@ -24,7 +24,7 @@ type webSubsystem struct {
 
 // startWeb opens the browser tree, starts its background loops and mounts its routes on gate. A
 // damaged tree.json is reported with its path and left untouched for its owner.
-func startWeb(webDir, browserCgroup string, host *hostRuntime, changes *changeBus, drive web.TabDriver, haltAgent func(agent string), gate *web.Gate, rtcPort int, rtcInterfaces []string, stop <-chan struct{}) (*webSubsystem, error) {
+func startWeb(webDir, browserCgroup string, host *hostRuntime, changes *changeBus, haltAgent func(agent string), gate *web.Gate, rtcPort int, rtcInterfaces []string, stop <-chan struct{}) (*webSubsystem, error) {
 	profiles := filepath.Join(webDir, "profiles")
 	store, err := web.Open(web.Options{Dir: webDir, Profiles: web.NewDirProfiles(profiles), Sink: changes, Now: time.Now})
 	if err != nil {
@@ -53,7 +53,7 @@ func startWeb(webDir, browserCgroup string, host *hostRuntime, changes *changeBu
 	}
 	manager, err := web.NewManager(web.ManagerConfig{Store: store, Processes: supervisor, Memory: web.CgroupMemory(browserCgroup), Sink: changes,
 		DownloadsDir: filepath.Join(host.homeDir, helpers.DownloadsDir), SnapshotDir: filepath.Join(webDir, "snapshots"), FaviconDir: filepath.Join(webDir, "favicons"), Now: time.Now,
-		FFmpeg: "ffmpeg", Encoder: encoder, Driver: drive, HaltAgent: haltAgent, ResolveFile: host.resolveUploadFile})
+		FFmpeg: "ffmpeg", Encoder: encoder, HaltAgent: haltAgent, ResolveFile: host.resolveUploadFile})
 	if err != nil {
 		_ = store.Close()
 		return nil, fmt.Errorf("browser manager: %w", err)
@@ -71,7 +71,7 @@ func startWeb(webDir, browserCgroup string, host *hostRuntime, changes *changeBu
 	return &webSubsystem{store: store, manager: manager, agents: agents}, nil
 }
 
-func (w *webSubsystem) kit(host *hostRuntime, chaaviURL string, sp *sites.Store) helpers.Kit {
+func (w *webSubsystem) kit(host *hostRuntime, chaaviURL string, sp *sites.Store) helpers.TabKit {
 	return browser.New(w.manager, w.agents, host.asDadi, chaaviURL, host.homeDir, sp)
 }
 

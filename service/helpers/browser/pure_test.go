@@ -1,12 +1,10 @@
 package browser
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"github.com/dadi-os/nas/service/helpers/vault"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dadi-os/nas/service/helpers"
 	"github.com/dadi-os/nas/service/helpers/sites"
 )
 
@@ -135,36 +132,26 @@ func TestToolsAreTheSpecifiedOnes(t *testing.T) {
 	for _, tool := range k.Tools() {
 		names = append(names, tool.Name)
 	}
-	want := []string{"look", "act", "find", "extract", "screenshot", "tabs", "navigate", "vault_find", "vault_fill", "vault_save", "vault_trash", "download", "note_site", "upload"}
+	want := []string{"look", "act", "extract", "screenshot", "navigate", "vault_find", "vault_fill", "vault_save", "vault_trash", "download", "note_site", "upload"}
 	if !reflect.DeepEqual(names, want) {
 		t.Fatalf("tools %v, want %v", names, want)
 	}
-	if k.Kind() != "browser" || k.IdleSleep() != 30*time.Minute || !strings.Contains(k.Charter(), "vault_fill") {
-		t.Fatal("kit identity")
+	if !strings.Contains(k.Charter(), "vault_fill") {
+		t.Fatal("the charter names the vault tools")
 	}
 }
 
 func TestCharterCarriesTheManagersSignInRules(t *testing.T) {
 	k := &Kit{}
 	for _, want := range []string{
-		"Security Key or Biometric Authenticator", "An Okta push happens only if the passkey click itself fails",
-		"trigger it once and `ask` once", "is triggered when the steer says Ankur is at his phone",
+		"Security Key or Biometric Authenticator", "an Okta push happens only if the passkey click itself fails",
+		"A texted code is triggered once and finishes `needs`", "only when the steer says Ankur is at his phone",
 		"match on the sender, never on subject words",
-		"`navigate` and `act` return the page",
+		"Every action returns after the page has settled",
 	} {
 		if !strings.Contains(k.Charter(), want) {
 			t.Errorf("charter lacks %q", want)
 		}
-	}
-}
-
-func TestFrontURLIsTheTabInFrontOnly(t *testing.T) {
-	tabs := []TabInfo{{ID: "a", URL: "https://one.example"}, {ID: "b", URL: "https://two.example", Front: true}, {ID: "c", URL: "https://three.example"}}
-	if got := frontURL(tabs); got != "https://two.example" {
-		t.Fatalf("frontURL: %q", got)
-	}
-	if got := frontURL(tabs[:1]); got != "" {
-		t.Fatalf("no tab in front must give no URL, got %q", got)
 	}
 }
 
@@ -261,7 +248,7 @@ func TestSignInChoosesTheLoginForTheHostTheTabIsOn(t *testing.T) {
 // TestRetryStaleRunsReadsAgainButNeverAnAct retries a stale execution context once for the
 // reading tools and leaves the tools that change the page alone.
 func TestRetryStaleRunsReadsAgainButNeverAnAct(t *testing.T) {
-	for name, want := range map[string]int{"find": 2, "extract": 2, "vault_fill": 2, "look": 2, "act": 1, "upload": 1} {
+	for name, want := range map[string]int{"extract": 2, "vault_fill": 2, "look": 2, "act": 1, "upload": 1} {
 		calls := 0
 		out, err := retryStale(name, func() error { return nil }, func() (string, error) {
 			calls++
@@ -275,7 +262,7 @@ func TestRetryStaleRunsReadsAgainButNeverAnAct(t *testing.T) {
 		}
 	}
 	calls := 0
-	_, err := retryStale("find", func() error { return nil }, func() (string, error) { calls++; return "", errors.New("Cannot find context with specified id") })
+	_, err := retryStale("look", func() error { return nil }, func() (string, error) { calls++; return "", errors.New("Cannot find context with specified id") })
 	if calls != 2 || err == nil {
 		t.Fatalf("a second stale error: %d calls, %v", calls, err)
 	}
@@ -351,18 +338,18 @@ func TestSiteProfileIsShownOnceForEachHostInATask(t *testing.T) {
 		t.Fatal(err)
 	}
 	k := &Kit{profiles: store}
-	task := newTask("1", "a", "p")
-	first := k.profileNote(task, "https://d2l.msu.edu/d2l/home")
+	tab := &session{profiled: map[string]bool{}}
+	first := k.profileNote(tab, "https://d2l.msu.edu/d2l/home")
 	if !strings.Contains(first, "[site profile d2l.msu.edu]") || !strings.Contains(first, "Eastern") {
 		t.Fatalf("first navigate: %q", first)
 	}
-	if again := k.profileNote(task, "https://d2l.msu.edu/d2l/le/1"); again != "" {
+	if again := k.profileNote(tab, "https://d2l.msu.edu/d2l/le/1"); again != "" {
 		t.Fatalf("second navigate: %q", again)
 	}
-	if other := k.profileNote(newTask("2", "a", "p"), "https://d2l.msu.edu/"); other == "" {
-		t.Fatal("another task was not shown the profile")
+	if other := k.profileNote(&session{profiled: map[string]bool{}}, "https://d2l.msu.edu/"); other == "" {
+		t.Fatal("another tab was not shown the profile")
 	}
-	if none := k.profileNote(task, "https://example.org/"); none != "" {
+	if none := k.profileNote(tab, "https://example.org/"); none != "" {
 		t.Fatalf("a host with no profile: %q", none)
 	}
 }
@@ -372,15 +359,14 @@ func TestSiteProfileIsShownOnceForEachHostInATask(t *testing.T) {
 func TestNoteSiteRejectsAnUnknownFieldAndSavesAKnownOne(t *testing.T) {
 	store := testSites(t)
 	k := &Kit{profiles: store}
-	task := newTask("1", "a", "p")
-	_, err := k.Call(task, "note_site", json.RawMessage(`{"host":"d2l.msu.edu","field":"favourite_colour","value":"blue"}`))
+	_, _, err := k.Call(context.Background(), "t-1", "r1", "note_site", json.RawMessage(`{"host":"d2l.msu.edu","field":"favourite_colour","value":"blue"}`))
 	if err == nil || !strings.Contains(err.Error(), "unknown field") {
 		t.Fatalf("unknown field: %v", err)
 	}
 	if _, found, _ := store.Get("d2l.msu.edu"); found {
 		t.Fatal("a rejected note created a profile")
 	}
-	if _, err := k.Call(task, "note_site", json.RawMessage(`{"host":"d2l.msu.edu","field":"sign_in","value":{"method":"passkey","item":"MSU"}}`)); err != nil {
+	if _, _, err := k.Call(context.Background(), "t-1", "r1", "note_site", json.RawMessage(`{"host":"d2l.msu.edu","field":"sign_in","value":{"method":"passkey","item":"MSU"}}`)); err != nil {
 		t.Fatal(err)
 	}
 	if p, found, _ := store.Get("d2l.msu.edu"); !found || p.SignIn == nil || p.SignIn.Item != "MSU" {
@@ -388,44 +374,18 @@ func TestNoteSiteRejectsAnUnknownFieldAndSavesAKnownOne(t *testing.T) {
 	}
 }
 
-// TestProgressKeys treats a repeated look or act as no news and an act that changed the page as news, while an extract with no rows brings none.
-func TestProgressKeys(t *testing.T) {
-	k := &Kit{}
-	task := newTask("1", "a", "p")
-	if a, b := k.Progress(task, "look", "outline one"), k.Progress(task, "look", "outline one"); a == "" || a != b {
-		t.Fatalf("the same outline must give the same key: %q %q", a, b)
-	}
-	if k.Progress(task, "look", "outline one") == k.Progress(task, "look", "outline two") {
-		t.Fatal("different outlines gave one key")
-	}
-	if a, b := k.Progress(task, "act", "ok: changed: 4 new lines\n+ field A"), k.Progress(task, "act", "ok: changed: 2 new lines\n+ field B"); a == "" || a == b {
-		t.Fatalf("two acts that changed the page differently on one address must each be news: %q %q", a, b)
-	}
-	if a, b := k.Progress(task, "act", "ok: changed: 0 new lines"), k.Progress(task, "act", "ok: changed: 0 new lines"); a != b {
-		t.Fatal("an act that changed nothing twice must repeat its key")
-	}
-	k.sessions = map[string]*session{"1": {rows: 0}}
-	if key := k.Progress(task, "extract", "col\n"); key != "" {
-		t.Fatalf("an extract with no rows progressed: %q", key)
-	}
-	k.sessions["1"].rows = 2
-	if key := k.Progress(task, "extract", "a\nb"); key == "" {
-		t.Fatal("an extract with rows did not progress")
-	}
-}
-
 // TestHostsAreCollectedOncePerReportInFirstVisitOrder records each host once, ignores an address
 // with none, and hands the list over once so the next report starts empty.
 func TestHostsAreCollectedOncePerReportInFirstVisitOrder(t *testing.T) {
-	k := &Kit{}
-	task := newTask("1", "a", "p")
+	s := &session{}
+	k := &Kit{sessions: map[string]*session{"t-1": s}}
 	for _, address := range []string{"https://d2l.msu.edu/d2l/home", "https://login.MSU.edu/sso", "https://d2l.msu.edu/d2l/le/1", "about:blank", ""} {
-		noteHost(task, address)
+		s.noteHost(address)
 	}
-	if got := k.TakeHosts(task); !slices.Equal(got, []string{"d2l.msu.edu", "login.msu.edu"}) {
+	if got := k.TakeHosts("t-1"); !slices.Equal(got, []string{"d2l.msu.edu", "login.msu.edu"}) {
 		t.Fatalf("hosts %v", got)
 	}
-	if got := k.TakeHosts(task); len(got) != 0 {
+	if got := k.TakeHosts("t-1"); len(got) != 0 {
 		t.Fatalf("hosts came back twice: %v", got)
 	}
 }
@@ -459,42 +419,5 @@ func TestSelectSpellingsCoverMonthsAndYears(t *testing.T) {
 	}
 	if got := selectSpellings("2029"); !reflect.DeepEqual(got, []string{"2029", "29"}) {
 		t.Errorf("year: %v", got)
-	}
-}
-
-func TestFailedTabReadsAreLoggedOncePerMinute(t *testing.T) {
-	var logged bytes.Buffer
-	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
-	t.Cleanup(func() { slog.SetDefault(old) })
-	s := &session{}
-	task := &helpers.Task{ID: "1"}
-	for range 50 {
-		s.logTabsUnread(task, errors.New("Target.getTargets: context deadline exceeded"))
-	}
-	if n := strings.Count(logged.String(), "front tab not read"); n != 1 {
-		t.Fatalf("logged %d lines for 50 failures in a row, want 1", n)
-	}
-	if got := s.tabsErrSkipped.Load(); got != 49 {
-		t.Fatalf("skipped %d, want 49", got)
-	}
-}
-
-func TestCharterGivesTheSteerAuthorityAndTheDeclineScope(t *testing.T) {
-	k := &Kit{}
-	for _, want := range []string{
-		"carries his authority", "You verify no identity", "The newest steer governs",
-		"how you get there is yours", "`answer` opens with `declined`",
-		"try one other route to the same facts", "`ask` goes to the steering agent only",
-		"Make a purchase or payment only when the steer asks for that purchase",
-	} {
-		if !strings.Contains(k.Charter(), want) {
-			t.Errorf("charter lacks %q", want)
-		}
-	}
-	for _, gone := range []string{"unless the steer says it is approved", "his address", "do not guess other URLs"} {
-		if strings.Contains(k.Charter(), gone) {
-			t.Errorf("charter still carries %q", gone)
-		}
 	}
 }

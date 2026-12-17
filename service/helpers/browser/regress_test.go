@@ -107,10 +107,6 @@ func TestQuizFramesAndShadowDOM(t *testing.T) {
 			if refOn(t, again, "Shadow save") != save {
 				t.Fatal("a ref changed between looks")
 			}
-			found, err := tab.Find(ctx, "answer two")
-			if err != nil || !strings.Contains(found, "Answer two") {
-				t.Fatalf("find: %v %q", err, found)
-			}
 		})
 	}
 }
@@ -227,71 +223,12 @@ async function sign() {
 	if _, err := tab.Act(ctx, []Action{{Type: "click", Ref: refOn(t, look, "Other")}}); err != nil {
 		t.Fatal(err)
 	}
-	other, err := b.NewTab(ctx, "about:blank")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := b.Tabs(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.CloseTab(ctx, other.ID()); err != nil {
-		t.Fatal(err)
-	}
-	tab, err = b.OtherTab(ctx, tab.ID())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tab.Find(ctx, "passkey"); err != nil {
-		t.Fatal(err)
-	}
 	out, err := tab.Act(ctx, []Action{{Type: "click", Ref: refOn(t, look, "Sign in with passkey")}, {Type: "wait", Text: "assertion", Ms: 15000}})
 	if err != nil || !strings.Contains(out, "ok: 2 of 2") {
 		t.Fatalf("act: %v\n%s", err, out)
 	}
 	if got := jsIn(t, ctx, tab, "", `document.getElementById('out').textContent`); got != "assertion ok" {
 		t.Fatalf("passkey sign-in: %v", got)
-	}
-}
-
-// TestFrontTab covers hath 6f23b98: the tab a call acts on is brought to the front, because
-// Thaali's live view shows the front tab.
-func TestFrontTab(t *testing.T) {
-	b, _ := newBrowser(t)
-	ctx := testCtx(t)
-	srv := serve(t, map[string]string{"/a": `<button onclick="window.n=1">A</button>`, "/b": `<button>B</button>`})
-	first := openPage(t, ctx, b, srv.URL+"/a")
-	second, err := b.NewTab(ctx, srv.URL+"/b")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if b.FrontID() != second.ID() {
-		t.Fatalf("a new tab is not in front: %s", b.FrontID())
-	}
-	back, err := b.OtherTab(ctx, first.ID())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if b.FrontID() != first.ID() {
-		t.Fatalf("acting on the first tab left %s in front", b.FrontID())
-	}
-	look, err := back.Look(ctx, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := back.Act(ctx, []Action{{Type: "click", Ref: refOn(t, look, "A")}}); err != nil {
-		t.Fatal(err)
-	}
-	if got := jsIn(t, ctx, back, "", `document.visibilityState`); got != "visible" {
-		t.Fatalf("the tab acted on is %v", got)
-	}
-	tabs, err := b.Tabs(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tab := range tabs {
-		if tab.Front != (tab.ID == first.ID()) {
-			t.Fatalf("tab list marks the wrong tab in front: %+v", tabs)
-		}
 	}
 }
 
@@ -551,7 +488,7 @@ func TestAlertOnLoadDoesNotHangPageCommands(t *testing.T) {
 	b, _ := newBrowser(t)
 	ctx := testCtx(t)
 	srv := serve(t, map[string]string{"/": `<script>alert("The post you are looking for cannot be found")</script>`})
-	tab, err := b.Tab(ctx, "")
+	tab, err := b.Tab(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

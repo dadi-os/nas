@@ -8,10 +8,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -141,7 +139,7 @@ func newTestRunner(t *testing.T, kit Kit, dwar *fakeDwar) (*Runner, chan Report,
 	t.Helper()
 	dir := t.TempDir()
 	reports := make(chan Report, 16)
-	r, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, func(rep Report) { reports <- rep })
+	r, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, nil, func(rep Report) { reports <- rep })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -364,7 +362,7 @@ func TestTasksReloadAsleepAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitReport(t, reports)
-	reloaded, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, func(Report) {})
+	reloaded, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, nil, func(Report) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -960,7 +958,7 @@ func TestPausedTaskReloadsAsleepAfterRestart(t *testing.T) {
 	if _, err := r.Pause("terminal", view.ID); err != nil {
 		t.Fatal(err)
 	}
-	reloaded, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, func(Report) {})
+	reloaded, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, nil, func(Report) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1047,7 +1045,7 @@ func TestHaltOfAnIdleOrStoppedTaskIsQuietAndRepeatable(t *testing.T) {
 	if kit.halts != 1 {
 		t.Fatalf("halts %d: the repeat killed a resource the task no longer holds", kit.halts)
 	}
-	reloaded, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, func(Report) {})
+	reloaded, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, nil, func(Report) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1093,79 +1091,6 @@ func TestSteerRouteRevivesAHaltedTask(t *testing.T) {
 	}
 }
 
-type frontKit struct{ fakeKit }
-
-func (k *frontKit) FrontURL(t *Task) string { return "https://front.example" }
-
-func TestViewCarriesTheFrontPageOfAKitThatHasOne(t *testing.T) {
-	kit := &frontKit{}
-	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "ok"})}}}
-	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", Where{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitReport(t, reports)
-	got, err := r.Get("terminal", view.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.ActiveURL != "https://front.example" {
-		t.Fatalf("ActiveURL %q", got.ActiveURL)
-	}
-}
-
-// TestEarlierSteersReachTheModelAsTheirReports keeps the newest steer whole and reduces each
-// finished one before it to its steer and its report.
-func TestEarlierSteersReachTheModelAsTheirReports(t *testing.T) {
-	steer := func(n string, withResult bool) Message {
-		content := []Block{}
-		if withResult {
-			content = append(content, Block{"type": "tool_result", "tool_use_id": "fin" + n, "content": "delivered"})
-		}
-		return Message{Role: "user", Content: append(content, Block{"type": "text", "text": "[Steer from a]\nsteer " + n})}
-	}
-	turn := func(id, name string, in map[string]any) []Message {
-		return []Message{
-			{Role: "assistant", Content: []Block{use(id, name, in)}},
-			{Role: "user", Content: []Block{{"type": "tool_result", "tool_use_id": id, "content": "page " + id}}},
-		}
-	}
-	h := []Message{steer("1", false)}
-	h = append(h, turn("u1", "look", nil)...)
-	h = append(h, Message{Role: "assistant", Content: []Block{use("fin1", "finish", map[string]any{"answer": "report one"})}})
-	h = append(h, steer("2", true))
-	h = append(h, turn("u2", "look", nil)...)
-	got := compactSteers(h)
-	text := fmt.Sprint(got)
-	if strings.Contains(text, "page u1") || !strings.Contains(text, "report one") || !strings.Contains(text, "page u2") {
-		t.Fatalf("history %v", got)
-	}
-	if len(got) != 5 || got[0].Role != "user" || got[1].Role != "assistant" || got[2].Role != "user" {
-		t.Fatalf("shape %v", got)
-	}
-	for _, b := range got[2].Content {
-		if b["type"] == "tool_result" {
-			t.Fatal("the new steer still answers a call that was compacted away")
-		}
-	}
-	if single := compactSteers(h[:3]); len(single) != 3 {
-		t.Fatal("a single steer was changed")
-	}
-	marked := 0
-	for i, m := range got {
-		if m.CacheBreakpoint {
-			marked++
-			if i != 1 || !strings.Contains(fmt.Sprint(m.Content), "[Your report] report one") {
-				t.Fatalf("breakpoint on message %d: %v", i, m)
-			}
-		}
-	}
-	if marked != 1 {
-		t.Fatalf("%d messages carry the cache breakpoint", marked)
-	}
-}
-
 // TestLongFinishIsDeliveredWithItsDetailAsAFile finishes with a 5,000-character answer and a
 // detail: nothing is refused, the report carries the answer inline and the path of the file
 // holding the detail.
@@ -1175,7 +1100,7 @@ func TestLongFinishIsDeliveredWithItsDetailAsAFile(t *testing.T) {
 	work := testWorkspace(t)
 	dir := t.TempDir()
 	reports := make(chan Report, 4)
-	r, err := NewRunner(dir, dwar.server(t).URL, work, []Kit{&fakeKit{}}, func(rep Report) { reports <- rep })
+	r, err := NewRunner(dir, dwar.server(t).URL, work, []Kit{&fakeKit{}}, nil, func(rep Report) { reports <- rep })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1207,41 +1132,6 @@ func TestFinishWithoutDetailHasNoDetailFile(t *testing.T) {
 	}
 }
 
-// hostFakeKit reports the hosts of a task it was taken from once.
-type hostFakeKit struct {
-	fakeKit
-	hosts []string
-}
-
-func (k *hostFakeKit) TakeHosts(t *Task) []string {
-	hosts := k.hosts
-	k.hosts = nil
-	return hosts
-}
-
-// TestReportCarriesTheHostsTheKitNavigated gives the report its kit's hosts, and an empty list
-// when the kit navigates nothing.
-func TestReportCarriesTheHostsTheKitNavigated(t *testing.T) {
-	dwar := &fakeDwar{script: [][]Block{{use("f", "finish", map[string]any{"answer": "ok"})}}}
-	r, reports, _ := newTestRunner(t, &hostFakeKit{hosts: []string{"d2l.msu.edu", "login.msu.edu"}}, dwar)
-	if _, err := r.Start("terminal", "agent-a", "read", Where{}); err != nil {
-		t.Fatal(err)
-	}
-	if rep := waitReport(t, reports); !slices.Equal(rep.Hosts, []string{"d2l.msu.edu", "login.msu.edu"}) {
-		t.Fatalf("hosts %v", rep.Hosts)
-	}
-	dwar = &fakeDwar{script: [][]Block{{use("f", "finish", map[string]any{"answer": "ok"})}}}
-	r, reports, _ = newTestRunner(t, &fakeKit{}, dwar)
-	if _, err := r.Start("terminal", "agent-a", "list", Where{}); err != nil {
-		t.Fatal(err)
-	}
-	rep := waitReport(t, reports)
-	raw, err := json.Marshal(rep)
-	if err != nil || !strings.Contains(string(raw), `"hosts":[]`) {
-		t.Fatalf("report %s %v", raw, err)
-	}
-}
-
 // TestNotReadRendersOneLinePerSource lists each source the helper did not read after the answer.
 func TestNotReadRendersOneLinePerSource(t *testing.T) {
 	dwar := &fakeDwar{script: [][]Block{{use("f", "finish", map[string]any{
@@ -1270,7 +1160,7 @@ func TestDetailThatCannotBeSavedIsAnErrorTheHelperSees(t *testing.T) {
 	}}
 	reports := make(chan Report, 4)
 	work := Workspace{Home: t.TempDir(), AsDadi: func(func() error) error { return errors.New("disk full") }}
-	r, err := NewRunner(t.TempDir(), dwar.server(t).URL, work, []Kit{&fakeKit{}}, func(rep Report) { reports <- rep })
+	r, err := NewRunner(t.TempDir(), dwar.server(t).URL, work, []Kit{&fakeKit{}}, nil, func(rep Report) { reports <- rep })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1331,7 +1221,7 @@ func TestAHelperLoopingOnTheSameFailureGetsTheNoProgressFactOnce(t *testing.T) {
 	if strings.Contains(fmt.Sprint(dwar.requests[2].Messages), fact) || !strings.Contains(fmt.Sprint(dwar.requests[3].Messages), fact) {
 		t.Fatal("the fact is missing after the third stalled turn or came early")
 	}
-	if note := noProgress(&fakeKit{}, &Task{}); strings.Contains(note, "finish") || strings.Contains(note, "ask") {
+	if note := noProgress(); strings.Contains(note, "finish") || strings.Contains(note, "ask") {
 		t.Fatalf("the fact must not tell the helper to stop: %s", note)
 	}
 	if n := strings.Count(fmt.Sprint(dwar.requests[5].Messages), fact); n != 1 {
@@ -1357,91 +1247,6 @@ func TestRepeatedResultsAreNoProgress(t *testing.T) {
 	if strings.Contains(fmt.Sprint(dwar.requests[len(dwar.requests)-1].Messages), "[no progress]") {
 		t.Fatal("a new result did not restart the stall count")
 	}
-}
-
-// TestReportSavedBeforeHostsExistedReloadsWithAnEmptyHostList reloads a task file whose last report has no
-// hosts field and checks the report is served with `"hosts":[]`, never null.
-func TestReportSavedBeforeHostsExistedReloadsWithAnEmptyHostList(t *testing.T) {
-	kit := &fakeKit{}
-	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "x"})}}}
-	r, reports, dir := newTestRunner(t, kit, dwar)
-	view, _ := r.Start("terminal", "agent-a", "job", Where{})
-	waitReport(t, reports)
-	file := filepath.Join(dir, "terminal-"+view.ID+".json")
-	raw, err := os.ReadFile(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var saved map[string]any
-	if err := json.Unmarshal(raw, &saved); err != nil {
-		t.Fatal(err)
-	}
-	delete(saved["last_report"].(map[string]any), "hosts")
-	raw, err = json.Marshal(saved)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(file, raw, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	again, err := NewRunner(dir, "http://unused", testWorkspace(t), []Kit{kit}, func(Report) {})
-	if err != nil {
-		t.Fatal(err)
-	}
-	served, err := json.Marshal(again.List()[0].LastReport)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(served), `"hosts":[]`) {
-		t.Fatalf("report served as %s", served)
-	}
-}
-
-// stalledKit is a fakeKit whose live page read blocks until release is closed, like a browser
-// whose Chromium has stopped answering.
-type stalledKit struct {
-	*fakeKit
-	stalled atomic.Bool
-	release chan struct{}
-}
-
-func (k *stalledKit) FrontURL(t *Task) string {
-	if k.stalled.Load() {
-		<-k.release
-	}
-	return ""
-}
-
-func TestAStalledLiveReadDoesNotHoldTheRunnerLock(t *testing.T) {
-	kit := &stalledKit{fakeKit: &fakeKit{}, release: make(chan struct{})}
-	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "ok"})}}}
-	r, reports, _ := newTestRunner(t, kit, dwar)
-	if _, err := r.Start("terminal", "agent-a", "look", Where{}); err != nil {
-		t.Fatal(err)
-	}
-	waitReport(t, reports)
-	kit.stalled.Store(true)
-	listed := make(chan struct{})
-	go func() { r.List(); close(listed) }()
-	locked := make(chan struct{})
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		r.mu.Lock()
-		r.mu.Unlock()
-		close(locked)
-	}()
-	select {
-	case <-locked:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the runner's lock stayed held while a live read was stalled")
-	}
-	select {
-	case <-listed:
-		t.Fatal("List returned before the stalled read was released")
-	default:
-	}
-	close(kit.release)
-	<-listed
 }
 
 func TestConcurrentSteersOnASleepingTaskWakeItOnceAndRunOneLoop(t *testing.T) {
@@ -1515,48 +1320,6 @@ func TestConcurrentSteersOnASleepingTaskWakeItOnceAndRunOneLoop(t *testing.T) {
 // shot is a tool result holding a picture, as the runner stores it.
 func shot(id, data string) Message {
 	return Message{Role: "user", Content: []Block{{"type": "tool_result", "tool_use_id": id, "content": resultContent("screenshot saved to /f/"+id+".png", &Image{MediaType: "image/png", Data: data}), "is_error": false}}}
-}
-
-func TestOnlyTheNewestScreenshotsStayWhole(t *testing.T) {
-	task := &Task{ResultSizes: map[string]int{}, Cleared: map[string]bool{}}
-	for i := 0; i < keptImages+2; i++ {
-		id := fmt.Sprintf("s%d", i)
-		task.History = append(task.History, Message{Role: "assistant", Content: []Block{use(id, "screenshot", map[string]any{})}}, shot(id, "AAAA"))
-	}
-	msgs := (&Runner{}).messages(task, 0)
-	var whole []string
-	for _, m := range msgs {
-		for _, b := range m.Content {
-			if holdsImage(b) {
-				whole = append(whole, b["tool_use_id"].(string))
-			}
-		}
-	}
-	if fmt.Sprint(whole) != "[s2 s3 s4]" {
-		t.Fatalf("whole screenshots %v", whole)
-	}
-	if text, _ := task.History[1].Content[0]["content"].(string); text != "screenshot saved to /f/s0.png" {
-		t.Fatalf("old screenshot reads %q", text)
-	}
-}
-
-func TestAScreenshotResultSurvivesAReload(t *testing.T) {
-	raw, err := json.Marshal(Message{Role: "user", Content: shot("s1", "AAAA").Content})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var back Message
-	if err := json.Unmarshal(raw, &back); err != nil {
-		t.Fatal(err)
-	}
-	if !holdsImage(back.Content[0]) || resultText(back.Content[0]) != "screenshot saved to /f/s1.png" {
-		t.Fatalf("reloaded %+v", back)
-	}
-	h := []Message{back}
-	dropOldImages(h, 0)
-	if text, _ := h[0].Content[0]["content"].(string); text != "screenshot saved to /f/s1.png" {
-		t.Fatalf("dropped to %q", text)
-	}
 }
 
 func TestPromptOverTheLimitLosesWholeOldTurnsAndKeepsOpenSteers(t *testing.T) {

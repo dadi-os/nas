@@ -107,10 +107,14 @@ func newHarness(t *testing.T) *harness {
 	return h
 }
 
-// browser opens a task's browser in the harness's workspace; it is closed at cleanup.
+// browser opens a browser on a new blank agent tab in the harness's workspace; it is closed at cleanup.
 func (h *harness) browser(t *testing.T, label string) *Browser {
 	t.Helper()
-	b := Open(h.m, label, "agent-a", h.ws, h.downloads, nil)
+	tab, err := h.m.CreateTabBy(context.Background(), h.ws, web.TabCreate{URL: "about:blank"}, "agent:agent-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Open(h.m, tab.ID, h.downloads)
 	t.Cleanup(func() { _ = b.Close() })
 	return b
 }
@@ -150,7 +154,7 @@ func serve(t *testing.T, pages map[string]string) *httptest.Server {
 // openPage opens url in the browser's front tab and waits for it to load.
 func openPage(t *testing.T, ctx context.Context, b *Browser, url string) *Tab {
 	t.Helper()
-	tab, err := b.Tab(ctx, "")
+	tab, err := b.Tab(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

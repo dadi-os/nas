@@ -221,40 +221,6 @@ const snapshotScript = `(start, scope) => {
   return { lines: lines.join("\n"), next, found: true };
 }`
 
-// findScript is evaluated in each frame as (findScript)(query, start, limit): the visible
-// elements, shadow roots included, whose text, label, placeholder, name, value, title, alt or
-// role contains query, each given a ref. It returns the lines and the next free ref number.
-const findScript = `(query, start, limit) => {
-  ` + jsLib + `
-  const needle = query.toLowerCase();
-  let next = start;
-  const out = [];
-  const visible = (el) => {
-    const s = getComputedStyle(el);
-    if (s.display === "none" || s.visibility === "hidden") return false;
-    return Array.from(el.getClientRects()).some((r) => r.width > 0 && r.height > 0);
-  };
-  const INTERACTIVE = /^(a|button|input|textarea|select|summary|label|option)$/;
-  for (const el of deepEls(document)) {
-    if (out.length >= limit) break;
-    if (["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "HTML", "HEAD", "BODY"].includes(el.tagName)) continue;
-    const tag = el.tagName.toLowerCase();
-    const role = (el.getAttribute("role") || "").toLowerCase();
-    const own = Array.from(el.childNodes).filter((n) => n.nodeType === Node.TEXT_NODE).map((n) => n.textContent).join(" ").replace(/\s+/g, " ").trim();
-    const attrs = ["aria-label", "placeholder", "name", "title", "alt", "id"].map((a) => el.getAttribute(a) || "");
-    const value = (el.tagName === "INPUT" && el.type === "password") || el.hasAttribute("data-dadi-secret") ? "" : (el.value || "");
-    const text = (INTERACTIVE.test(tag) || role) ? (el.innerText || "").replace(/\s+/g, " ").trim().slice(0, 200) : own;
-    const haystack = [own, text, value, role, tag].concat(attrs).join(" \n ").toLowerCase();
-    if (!haystack.includes(needle) || !visible(el)) continue;
-    if (!INTERACTIVE.test(tag) && !role && !el.isContentEditable && own === "") continue;
-    let ref = el.getAttribute("data-dadi-ref");
-    if (!ref) { ref = "e" + next++; el.setAttribute("data-dadi-ref", ref); }
-    const label = (el.getAttribute("aria-label") || text || el.getAttribute("placeholder") || el.getAttribute("name") || own).slice(0, 100);
-    out.push("[" + ref + "] " + (role || tag) + (label ? " " + JSON.stringify(label) : "") + (el.disabled ? " disabled" : ""));
-  }
-  return { lines: out, next };
-}`
-
 // checkFn is called on an element (this) to report whether a click or fill can land on it:
 // whether it is visible, enabled and writable, where its client rectangle is, and what
 // covers its centre when something else would take the click.

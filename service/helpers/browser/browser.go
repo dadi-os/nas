@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -25,20 +26,19 @@ const (
 	contextWait = 3 * time.Second
 )
 
-// Browser is a helper task's view of the browser tree: the tabs it holds in one workspace,
-// each reached through the hub's kept session on its page. It opens, switches and closes only
-// within what the task holds, and ends every command still running when it is closed.
+// Browser is a helper's view of one agent tab of the browser tree and the popups that tab
+// opens, each reached through the hub's kept session on its page. The popups are part of the
+// job: the front page follows the newest one and falls back to the tab when it closes. It ends
+// every command still running when it is closed.
 type Browser struct {
 	m            *web.Manager
-	label        string
-	creator      string
-	workspace    string
+	primary      string
 	downloadsDir string
 	ctx          context.Context
 	cancel       context.CancelFunc
 	mu           sync.Mutex
 	tabs         map[string]*Tab
-	created      map[string]bool
+	popups       map[string]bool
 	hub          *web.Hub
 	unlisten     func()
 	downloads    []*Download
@@ -96,6 +96,13 @@ type Tab struct {
 	last     map[string]int
 	mouseX   float64
 	mouseY   float64
+	// inflight is the ids of the requests of a counted kind that have not finished and lastMove
+	// when navigation or network last moved; settle reads both. settleQuiet and settleCap override
+	// the defaults in tests.
+	inflight    map[string]bool
+	lastMove    time.Time
+	settleQuiet time.Duration
+	settleCap   time.Duration
 }
 
 type fileChooser struct {
@@ -103,17 +110,11 @@ type fileChooser struct {
 	node    int64
 }
 
-// Open returns the browser of the task labelled label (task/browser/<id>) working in workspace
-// for agent. Tabs the task already holds stay held; created are the ids of those it opened
-// itself, which it alone may close. Downloads go to downloadsDir.
-func Open(m *web.Manager, label, agent, workspace, downloadsDir string, created []string) *Browser {
+// Open returns the browser working on the agent tab primary. Downloads go to downloadsDir.
+func Open(m *web.Manager, primary, downloadsDir string) *Browser {
 	ctx, cancel := context.WithCancel(context.Background())
-	b := &Browser{m: m, label: label, creator: "agent:" + agent, workspace: workspace, downloadsDir: downloadsDir,
-		ctx: ctx, cancel: cancel, tabs: map[string]*Tab{}, created: map[string]bool{}, changed: make(chan struct{})}
-	for _, id := range created {
-		b.created[id] = true
-	}
-	return b
+	return &Browser{m: m, primary: primary, downloadsDir: downloadsDir, front: primary,
+		ctx: ctx, cancel: cancel, tabs: map[string]*Tab{}, popups: map[string]bool{}, changed: make(chan struct{})}
 }
 
 // Close lets go of the tabs: commands still running end, and the pages stay in the tree.
@@ -142,18 +143,6 @@ func (b *Browser) Closed() bool {
 	return b.closed
 }
 
-// Created lists the tabs the task opened itself, including popups they opened.
-func (b *Browser) Created() []string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	out := make([]string, 0, len(b.created))
-	for id := range b.created {
-		out = append(out, id)
-	}
-	sort.Strings(out)
-	return out
-}
-
 // bound is ctx that also ends when the browser is closed.
 func (b *Browser) bound(ctx context.Context) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(ctx)
@@ -172,14 +161,46 @@ func (b *Browser) signal() {
 	b.mu.Unlock()
 }
 
-// holds is the tab in the tree when the task holds it.
+// holds is the tab in the tree when it is the primary tab or a popup it opened, directly or
+// through another popup.
 func (b *Browser) holds(id string) (web.Tab, bool) {
-	for _, tab := range b.m.Store().TabsOf(b.label) {
+	for _, tab := range b.job() {
 		if tab.ID == id {
 			return tab, true
 		}
 	}
 	return web.Tab{}, false
+}
+
+// job is the primary tab and the popups it opened, in tree order. A popup seen for the first time
+// becomes the front page.
+func (b *Browser) job() []web.Tab {
+	tree := b.m.Store().Tree()
+	inJob := map[string]bool{b.primary: true}
+	for grew := true; grew; {
+		grew = false
+		for _, tab := range tree.Tabs {
+			if !inJob[tab.ID] && inJob[tab.OpenedBy] && tab.OpenedBy != "" {
+				inJob[tab.ID], grew = true, true
+			}
+		}
+	}
+	var out []web.Tab
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, tab := range tree.Tabs {
+		if !inJob[tab.ID] {
+			continue
+		}
+		if tab.ID != b.primary && !b.popups[tab.ID] {
+			b.popups[tab.ID], b.front = true, tab.ID
+		}
+		out = append(out, tab)
+	}
+	if !slices.ContainsFunc(out, func(t web.Tab) bool { return t.ID == b.front }) {
+		b.front = b.primary
+	}
+	return out
 }
 
 // attach returns the tab's page, waking the tab first when it was frozen or its browser died.
@@ -190,12 +211,7 @@ func (b *Browser) attach(ctx context.Context, id string) (*Tab, error) {
 	}
 	h, target, ok := b.m.Target(id)
 	if !ok {
-		if _, err := b.m.Wake(ctx, id); err != nil {
-			return nil, err
-		}
-		if h, target, ok = b.m.Target(id); !ok {
-			return nil, fmt.Errorf("the tab %s was closed", id)
-		}
+		return nil, fmt.Errorf("the tab %s has no page: it was closed or its browser stopped", id)
 	}
 	b.mu.Lock()
 	if b.closed {
@@ -222,7 +238,7 @@ func (b *Browser) attach(ctx context.Context, id string) (*Tab, error) {
 	if !ok {
 		return nil, fmt.Errorf("the tab %s lost its page", id)
 	}
-	t := &Tab{b: b, id: id, target: target, hub: h, sid: sid, frames: map[string]*frame{}, dlgCh: make(chan struct{}), chooser: make(chan fileChooser, 1), last: map[string]int{}}
+	t := &Tab{b: b, id: id, target: target, hub: h, sid: sid, frames: map[string]*frame{}, dlgCh: make(chan struct{}), chooser: make(chan fileChooser, 1), last: map[string]int{}, inflight: map[string]bool{}}
 	unlisten, err := h.ListenSessions(target, t.handle)
 	if err != nil {
 		return nil, err
@@ -305,6 +321,7 @@ func (t *Tab) initSession(ctx context.Context, sid string) error {
 		{"DOM.enable", nil},
 		{"Runtime.enable", nil},
 		{"Page.setLifecycleEventsEnabled", map[string]any{"enabled": true}},
+		{"Network.enable", nil},
 		{"Target.setAutoAttach", map[string]any{"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}},
 	} {
 		if err := t.send(ctx, sid, step.method, step.params, nil); err != nil {
@@ -414,6 +431,14 @@ func uniquePath(dir, name string) (string, error) {
 // handle applies one session event to the tab's frames and signals.
 func (t *Tab) handle(sid, method string, raw json.RawMessage) {
 	switch method {
+	case "Network.requestWillBeSent":
+		id, kind := requestEvent(raw)
+		t.noteRequest(id, kind, true)
+	case "Network.loadingFinished", "Network.loadingFailed":
+		id, _ := requestEvent(raw)
+		t.noteRequest(id, "", false)
+	case "Page.frameStartedLoading", "Page.frameStoppedLoading", "Page.frameStartedNavigating":
+		t.noteActivity()
 	case "Page.frameAttached":
 		var q struct {
 			FrameID       string `json:"frameId"`
@@ -430,6 +455,7 @@ func (t *Tab) handle(sid, method string, raw json.RawMessage) {
 			t.mu.Unlock()
 		}
 	case "Page.frameNavigated":
+		t.noteActivity()
 		var p struct {
 			Frame struct {
 				ID       string `json:"id"`
@@ -610,17 +636,11 @@ func (t *Tab) handle(sid, method string, raw json.RawMessage) {
 	}
 }
 
-// Tabs is the tabs the task holds, in tree order, with their URL and title.
+// Tabs is the primary tab and its popups with their URL and title.
 func (b *Browser) Tabs(ctx context.Context) ([]TabInfo, error) {
-	store := b.m.Store()
-	tabs := store.TabsOf(b.label)
+	tabs := b.job()
 	b.mu.Lock()
 	front := b.front
-	for _, tab := range store.Tree().Tabs {
-		if b.created[tab.OpenedBy] && tab.OpenedBy != "" && !b.created[tab.ID] && heldBy(tab, b.label) {
-			b.created[tab.ID] = true
-		}
-	}
 	b.mu.Unlock()
 	out := make([]TabInfo, 0, len(tabs))
 	for _, tab := range tabs {
@@ -635,17 +655,7 @@ func (b *Browser) Tabs(ctx context.Context) ([]TabInfo, error) {
 	return out, nil
 }
 
-// heldBy reports whether the task labelled label holds tab.
-func heldBy(tab web.Tab, label string) bool {
-	for _, a := range tab.Attached {
-		if a.Task == label {
-			return true
-		}
-	}
-	return false
-}
-
-// TabInfo is one tab the task holds as the helper lists it.
+// TabInfo is one page of the job as the helper reads it.
 type TabInfo struct {
 	ID    string
 	URL   string
@@ -654,27 +664,12 @@ type TabInfo struct {
 	State string
 }
 
-// Tab is the tab with id (the one in front when id is empty, else the last one held, else a new
-// blank one), made the tab being driven.
-func (b *Browser) Tab(ctx context.Context, id string) (*Tab, error) {
-	if id == "" {
-		b.mu.Lock()
-		id = b.front
-		b.mu.Unlock()
-		if _, ok := b.holds(id); id != "" && !ok {
-			return nil, fmt.Errorf("the tab %s was closed; list the tabs and pick another", id)
-		}
-	}
-	if id == "" {
-		tabs, err := b.Tabs(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if len(tabs) == 0 {
-			return b.NewTab(ctx, "about:blank")
-		}
-		id = tabs[len(tabs)-1].ID
-	}
+// Tab is the front page, made the page being driven: the newest popup still open, else the tab.
+func (b *Browser) Tab(ctx context.Context) (*Tab, error) {
+	b.job()
+	b.mu.Lock()
+	id := b.front
+	b.mu.Unlock()
 	t, err := b.attach(ctx, id)
 	if err != nil {
 		return nil, err
@@ -683,89 +678,11 @@ func (b *Browser) Tab(ctx context.Context, id string) (*Tab, error) {
 	return t, nil
 }
 
-// OtherTab resolves a tab given by a full id or a unique prefix of at least 4 characters.
-func (b *Browser) OtherTab(ctx context.Context, id string) (*Tab, error) {
-	tabs, err := b.Tabs(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var found []string
-	for _, t := range tabs {
-		if t.ID == id || (len(id) >= 4 && strings.HasPrefix(t.ID, id)) {
-			found = append(found, t.ID)
-		}
-	}
-	if len(found) != 1 {
-		return nil, fmt.Errorf("tab %q matches %d open tabs; list them with tabs", id, len(found))
-	}
-	return b.Tab(ctx, found[0])
-}
-
-// NewTab opens url in a new tab of the task's workspace and makes it the front tab.
-func (b *Browser) NewTab(ctx context.Context, url string) (*Tab, error) {
-	ctx, cancel := b.bound(ctx)
-	defer cancel()
-	tab, err := b.m.CreateTabBy(ctx, b.workspace, web.TabCreate{URL: url}, b.creator)
-	if err != nil {
-		return nil, err
-	}
-	if err := b.m.Store().Attach(tab.ID, web.Attachment{Task: b.label, Status: "working"}); err != nil {
-		return nil, err
-	}
-	b.mu.Lock()
-	b.created[tab.ID] = true
-	b.mu.Unlock()
-	t, err := b.attach(ctx, tab.ID)
-	if err != nil {
-		return nil, err
-	}
-	t.Front()
-	return t, nil
-}
-
-// Hold makes the tab one the task holds.
-func (b *Browser) Hold(id, status string) error {
-	return b.m.Store().Attach(id, web.Attachment{Task: b.label, Status: status})
-}
-
-// CloseTab closes a tab the task opened. A tab it did not open is forbidden.
-func (b *Browser) CloseTab(ctx context.Context, id string) error {
-	b.mu.Lock()
-	own := b.created[id]
-	b.mu.Unlock()
-	if !own {
-		return fmt.Errorf("forbidden: tab %s was not opened by this task, so it cannot be closed", id)
-	}
-	ctx, cancel := b.bound(ctx)
-	defer cancel()
-	if _, err := b.m.Close(ctx, id); err != nil {
-		return err
-	}
-	b.mu.Lock()
-	if b.front == id {
-		b.front = ""
-	}
-	delete(b.created, id)
-	if t := b.tabs[id]; t != nil {
-		delete(b.tabs, id)
-		defer t.unlisten()
-	}
-	b.mu.Unlock()
-	return nil
-}
-
 // Front makes the tab the one being driven.
 func (t *Tab) Front() {
 	t.b.mu.Lock()
 	t.b.front = t.id
 	t.b.mu.Unlock()
-}
-
-// FrontID is the id of the tab last driven.
-func (b *Browser) FrontID() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.front
 }
 
 // ID is the tab's id.

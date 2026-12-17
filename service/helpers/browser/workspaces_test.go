@@ -388,37 +388,6 @@ func TestLegacyBlockedAgentBlocksOnlyItselfAndSaysItWillNotBeRetriedBlindly(t *t
 	}
 }
 
-func TestTaskStatusKeepsItsAgentsWorkspaceLiveOnlyWhileItIsAwake(t *testing.T) {
-	h := newTree(t, "unused")
-	k := kitOn(t, h)
-	ws, err := k.agents.Workspace("agent-a")
-	if err != nil {
-		t.Fatal(err)
-	}
-	live := func() bool {
-		t.Helper()
-		w, _ := h.store.Workspace(ws)
-		return w.Live != nil && *w.Live
-	}
-	task := newTask("1", "agent-a", "look")
-	for status, want := range map[string]bool{"working": true, "paused": true, "idle": true, "asking": true, "asleep": false, "stopped": false, "": false} {
-		k.StatusChanged(task, "working")
-		if !live() {
-			t.Fatal("a working task makes the workspace live")
-		}
-		k.StatusChanged(task, status)
-		if live() != want {
-			t.Errorf("status %q: live %v, want %v", status, live(), want)
-		}
-	}
-	k.StatusChanged(task, "")
-	other := newTask("2", "agent-b", "look")
-	k.StatusChanged(other, "working")
-	if live() {
-		t.Fatal("another agent's task must not light this workspace")
-	}
-}
-
 func TestAdoptionRefusesAnUnreadableRecordAndLeavesIt(t *testing.T) {
 	h := newTree(t, "unused")
 	record := filepath.Join(h.dir, "agents.json")

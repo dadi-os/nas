@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -134,25 +135,31 @@ func main() {
 		slog.Error(err.Error(), "code", CodeInternal)
 		os.Exit(1)
 	}
-	drive := &tabDriver{bus: changes}
+	var runnerRef atomic.Pointer[helpers.Runner]
+	haltAgent := func(agent string) {
+		if r := runnerRef.Load(); r != nil {
+			r.InterruptAgent(agent)
+		}
+	}
 	stopWeb := make(chan struct{})
 	webDir := filepath.Join(state.dir, "web")
 	webGate := web.NewGate(writeError)
-	webUp, webErr := startWeb(webDir, browserCgroup, host, changes, drive, drive.haltAgent, webGate, rtcPort, rtcInterfaces, stopWeb)
+	webUp, webErr := startWeb(webDir, browserCgroup, host, changes, haltAgent, webGate, rtcPort, rtcInterfaces, stopWeb)
 	kits := []helpers.Kit{terminalKit}
+	var browserKit helpers.TabKit
 	if webErr != nil {
 		slog.Error("browser unavailable; every other Nas function keeps running", "code", web.CodeWebUnavailable, "err", webErr)
 		webGate.Fail(webErr)
 	} else {
-		kits = append(kits, webUp.kit(host, chaaviURL, siteProfiles))
+		browserKit = webUp.kit(host, chaaviURL, siteProfiles)
 	}
-	runner, err := helpers.NewRunner(filepath.Join(state.dir, "helpers"), dwarURL, helpers.Workspace{Home: host.homeDir, AsDadi: host.asDadi}, kits, changes.publishReport)
+	helperRunner, err := helpers.NewRunner(filepath.Join(state.dir, "helpers"), dwarURL, helpers.Workspace{Home: host.homeDir, AsDadi: host.asDadi}, kits, browserKit, changes.publishReport)
 	if err != nil {
 		slog.Error(err.Error(), "code", CodeInternal)
 		os.Exit(1)
 	}
-	drive.runner = runner
-	go runner.RunSweeper(make(chan struct{}))
+	runnerRef.Store(helperRunner)
+	go helperRunner.RunSweeper(make(chan struct{}))
 	go func() {
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
@@ -174,10 +181,10 @@ func main() {
 	registerAccessRoutes(mux, state)
 	terminals.register(mux)
 	files.register(mux)
-	runner.Register(mux, writeError, writeJSON)
+	helperRunner.Register(mux, writeError, writeJSON)
 
 	slog.Info("nas listening", "addr", listen, "state_dir", state.dir, "home", host.homeDir, "runtime", state.runtime)
-	if err := http.ListenAndServe(listen, withRequestLog(withChangePublish(changes, withTakeover(runner, changes, mux)))); err != nil {
+	if err := http.ListenAndServe(listen, withRequestLog(withChangePublish(changes, withTakeover(helperRunner, changes, mux)))); err != nil {
 		slog.Error("listen failed", "code", CodeInternal, "err", err)
 		os.Exit(1)
 	}

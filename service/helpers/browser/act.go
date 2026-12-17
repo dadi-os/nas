@@ -440,11 +440,15 @@ func (t *Tab) Scroll(ctx context.Context, ref, direction string, amount int) err
 	return fmt.Errorf("scroll needs a ref, or direction up, down, top or bottom (got %q)", direction)
 }
 
-// WaitText waits until text appears in the page, up to ms milliseconds (default 10000).
+// waitMax is the ceiling in milliseconds of any wait action, whatever the helper asks for.
+const waitMax = 30_000
+
+// WaitText waits until text appears in the page, up to ms milliseconds (default 10000, at most waitMax).
 func (t *Tab) WaitText(ctx context.Context, text string, ms int) error {
 	if ms == 0 {
 		ms = 10_000
 	}
+	ms = min(ms, waitMax)
 	deadline := time.Now().Add(time.Duration(ms) * time.Millisecond)
 	for {
 		body, err := t.pageText(ctx)
@@ -496,7 +500,7 @@ func (t *Tab) Do(ctx context.Context, a Action) (string, error) {
 			return "", t.WaitText(ctx, a.Text, a.Ms)
 		}
 		select {
-		case <-time.After(time.Duration(a.Ms) * time.Millisecond):
+		case <-time.After(time.Duration(min(a.Ms, waitMax)) * time.Millisecond):
 			return "", nil
 		case <-ctx.Done():
 			return "", ctx.Err()
@@ -550,6 +554,7 @@ func (t *Tab) Act(ctx context.Context, actions []Action) (string, error) {
 		}
 		done++
 	}
+	st := t.settle(ctx)
 	var b strings.Builder
 	if failure != nil {
 		fmt.Fprintf(&b, "%s\n%d of %d actions ran before it; nothing was repeated\n", failure, done, len(actions))
@@ -566,6 +571,7 @@ func (t *Tab) Act(ctx context.Context, actions []Action) (string, error) {
 	if after := t.URL(); after != urlBefore {
 		fmt.Fprintf(&b, "url: %s (was %s)\n", after, urlBefore)
 	}
+	b.WriteString(st.String() + "\n")
 	if tabsAfter, err := t.b.Tabs(ctx); err == nil {
 		seen := map[string]bool{}
 		for _, tab := range tabsBefore {
