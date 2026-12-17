@@ -92,6 +92,8 @@ type Supervisor struct {
 	mu    sync.Mutex
 	procs map[string]*proc
 	slots map[int]string
+	// launches counts starts, so every scope unit has a name no earlier one had.
+	launches int
 }
 
 type proc struct {
@@ -149,23 +151,25 @@ func (s *Supervisor) chromiumArgs(profile string, port int) []string {
 
 // command wraps the Chromium command line with runuser, setsid and the systemd scope, in the
 // order the old browser pool used.
-func (s *Supervisor) command(slot int, args []string) []string {
+func (s *Supervisor) command(slot int, unit string, args []string) []string {
 	argv := append([]string{s.cfg.Bin}, args...)
 	if s.cfg.RunAs != nil {
 		argv = append([]string{"runuser", "-u", s.cfg.RunAs.User, "--", "setsid"}, argv...)
 	}
 	if s.cfg.Appliance {
 		argv = append([]string{"systemd-run", "--scope", "--quiet", "--collect", "--slice=" + browsersSlice,
-			"--unit=" + scopeUnitPrefix + strconv.Itoa(slot), "--"}, argv...)
+			"--unit=" + unit, "--"}, argv...)
 	}
 	return argv
 }
 
 func portPattern(port int) string { return fmt.Sprintf("--remote-debugging-port=%d ", port) }
 
-// ProcessCgroup is the cgroup directory of slot's scope under the browsers cgroup.
-func ProcessCgroup(browsersCgroup string, slot int) string {
-	return filepath.Join(browsersCgroup, scopeUnitPrefix+strconv.Itoa(slot)+".scope")
+// scopeUnit names the systemd scope of one launch. The name is never reused, so a Chromium
+// started on a slot right after the previous one's scope was stopped cannot collide with a scope
+// systemd has not collected yet.
+func scopeUnit(slot, launch int, at time.Time) string {
+	return scopeUnitPrefix + strconv.Itoa(slot) + "-" + strconv.FormatInt(at.UnixMilli(), 36) + "-" + strconv.Itoa(launch)
 }
 
 var singletonLocks = []string{"SingletonLock", "SingletonCookie", "SingletonSocket"}
@@ -250,6 +254,8 @@ func (s *Supervisor) Start(ctx context.Context, ws, profile string) (Process, er
 		return p.Process, nil
 	}
 	slot, err := s.allocate(ws)
+	s.launches++
+	unit := scopeUnit(slot, s.launches, time.Now())
 	s.mu.Unlock()
 	if err != nil {
 		return Process{}, profileUnavailable("%v", err)
@@ -265,7 +271,7 @@ func (s *Supervisor) Start(ctx context.Context, ws, profile string) (Process, er
 	}
 	port := cdpPortBase + slot
 	pattern := portPattern(port)
-	argv := s.command(slot, s.chromiumArgs(profile, port))
+	argv := s.command(slot, unit, s.chromiumArgs(profile, port))
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Env = append(os.Environ(), "HOME="+profile)

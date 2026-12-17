@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestChromiumArgsAreHeadlessAndLoopbackOnly(t *testing.T) {
@@ -27,17 +28,25 @@ func TestChromiumArgsAreHeadlessAndLoopbackOnly(t *testing.T) {
 
 func TestCommandWrapsRunuserAndNamedScope(t *testing.T) {
 	s, _ := NewSupervisor(ProcessConfig{Bin: "chromium-browser", WebDir: "/w", Appliance: true, RunAs: &RunAs{User: "dadi"}})
-	argv := strings.Join(s.command(12, []string{"--x"}), " ")
-	want := "systemd-run --scope --quiet --collect --slice=dadi-browsers.slice --unit=dadi-browser-12 -- runuser -u dadi -- setsid chromium-browser --x"
+	argv := strings.Join(s.command(12, "dadi-browser-12-x-1", []string{"--x"}), " ")
+	want := "systemd-run --scope --quiet --collect --slice=dadi-browsers.slice --unit=dadi-browser-12-x-1 -- runuser -u dadi -- setsid chromium-browser --x"
 	if argv != want {
 		t.Fatalf("%s", argv)
 	}
 	s, _ = NewSupervisor(ProcessConfig{Bin: "chromium", WebDir: "/w"})
-	if got := strings.Join(s.command(12, nil), " "); got != "chromium" {
+	if got := strings.Join(s.command(12, "u", nil), " "); got != "chromium" {
 		t.Fatalf("dev runs Chromium directly: %s", got)
 	}
-	if ProcessCgroup("/sys/fs/cgroup/dadi.slice/dadi-browsers.slice", 12) != "/sys/fs/cgroup/dadi.slice/dadi-browsers.slice/dadi-browser-12.scope" {
-		t.Fatal("scope cgroup path")
+}
+
+func TestScopeUnitNamesAreNeverReusedOnASlot(t *testing.T) {
+	at := time.Date(2026, 12, 17, 3, 0, 0, 0, time.UTC)
+	a, b := scopeUnit(12, 1, at), scopeUnit(12, 2, at)
+	if a == b || !strings.HasPrefix(a, "dadi-browser-12-") {
+		t.Fatalf("%q %q", a, b)
+	}
+	if scopeUnit(12, 1, at.Add(time.Second)) == a {
+		t.Fatal("a restarted Nas starts its launch count again and must still differ")
 	}
 }
 
@@ -56,6 +65,7 @@ func TestCgroupMemoryUsesTheLowerLimit(t *testing.T) {
 	dir := t.TempDir()
 	write := func(name, v string) { os.WriteFile(filepath.Join(dir, name), []byte(v+"\n"), 0o644) }
 	write("memory.current", "100")
+	write("memory.stat", "anon 40\ninactive_file 0\n")
 	write("memory.high", "max")
 	write("memory.max", "max")
 	u, err := CgroupMemory(dir).Read()
@@ -68,6 +78,16 @@ func TestCgroupMemoryUsesTheLowerLimit(t *testing.T) {
 	if u.Limit != 800 || u.hasRoom(701) || !u.hasRoom(700) || !u.underPressure() == (100 > 720) {
 		t.Fatalf("%+v", u)
 	}
+	write("memory.current", "800")
+	write("memory.stat", "anon 100\nfile 700\ninactive_file 650\n")
+	if u, err := CgroupMemory(dir).Read(); err != nil || u.Current != 150 || u.underPressure() {
+		t.Fatalf("page cache the kernel can drop is not pressure: %+v %v", u, err)
+	}
+	write("memory.stat", "anon 100\n")
+	if _, err := CgroupMemory(dir).Read(); err == nil {
+		t.Fatal("a memory.stat without inactive_file must be an error")
+	}
+	write("memory.stat", "inactive_file 0\n")
 	write("memory.high", "junk")
 	if _, err := CgroupMemory(dir).Read(); err == nil {
 		t.Fatal("garbage must be an error")

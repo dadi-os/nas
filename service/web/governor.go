@@ -60,8 +60,9 @@ type MemoryReader interface {
 	Read() (MemoryUsage, error)
 }
 
-// CgroupMemory reads memory.current, memory.high and memory.max of the cgroup directory it
-// names (BROWSER_CGROUP).
+// CgroupMemory reads the working set of the cgroup directory it names (BROWSER_CGROUP):
+// memory.current minus inactive_file from memory.stat, so page cache the kernel can drop is not
+// counted as pressure, and the limit from memory.high and memory.max.
 type CgroupMemory string
 
 // Read implements MemoryReader.
@@ -81,6 +82,15 @@ func (c CgroupMemory) Read() (MemoryUsage, error) {
 	if out.Current, err = strconv.ParseInt(cur, 10, 64); err != nil {
 		return out, fmt.Errorf("parse %s/memory.current: %w", c, err)
 	}
+	stat, err := read("memory.stat")
+	if err != nil {
+		return out, err
+	}
+	inactive, err := statValue(stat, "inactive_file")
+	if err != nil {
+		return out, fmt.Errorf("%s/memory.stat: %w", c, err)
+	}
+	out.Current = max(0, out.Current-inactive)
 	out.Unlimited = true
 	for _, name := range []string{"memory.high", "memory.max"} {
 		v, err := read(name)
@@ -279,4 +289,18 @@ func (m *Manager) relieve(ctx context.Context) {
 	if u.underPressure() {
 		m.reclaimOne(ctx, "", false)
 	}
+}
+
+// statValue returns the value of key in the text of a memory.stat file.
+func statValue(stat, key string) (int64, error) {
+	for _, line := range strings.Split(stat, "\n") {
+		if name, value, ok := strings.Cut(line, " "); ok && name == key {
+			n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+			if err != nil {
+				return 0, fmt.Errorf("parse %s: %w", key, err)
+			}
+			return n, nil
+		}
+	}
+	return 0, fmt.Errorf("no %s key", key)
 }

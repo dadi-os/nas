@@ -67,7 +67,7 @@ func TestWebEventsReachSubscribersAndReconcileOnRev(t *testing.T) {
 		t.Fatal(err)
 	}
 	cgroup := t.TempDir()
-	for name, v := range map[string]string{"memory.current": "1", "memory.high": "max", "memory.max": "max"} {
+	for name, v := range map[string]string{"memory.current": "1", "memory.stat": "inactive_file 0\n", "memory.high": "max", "memory.max": "max"} {
 		if err := os.WriteFile(filepath.Join(cgroup, name), []byte(v), 0o644); err != nil {
 			t.Fatal(err)
 		}
