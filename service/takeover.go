@@ -8,11 +8,18 @@ import (
 	"github.com/dadi-os/nas/service/helpers"
 )
 
+// taskRunner is the part of the helper runner the browser tree's hooks use.
+type taskRunner interface {
+	Drive(kind, resource string) bool
+	List() []helpers.View
+	Halt(kind, id string) (helpers.View, error)
+}
+
 // tabDriver is the browser tree's takeover hook: when Ankur drives a tab, every awake browser
 // task holding it is paused and the change is announced on bus. A task on another tab of the
 // same workspace keeps working.
 type tabDriver struct {
-	runner *helpers.Runner
+	runner taskRunner
 	bus    *changeBus
 }
 
