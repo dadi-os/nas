@@ -11,5 +11,13 @@
   "stream_limit": {"status": 429, "body": {"error": {"type": "stream_limit", "message": "2 tabs are already streamed; close one first"}}},
   "rtc_failed": {"status": 502, "body": {"error": {"type": "rtc_failed", "message": "could not establish the session"}}},
   "workspace_system_owned": {"status": 403, "body": {"error": {"type": "workspace_system_owned", "message": "workspace w-44444444 belongs to an agent; take over its tabs from the tab viewer and hand them back instead"}}},
-  "favicon_not_found": {"status": 404, "body": {"error": {"type": "favicon_not_found", "message": "tab t-a0000002 has no favicon"}}}
+  "favicon_not_found": {"status": 404, "body": {"error": {"type": "favicon_not_found", "message": "tab t-a0000002 has no favicon"}}},
+  "tab_not_on_box": {"status": 409, "body": {"error": {"type": "tab_not_on_box", "message": "tab t-b0000001 is a local tab: its page runs on a device, not on the box"}}},
+  "tab_not_local": {"status": 409, "body": {"error": {"type": "tab_not_local", "message": "tab t-a0000002 runs on the box; this is for local tabs"}}},
+  "sync_not_found": {"status": 404, "body": {"error": {"type": "sync_not_found", "message": "workspace w-11111111 has no sync blob"}}},
+  "sync_conflict": {"status": 412, "body": {"error": {"type": "sync_conflict", "message": "the sync blob is at version 1797429600123; read it, merge and write again"}}},
+  "sync_precondition_required": {"status": 428, "body": {"error": {"type": "sync_precondition_required", "message": "send If-Match: <version> to replace the blob, or If-None-Match: * for the first write"}}},
+  "sync_too_large": {"status": 413, "body": {"error": {"type": "sync_too_large", "message": "the sync blob is over 8388608 bytes"}}},
+  "sync_unsupported_media_type": {"status": 415, "body": {"error": {"type": "sync_unsupported_media_type", "message": "the sync blob must be sent as application/octet-stream"}}},
+  "favicon_too_large": {"status": 413, "body": {"error": {"type": "favicon_too_large", "message": "the icon is over 262144 bytes"}}}
 }

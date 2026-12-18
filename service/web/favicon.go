@@ -489,3 +489,35 @@ func (m *Manager) Favicon(id, key string) (Icon, error) {
 	}
 	return Icon{}, Error{404, CodeFaviconNotFound, fmt.Sprintf("tab %s has no favicon", id)}
 }
+
+// SetFavicon stores the icon a device uploaded for a local tab (the box cannot fetch the icon of
+// a page it does not run) and points the tab at it. contentType must be one of the served icon
+// types; the bytes are checked against it.
+func (m *Manager) SetFavicon(id, contentType string, data []byte) (Tab, error) {
+	if len(data) > maxIconBytes {
+		return Tab{}, Error{413, CodeFaviconTooLarge, fmt.Sprintf("the icon is over %d bytes", maxIconBytes)}
+	}
+	typ, err := sniffIcon(data)
+	if err != nil {
+		return Tab{}, invalid("%v", err)
+	}
+	declared := strings.ToLower(strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0]))
+	if declared == "image/vnd.microsoft.icon" {
+		declared = "image/x-icon"
+	}
+	if declared != typ {
+		return Tab{}, invalid("Content-Type %q does not match the image, which is %s", contentType, typ)
+	}
+	d, err := m.store.Tab(id)
+	if err != nil {
+		return Tab{}, err
+	}
+	if d.Where != WhereLocal {
+		return Tab{}, notLocal(id)
+	}
+	key := iconKey(string(data))
+	if err := m.icons.put(key, typ, data); err != nil {
+		return Tab{}, internal("store icon of tab %s: %v", id, err)
+	}
+	return m.store.SetLocalIcon(id, key)
+}

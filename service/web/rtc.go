@@ -153,6 +153,9 @@ func rtcLimits(req RTCOfferRequest) (StreamParams, error) {
 // stream. The session streams from the tab's encoder like GET .../stream, over RTP or the video
 // channel as the offer's path says, and takes input on its data channels.
 func (m *Manager) OfferRTC(ctx context.Context, tab string, req RTCOfferRequest) (RTCOfferResponse, error) {
+	if err := m.refuseLocal(tab); err != nil {
+		return RTCOfferResponse{}, err
+	}
 	transport, cause := m.rtcTransport()
 	if transport == nil {
 		return RTCOfferResponse{}, Error{503, CodeWebUnavailable, "WebRTC is unavailable: " + cause}

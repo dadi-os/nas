@@ -90,6 +90,7 @@ type Store struct {
 	stopper  func(workspaceID string, tabs []string) error
 	// deleting is the ids of the workspaces a delete is working on, under mu.
 	deleting map[string]bool
+	sync     *syncStore
 	// agentMu serializes EnsureAgentWorkspace so one agent never gets two workspaces.
 	agentMu sync.Mutex
 	// legacyGrouped is the workspaces a schema 1 tree had in groups, until adoption has reported
@@ -149,7 +150,12 @@ func Open(o Options) (*Store, error) {
 		if tab.State == TabLive || tab.State == TabWaking {
 			tab.State, tab.Loading = TabFrozen, false
 		}
-		tab.Where = WhereBox
+		switch tab.Where {
+		case "":
+			tab.Where = WhereBox
+		case WhereLocal:
+			tab.State, tab.Loading = TabFrozen, false
+		}
 	}
 	if tree.Favorites == nil {
 		tree.Favorites = []string{}
@@ -164,7 +170,7 @@ func Open(o Options) (*Store, error) {
 	if interval == 0 {
 		interval = tabStateInterval
 	}
-	s := &Store{legacyGrouped: grouped, deleting: map[string]bool{}, path: path, profiles: o.Profiles, sink: o.Sink, now: o.Now, tree: tree, flushIn: o.FlushDelay}
+	s := &Store{sync: &syncStore{dir: filepath.Join(o.Dir, "sync"), now: o.Now}, sink: o.Sink, legacyGrouped: grouped, deleting: map[string]bool{}, path: path, profiles: o.Profiles, now: o.Now, tree: tree, flushIn: o.FlushDelay}
 	if s.flushIn == 0 {
 		s.flushIn = flushDelay
 	}
@@ -336,6 +342,15 @@ func (s *Store) view(t Tree) Tree {
 // frozen, pinned or favorited.
 func isAgentTab(t Tab) bool { return strings.HasPrefix(t.CreatedBy, "agent:") }
 
+// expiryBase is the instant a tab's lifetime counts from: a local pointer from when a device last
+// opened it, any other tab from its last use.
+func expiryBase(t Tab) time.Time {
+	if t.Where == WhereLocal && t.LastOpenedAt != nil {
+		return *t.LastOpenedAt
+	}
+	return t.LastUsedAt
+}
+
 func lifetimeOf(t Tab) time.Duration {
 	if isAgentTab(t) {
 		return AgentTabLifetime
@@ -347,7 +362,7 @@ func lifetimeOf(t Tab) time.Duration {
 func exposeTab(t Tab) Tab {
 	t.ExpiresAt = nil
 	if !t.Pinned {
-		at := t.LastUsedAt.Add(lifetimeOf(t))
+		at := expiryBase(t).Add(lifetimeOf(t))
 		t.ExpiresAt = &at
 	}
 	t.Domain = ""
@@ -499,6 +514,10 @@ func (s *Store) deleteWorkspace(workspace string) (int, error) {
 		slog.Error("web profile folder left behind", "code", LogProfileOrphaned, "workspace", workspace, "err", err)
 		removeErr = err
 	}
+	if _, err := s.sync.remove(workspace); err != nil {
+		slog.Error("web sync blob left behind", "code", LogSyncOrphaned, "workspace", workspace, "err", err)
+		removeErr = err
+	}
 	s.sink.Publish(WebDeletedEvent{Type: EventWebDeleted, Kind: "workspace", ID: workspace, FavoritesRemoved: favorites, Rev: rev, At: s.now().UTC()})
 	if removeErr != nil {
 		return favorites, internal("deleted, but a profile folder could not be removed (%v); it is removed at the next start", removeErr)
@@ -566,6 +585,20 @@ func (s *Store) RemoveOrphanProfiles() ([]string, error) {
 	}
 	s.mu.Unlock()
 	var first error
+	s.mu.Lock()
+	var blobs []string
+	for _, id := range s.sync.list() {
+		if s.tree.workspace(id) == nil && !s.deleting[id] {
+			blobs = append(blobs, id)
+		}
+	}
+	s.mu.Unlock()
+	for _, id := range blobs {
+		slog.Warn("web sync blob has no workspace; removing it", "code", LogSyncOrphaned, "workspace", id)
+		if _, err := s.sync.remove(id); err != nil && first == nil {
+			first = err
+		}
+	}
 	for _, id := range orphans {
 		slog.Warn("web profile folder has no workspace; removing it", "code", LogProfileOrphaned, "workspace", id)
 		if err := s.profiles.Remove(id); err != nil {
@@ -631,6 +664,12 @@ func (s *Store) createWorkspace(req WorkspaceCreate, owner *Owner) (WorkspaceCre
 			return WorkspaceCreated{}, err
 		}
 	}
+	if req.Where != "" && req.Where != WhereBox && req.Where != WhereLocal {
+		return WorkspaceCreated{}, invalid("where must be box or local")
+	}
+	if req.Where == WhereLocal && owner != nil {
+		return WorkspaceCreated{}, localInAgentWorkspace("a new workspace")
+	}
 	icon, err := cleanIcon(req.Icon)
 	if err != nil {
 		return WorkspaceCreated{}, err
@@ -655,6 +694,9 @@ func (s *Store) createWorkspace(req WorkspaceCreate, owner *Owner) (WorkspaceCre
 		out.Workspace = w
 		if req.URL != "" {
 			tab := s.newTab(t, w.ID, req.URL, false, now)
+			if req.Where == WhereLocal {
+				makeLocal(&tab, now)
+			}
 			t.Tabs = append(t.Tabs, tab)
 			out.Tab = &tab
 		}
@@ -673,6 +715,18 @@ func (s *Store) createWorkspace(req WorkspaceCreate, owner *Owner) (WorkspaceCre
 		out.Tab = &tab
 	}
 	return out, nil
+}
+
+// makeLocal turns a new box tab into a local pointer opened now.
+func makeLocal(tab *Tab, now time.Time) {
+	tab.Where = WhereLocal
+	tab.LastOpenedAt = &now
+}
+
+// localInAgentWorkspace is the refusal of a local tab in an agent's workspace: agent tabs run on
+// the box.
+func localInAgentWorkspace(what string) error {
+	return Error{403, CodeSystemOwned, what + " belongs to an agent; agent workspaces never hold local tabs"}
 }
 
 // newTab builds a tab, last in its pinned partition of workspace.
@@ -798,23 +852,47 @@ func (s *Store) CreateTab(workspace string, req TabCreate) (Tab, error) {
 	return s.CreateTabBy(workspace, req, "user")
 }
 
-// CreateTabBy is CreateTab for a tab made by createdBy: user or agent:<id>.
+// CreateTabBy is CreateTab for a tab made by createdBy: user or agent:<id>. A local tab is a
+// record only and belongs to Ankur in one of his own workspaces.
 func (s *Store) CreateTabBy(workspace string, req TabCreate, createdBy string) (Tab, error) {
 	if _, err := cleanURL(req.URL); err != nil {
 		return Tab{}, err
+	}
+	var page localPage
+	switch req.Where {
+	case "", WhereBox:
+		if req.Title != "" || req.Scroll != nil || req.History != nil || req.HistoryIndex != nil {
+			return Tab{}, invalid("title, scroll and history are for local tabs")
+		}
+	case WhereLocal:
+		var err error
+		if page, err = cleanLocalPage(req.Title, req.Scroll, req.History, req.HistoryIndex); err != nil {
+			return Tab{}, err
+		}
+	default:
+		return Tab{}, invalid("where must be box or local")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out Tab
 	err := s.commit(func(t *Tree) error {
-		if t.workspace(workspace) == nil {
+		w := t.workspace(workspace)
+		if w == nil {
 			return missing("workspace", workspace)
 		}
 		if err := s.refuseDeleting(workspace); err != nil {
 			return err
 		}
-		tab := s.newTab(t, workspace, req.URL, req.Pinned, s.now().UTC())
+		now := s.now().UTC()
+		tab := s.newTab(t, workspace, req.URL, req.Pinned, now)
 		tab.CreatedBy = createdBy
+		if req.Where == WhereLocal {
+			if w.Owner != nil || createdBy != "user" {
+				return localInAgentWorkspace("workspace " + workspace)
+			}
+			makeLocal(&tab, now)
+			page.apply(&tab)
+		}
 		t.Tabs = append(t.Tabs, tab)
 		added := &t.Tabs[len(t.Tabs)-1]
 		if err := placeTab(t, added, req.After); err != nil {
@@ -873,13 +951,23 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 		if req.FavoriteAfter.Set && !favorite {
 			return invalid("favorite_after needs a favorite")
 		}
+		movedLocal := false
 		if req.WorkspaceID != nil && *req.WorkspaceID != tab.WorkspaceID {
-			if t.workspace(*req.WorkspaceID) == nil {
+			dest := t.workspace(*req.WorkspaceID)
+			if dest == nil {
 				return missing("workspace", *req.WorkspaceID)
 			}
 			if err := s.refuseDeleting(*req.WorkspaceID, tab.WorkspaceID); err != nil {
 				return err
 			}
+			if tab.Where == WhereLocal {
+				if dest.Owner != nil {
+					return localInAgentWorkspace("workspace " + dest.ID)
+				}
+				tab.WorkspaceID, movedLocal = dest.ID, true
+			}
+		}
+		if req.WorkspaceID != nil && *req.WorkspaceID != tab.WorkspaceID {
 			reopenedID := newID("t", t.hasID)
 			reopened := Tab{ID: reopenedID, WorkspaceID: *req.WorkspaceID, Pinned: pinned, Favorite: favorite, Where: WhereBox,
 				State: TabFrozen, URL: tab.URL, Title: tab.Title, FaviconURL: movedFavicon(tab.FaviconURL, reopenedID), CreatedBy: tab.CreatedBy,
@@ -909,16 +997,19 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 			moved = true
 			return nil
 		}
-		if pinned == tab.Pinned && favorite == tab.Favorite && req.After == nil && !req.FavoriteAfter.Set {
+		if pinned == tab.Pinned && favorite == tab.Favorite && req.After == nil && !req.FavoriteAfter.Set && !movedLocal {
 			out = TabPatched{Tab: *tab}
 			return errNoChange
 		}
-		if pinned != tab.Pinned || req.After != nil {
+		if pinned != tab.Pinned || req.After != nil || movedLocal {
 			after := req.After
 			if pinned != tab.Pinned {
 				tab.Pinned = pinned
 				if !pinned {
 					tab.LastUsedAt = now
+					if tab.Where == WhereLocal {
+						tab.LastOpenedAt = &now
+					}
 					if after == nil {
 						empty := ""
 						after = &empty
@@ -1078,6 +1169,12 @@ type TabUpdate struct {
 	CanForward      *bool
 	CrashReason     *string
 	Activity        bool
+	// Scroll, History and HistoryIndex change a local tab's stored page; Opened sets its
+	// LastOpenedAt, and its LastUsedAt, to now.
+	Scroll       *Scroll
+	History      *[]HistoryEntry
+	HistoryIndex *int
+	Opened       bool
 }
 
 // UpdateTab applies u, publishes a tab_state event and schedules the file write. It does not
@@ -1096,6 +1193,13 @@ func (s *Store) UpdateTab(id string, u TabUpdate) error {
 	if tab == nil {
 		return missing("tab", id)
 	}
+	s.applyUpdate(tab, u)
+	return nil
+}
+
+// applyUpdate writes u to tab, publishes tab_state and schedules the file write. The caller holds
+// mu.
+func (s *Store) applyUpdate(tab *Tab, u TabUpdate) {
 	if u.State != nil {
 		tab.State = *u.State
 		if tab.State != TabCrashed {
@@ -1129,11 +1233,23 @@ func (s *Store) UpdateTab(id string, u TabUpdate) error {
 	if u.Activity {
 		tab.LastUsedAt = s.now().UTC()
 	}
+	if u.Scroll != nil {
+		tab.Scroll = u.Scroll
+	}
+	if u.History != nil {
+		tab.History = *u.History
+	}
+	if u.HistoryIndex != nil {
+		tab.HistoryIndex = u.HistoryIndex
+	}
+	if u.Opened {
+		now := s.now().UTC()
+		tab.LastOpenedAt, tab.LastUsedAt = &now, now
+	}
 	s.sendState(*tab)
 	if s.dirty == nil {
 		s.dirty = time.AfterFunc(s.flushIn, s.flush)
 	}
-	return nil
 }
 
 // sendState publishes the volatile fields of tab. Callers hold mu.
@@ -1141,7 +1257,8 @@ func (s *Store) sendState(tab Tab) {
 	t := exposeTab(tab)
 	s.throttle.send(TabStateEvent{Type: EventTabState, Tab: t.ID, Rev: s.tree.Rev, State: t.State, URL: t.URL, Domain: t.Domain,
 		Title: t.Title, Loading: t.Loading, CanBack: t.CanBack, CanForward: t.CanForward, FaviconURL: t.FaviconURL,
-		SnapshotVersion: t.SnapshotVersion, CrashReason: t.CrashReason, LastUsedAt: t.LastUsedAt, ExpiresAt: t.ExpiresAt, Driving: t.Driving})
+		SnapshotVersion: t.SnapshotVersion, CrashReason: t.CrashReason, LastUsedAt: t.LastUsedAt, ExpiresAt: t.ExpiresAt, Driving: t.Driving,
+		LastOpenedAt: t.LastOpenedAt, Scroll: t.Scroll, History: t.History, HistoryIndex: t.HistoryIndex})
 }
 
 // SetDriving says a browser helper is working on the tab (d), or that none is (nil). It is
@@ -1178,7 +1295,7 @@ func (s *Store) Sweep() ([]string, error) {
 	now := s.now()
 	var gone []string
 	for _, tab := range s.tree.Tabs {
-		if !tab.Pinned && !jobDriven(s.tree.Tabs, tab) && now.Sub(tab.LastUsedAt) > lifetimeOf(tab) {
+		if !tab.Pinned && !jobDriven(s.tree.Tabs, tab) && now.Sub(expiryBase(tab)) > lifetimeOf(tab) {
 			gone = append(gone, tab.ID)
 		}
 	}

@@ -291,6 +291,7 @@ func validateTree(t Tree) error {
 	}
 	agents := map[string]bool{}
 	workspaces := map[string]bool{}
+	workspaceOwned := map[string]bool{}
 	for _, w := range t.Workspaces {
 		if err := claim("workspace", "w", w.ID); err != nil {
 			return err
@@ -325,6 +326,7 @@ func validateTree(t Tree) error {
 			return err
 		}
 		workspaces[w.ID] = true
+		workspaceOwned[w.ID] = w.Owner != nil
 	}
 	for _, tab := range t.Tabs {
 		if err := claim("tab", "t", tab.ID); err != nil {
@@ -338,7 +340,24 @@ func validateTree(t Tree) error {
 		default:
 			return fmt.Errorf("tab %s has state %q", tab.ID, tab.State)
 		}
-		if tab.Where != "" && tab.Where != WhereBox {
+		switch tab.Where {
+		case "", WhereBox:
+			if tab.LastOpenedAt != nil || tab.Scroll != nil || tab.History != nil || tab.HistoryIndex != nil {
+				return fmt.Errorf("tab %s runs on the box but has local fields", tab.ID)
+			}
+		case WhereLocal:
+			if isAgentTab(tab) || workspaceOwned[tab.WorkspaceID] {
+				return fmt.Errorf("tab %s is local but belongs to an agent", tab.ID)
+			}
+			if tab.LastOpenedAt == nil {
+				return fmt.Errorf("local tab %s has no last_opened_at", tab.ID)
+			}
+			if tab.History != nil {
+				if _, _, err := cleanHistory(tab.History, tab.HistoryIndex); err != nil || tab.HistoryIndex == nil {
+					return fmt.Errorf("local tab %s has a bad history", tab.ID)
+				}
+			}
+		default:
 			return fmt.Errorf("tab %s has where %q", tab.ID, tab.Where)
 		}
 		if tab.Favorite && !tab.Pinned {

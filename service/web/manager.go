@@ -445,7 +445,7 @@ func (m *Manager) abandonWorkspace(ws string, state TabState, crash string) {
 // workspace whose first tab cannot open is deleted again and the error returned.
 func (m *Manager) CreateWorkspace(ctx context.Context, req WorkspaceCreate) (WorkspaceCreated, error) {
 	created, err := m.store.CreateWorkspace(req)
-	if err != nil || created.Tab == nil {
+	if err != nil || created.Tab == nil || created.Tab.Where == WhereLocal {
 		return created, err
 	}
 	tab, err := m.openNew(ctx, created.Tab.ID)
@@ -468,8 +468,8 @@ func (m *Manager) CreateTab(ctx context.Context, workspace string, req TabCreate
 // CreateTabBy is CreateTab for a tab made by createdBy: user or agent:<id>.
 func (m *Manager) CreateTabBy(ctx context.Context, workspace string, req TabCreate, createdBy string) (Tab, error) {
 	tab, err := m.store.CreateTabBy(workspace, req, createdBy)
-	if err != nil {
-		return Tab{}, err
+	if err != nil || tab.Where == WhereLocal {
+		return tab, err
 	}
 	return m.openNew(ctx, tab.ID)
 }
@@ -529,10 +529,25 @@ func (m *Manager) Tab(id string) (TabDetail, error) {
 // Wake opens a frozen or crashed tab in a new page on its last URL: it is waking while the
 // workspace's Chromium starts and the page loads, then live. A live tab is returned as is.
 func (m *Manager) Wake(ctx context.Context, id string) (Tab, error) {
+	if err := m.refuseLocal(id); err != nil {
+		return Tab{}, err
+	}
 	if err := m.refuseAgentTab(id); err != nil {
 		return Tab{}, err
 	}
 	return m.wakeTab(ctx, id)
+}
+
+func notOnBox(id string) error {
+	return Error{409, CodeTabNotOnBox, "tab " + id + " is a local tab: its page runs on a device, not on the box"}
+}
+
+// refuseLocal is tab_not_on_box for a local tab; a missing tab is left for the call to report.
+func (m *Manager) refuseLocal(id string) error {
+	if d, err := m.store.Tab(id); err == nil && d.Where == WhereLocal {
+		return notOnBox(id)
+	}
+	return nil
 }
 
 // refuseAgentTab is the user API's answer to freezing or waking an agent's tab: those tabs are
@@ -555,6 +570,9 @@ func (m *Manager) wake(ctx context.Context, id string) (_ Tab, err error) {
 	detail, err := m.store.Tab(id)
 	if err != nil {
 		return Tab{}, err
+	}
+	if detail.Where == WhereLocal {
+		return Tab{}, notOnBox(id)
 	}
 	tab := detail.Tab
 	switch tab.State {
@@ -763,6 +781,9 @@ func (m *Manager) requireLive(id string) (*Hub, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+	if d.Where == WhereLocal {
+		return nil, "", notOnBox(id)
+	}
 	h, target, ok := m.Target(id)
 	if !ok {
 		return nil, "", Error{409, CodeFrozen, fmt.Sprintf("tab %s is %s; wake it first", id, d.State)}
@@ -774,6 +795,9 @@ func (m *Manager) requireLive(id string) (*Hub, string, error) {
 // the tab closed; a page that objects raises a beforeunload prompt and stays open until the
 // prompt is answered. A tab with no page is simply removed.
 func (m *Manager) Close(ctx context.Context, id string) (closed bool, err error) {
+	if err := m.refuseLocal(id); err != nil {
+		return false, err
+	}
 	l := m.tabLock(id)
 	l.Lock()
 	defer l.Unlock()
@@ -905,6 +929,9 @@ func (m *Manager) RunSweeper(stop <-chan struct{}, every time.Duration) {
 // Freeze snapshots a live tab, closes its page and records it frozen; the workspace's Chromium
 // stops when no live tab is left. A frozen tab is returned as is.
 func (m *Manager) Freeze(ctx context.Context, id string) (Tab, error) {
+	if err := m.refuseLocal(id); err != nil {
+		return Tab{}, err
+	}
 	if err := m.refuseAgentTab(id); err != nil {
 		return Tab{}, err
 	}
@@ -1014,6 +1041,9 @@ func (m *Manager) Snapshot(id string) ([]byte, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
+	if d.Where == WhereLocal {
+		return nil, 0, notOnBox(id)
+	}
 	if d.SnapshotVersion == 0 {
 		return nil, 0, missing("snapshot of tab", id)
 	}
@@ -1046,6 +1076,9 @@ func (m *Manager) Retain(id string) (release func()) {
 // ones, and answers to a prompt the page already closed, are prompt_closed. A prompt answered
 // on a tab is a takeover.
 func (m *Manager) AnswerPrompt(ctx context.Context, tab, prompt string, ans PromptAnswer) error {
+	if err := m.refuseLocal(tab); err != nil {
+		return err
+	}
 	if err := m.answerPrompt(ctx, tab, prompt, ans); err != nil {
 		return err
 	}

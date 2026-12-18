@@ -19,9 +19,31 @@ const (
 	TabCrashed TabState = "crashed"
 )
 
-// WhereBox is the only value of Tab.Where today: the tab's page runs in a Chromium on the box.
-// The local engine adds another value later.
-const WhereBox = "box"
+// Values of Tab.Where. A box tab's page runs in a Chromium on the box. A local tab is a pointer:
+// the box stores its address, title, icon, scroll and a short history, and the page runs on one of
+// Ankur's devices; Nas has no idea which device, or whether any has it open.
+const (
+	WhereBox   = "box"
+	WhereLocal = "local"
+)
+
+// Limits of a local tab's stored page.
+const (
+	MaxLocalHistory = 20
+	maxTitleRunes   = 1024
+)
+
+// Scroll is a page's scroll offset in CSS pixels.
+type Scroll struct {
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+}
+
+// HistoryEntry is one page of a local tab's back-forward list.
+type HistoryEntry struct {
+	URL   string `json:"url"`
+	Title string `json:"title,omitempty"`
+}
 
 // WorkspaceColors is the fixed palette of Workspace.Color. A client maps each token to its own
 // shade; the server stores only the token.
@@ -85,7 +107,7 @@ type Tab struct {
 	// tabs of its workspace, so unfavoriting returns it to that place; its place among all
 	// favorites is its index in Tree.Favorites.
 	Favorite bool `json:"favorite"`
-	// Where is WhereBox.
+	// Where is WhereBox or WhereLocal.
 	Where string   `json:"where"`
 	State TabState `json:"state"`
 	// Loading is true while the page navigates, over any state.
@@ -117,6 +139,16 @@ type Tab struct {
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 	// Driving is present while a browser helper works on the tab.
 	Driving *Driving `json:"driving,omitempty"`
+	// LastOpenedAt, Scroll, History and HistoryIndex belong to a local tab. LastOpenedAt is when
+	// a device last opened (lit) the pointer and is the expiry clock: ExpiresAt is LastOpenedAt
+	// plus 36 hours, omitted when pinned. History is at most MaxLocalHistory entries, oldest
+	// first, and HistoryIndex the current one. A local tab is always frozen on the box: it has no
+	// page here, no snapshot and no stream, and there is no lit_on field because Nas does not
+	// know which device runs it.
+	LastOpenedAt *time.Time     `json:"last_opened_at,omitempty"`
+	Scroll       *Scroll        `json:"scroll,omitempty"`
+	History      []HistoryEntry `json:"history,omitempty"`
+	HistoryIndex *int           `json:"history_index,omitempty"`
 }
 
 // Tree is GET /web/tree. User workspaces come first by Order, then agent workspaces by Order;
@@ -162,8 +194,10 @@ func (n *NullableString) UnmarshalJSON(b []byte) error {
 // required. URL, when present, opens the workspace's first tab. Icon and Color are validated as
 // on Workspace.
 type WorkspaceCreate struct {
-	Name  string `json:"name"`
-	URL   string `json:"url,omitempty"`
+	Name string `json:"name"`
+	URL  string `json:"url,omitempty"`
+	// Where is the first tab's kind, WhereBox when absent; with WhereLocal the tab is a pointer.
+	Where string `json:"where,omitempty"`
 	Icon  string `json:"icon,omitempty"`
 	Color string `json:"color,omitempty"`
 }
@@ -223,10 +257,42 @@ type PromptAnswer struct {
 
 // TabCreate is the body of POST /web/workspaces/{id}/tabs. After is the id of the tab to
 // follow within the pinned partition the tab lands in; "" puts it first and absent puts it last.
+//
+// Where is WhereBox when absent. A local tab is only a record: nothing opens on the box. Title,
+// Scroll, History and HistoryIndex may seed it (an import does); they are invalid on a box tab.
 type TabCreate struct {
-	URL    string  `json:"url"`
-	Pinned bool    `json:"pinned,omitempty"`
-	After  *string `json:"after,omitempty"`
+	URL          string         `json:"url"`
+	Pinned       bool           `json:"pinned,omitempty"`
+	After        *string        `json:"after,omitempty"`
+	Where        string         `json:"where,omitempty"`
+	Title        string         `json:"title,omitempty"`
+	Scroll       *Scroll        `json:"scroll,omitempty"`
+	History      []HistoryEntry `json:"history,omitempty"`
+	HistoryIndex *int           `json:"history_index,omitempty"`
+}
+
+// LocalPatch is the body of PATCH /web/tabs/{id}/local: what a device reports about the page it
+// runs for a local tab, any subset. Device names the reporting device and is accepted but not
+// stored. History replaces the whole list; HistoryIndex alone moves within it.
+type LocalPatch struct {
+	URL          *string        `json:"url,omitempty"`
+	Title        *string        `json:"title,omitempty"`
+	CanBack      *bool          `json:"can_back,omitempty"`
+	CanForward   *bool          `json:"can_forward,omitempty"`
+	Loading      *bool          `json:"loading,omitempty"`
+	Scroll       *Scroll        `json:"scroll,omitempty"`
+	History      []HistoryEntry `json:"history,omitempty"`
+	HistoryIndex *int           `json:"history_index,omitempty"`
+	Device       *string        `json:"device,omitempty"`
+}
+
+// SyncVersion is the body of the 200 answer to PUT /web/workspaces/{id}/sync, and what a
+// conflict names in its message: the stored blob's version (an integer that only grows, also its
+// ETag), the device that wrote it and when.
+type SyncVersion struct {
+	Version   int64     `json:"version"`
+	Device    string    `json:"device,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // TabPatch is the body of PATCH /web/tabs/{id}. Pinned and After change the tab in place. A

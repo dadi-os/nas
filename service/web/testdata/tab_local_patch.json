@@ -1,0 +1,2 @@
+{"url": "https://school.example/quiz/8", "title": "Quiz 8", "can_back": true, "can_forward": false, "loading": false, "scroll": {"x": 0, "y": 0},
+ "history": [{"url": "https://school.example/quiz/7"}, {"url": "https://school.example/quiz/8", "title": "Quiz 8"}], "history_index": 1, "device": "ankur-mac"}

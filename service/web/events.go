@@ -14,6 +14,8 @@ const (
 	EventTabPromptClosed = "tab_prompt_closed"
 	EventTabDownload     = "tab_download"
 	EventTabMeta         = "tab_meta"
+
+	EventWorkspaceSyncChanged = "workspace_sync_changed"
 )
 
 // WebChangedEvent says the tree changed structurally. A client holding a lower Rev refetches
@@ -58,6 +60,21 @@ type TabStateEvent struct {
 	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
 	// Driving is present while a helper works on the tab; absent means none does.
 	Driving *Driving `json:"driving,omitempty"`
+	// The rest is a local tab's stored page and expiry clock; see Tab.
+	LastOpenedAt *time.Time     `json:"last_opened_at,omitempty"`
+	Scroll       *Scroll        `json:"scroll,omitempty"`
+	History      []HistoryEntry `json:"history,omitempty"`
+	HistoryIndex *int           `json:"history_index,omitempty"`
+}
+
+// WorkspaceSyncChangedEvent says a workspace's sync blob was written (Version is the new one) or
+// deleted (Version 0): a device pulls GET /web/workspaces/{id}/sync when its own version is
+// behind. It carries nothing else and is not replayed; a device also pulls when it opens a
+// workspace.
+type WorkspaceSyncChangedEvent struct {
+	Type    string `json:"type"`
+	ID      string `json:"id"`
+	Version int64  `json:"version"`
 }
 
 // Prompt kinds.

@@ -22,6 +22,24 @@ const (
 	// CodeSystemOwned is 403: the user API may not create, change or delete an agent's workspace,
 	// or favorite, pin, reorder or move a tab in one.
 	CodeSystemOwned = "workspace_system_owned"
+	// CodeTabNotOnBox is 409: the route needs a page on the box (stream, input, navigate, snapshot,
+	// freeze, wake, close, prompts, rtc) and the tab is a local pointer.
+	CodeTabNotOnBox = "tab_not_on_box"
+	// CodeTabNotLocal is 409: the route is for local tabs only.
+	CodeTabNotLocal = "tab_not_local"
+	// CodeSyncNotFound is 404: the workspace has no sync blob.
+	CodeSyncNotFound = "sync_not_found"
+	// CodeSyncConflict is 412: the blob moved on (or exists, or does not); ETag holds the current
+	// version.
+	CodeSyncConflict = "sync_conflict"
+	// CodeSyncPrecondition is 428: a PUT needs If-Match or If-None-Match: *.
+	CodeSyncPrecondition = "sync_precondition_required"
+	// CodeSyncTooLarge is 413: the blob is over MaxSyncBytes.
+	CodeSyncTooLarge = "sync_too_large"
+	// CodeSyncContentType is 415: the blob is not application/octet-stream.
+	CodeSyncContentType = "sync_unsupported_media_type"
+	// CodeFaviconTooLarge is 413: an uploaded icon is over 256 KiB.
+	CodeFaviconTooLarge = "favicon_too_large"
 	// CodeRTCFailed is 502: the WebRTC session could not be established.
 	CodeRTCFailed = "rtc_failed"
 )
@@ -48,6 +66,9 @@ const (
 	LogAgentOwnerUnmatched   = "web_agent_owner_unmatched"
 	LogTreeMigrated          = "web_tree_migrated"
 	LogEventDropped          = "web_event_dropped"
+	LogSyncWritten           = "web_sync_written"
+	LogSyncDeleted           = "web_sync_deleted"
+	LogSyncOrphaned          = "web_sync_orphaned"
 
 	LogEncoderSelected = "web_encoder_selected"
 	LogEncoderFailed   = "web_encoder_failed"

@@ -86,6 +86,9 @@ func (m *Manager) closeStream(tab string, reason error) {
 // start, stream_limit when the tab is not streamed and MaxStreamedTabs others are. The tab is
 // kept from being frozen for the governor's sake until the viewer is closed.
 func (m *Manager) Subscribe(ctx context.Context, id string, p StreamParams) (*StreamViewer, error) {
+	if err := m.refuseLocal(id); err != nil {
+		return nil, err
+	}
 	if m.encoder.Name == "" {
 		return nil, Error{503, CodeEncoderUnavailable, ErrNoEncoder.Error()}
 	}

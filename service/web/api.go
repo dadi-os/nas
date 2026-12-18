@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -56,6 +58,7 @@ func Register(mux *http.ServeMux, m *Manager,
 		w.WriteHeader(http.StatusNoContent)
 	}
 
+	registerSync(mux, s, writeError, writeJSON, fail)
 	mux.HandleFunc("GET /web/tree", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.Tree())
 	})
@@ -117,6 +120,30 @@ func Register(mux *http.ServeMux, m *Manager,
 			patched, err := m.PatchTab(r.Context(), r.PathValue("id"), req)
 			reply(w, r, http.StatusOK, patched, err)
 		}
+	})
+	mux.HandleFunc("PATCH /web/tabs/{id}/local", func(w http.ResponseWriter, r *http.Request) {
+		var req LocalPatch
+		if decode(w, r, &req) {
+			tab, err := s.UpdateLocal(r.PathValue("id"), req)
+			reply(w, r, http.StatusOK, tab, err)
+		}
+	})
+	mux.HandleFunc("POST /web/tabs/{id}/opened", func(w http.ResponseWriter, r *http.Request) {
+		tab, err := s.MarkOpened(r.PathValue("id"))
+		reply(w, r, http.StatusOK, tab, err)
+	})
+	mux.HandleFunc("PUT /web/tabs/{id}/favicon", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Content-Type") == "" {
+			writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, "Content-Type is required")
+			return
+		}
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxIconBytes+1))
+		if err != nil {
+			writeError(w, r, http.StatusRequestEntityTooLarge, CodeFaviconTooLarge, fmt.Sprintf("the icon is over %d bytes", maxIconBytes))
+			return
+		}
+		tab, err := m.SetFavicon(r.PathValue("id"), r.Header.Get("Content-Type"), data)
+		reply(w, r, http.StatusOK, tab, err)
 	})
 	mux.HandleFunc("DELETE /web/tabs/{id}", func(w http.ResponseWriter, r *http.Request) {
 		done(w, r, m.ForceClose(r.Context(), r.PathValue("id")))
@@ -298,4 +325,100 @@ func serveStream(w http.ResponseWriter, r *http.Request, m *Manager, tab string,
 			return
 		}
 	}
+}
+
+// Headers of the sync routes.
+const (
+	headerSyncDevice    = "X-Dadi-Device"
+	headerSyncUpdatedAt = "X-Dadi-Updated-At"
+)
+
+func syncETag(version int64) string { return `"` + strconv.FormatInt(version, 10) + `"` }
+
+// registerSync mounts the sync blob routes: one opaque blob per user workspace, which Nas stores
+// and never reads.
+func registerSync(mux *http.ServeMux, s *Store,
+	writeError func(http.ResponseWriter, *http.Request, int, string, string),
+	writeJSON func(http.ResponseWriter, int, any),
+	fail func(http.ResponseWriter, *http.Request, error)) {
+	mux.HandleFunc("GET /web/workspaces/{id}/sync", func(w http.ResponseWriter, r *http.Request) {
+		blob, err := s.SyncGet(r.PathValue("id"))
+		if err != nil {
+			fail(w, r, err)
+			return
+		}
+		h := w.Header()
+		h.Set("Content-Type", "application/octet-stream")
+		h.Set("ETag", syncETag(blob.Version))
+		h.Set("Cache-Control", "no-store")
+		h.Set(headerSyncUpdatedAt, blob.UpdatedAt.Format(time.RFC3339Nano))
+		if blob.Device != "" {
+			h.Set(headerSyncDevice, blob.Device)
+		}
+		if r.Header.Get("If-None-Match") == syncETag(blob.Version) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		_, _ = w.Write(blob.Data)
+	})
+	mux.HandleFunc("PUT /web/workspaces/{id}/sync", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if err := s.syncWorkspace(id); err != nil {
+			fail(w, r, err)
+			return
+		}
+		if typ, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); typ != "application/octet-stream" {
+			writeError(w, r, http.StatusUnsupportedMediaType, CodeSyncContentType, "the sync blob must be sent as application/octet-stream")
+			return
+		}
+		var expect int64
+		switch match, none := strings.TrimSpace(r.Header.Get("If-Match")), strings.TrimSpace(r.Header.Get("If-None-Match")); {
+		case match != "" && none != "":
+			writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, "give If-Match or If-None-Match, not both")
+			return
+		case none == "*":
+		case match != "":
+			v, err := strconv.ParseInt(strings.Trim(match, `"`), 10, 64)
+			if err != nil || v <= 0 {
+				writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, "If-Match must be a version from an earlier answer")
+				return
+			}
+			expect = v
+		default:
+			writeError(w, r, http.StatusPreconditionRequired, CodeSyncPrecondition, "send If-Match: <version> to replace the blob, or If-None-Match: * for the first write")
+			return
+		}
+		if r.ContentLength > MaxSyncBytes {
+			writeError(w, r, http.StatusRequestEntityTooLarge, CodeSyncTooLarge, fmt.Sprintf("the sync blob is over %d bytes", MaxSyncBytes))
+			return
+		}
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxSyncBytes))
+		if err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				writeError(w, r, http.StatusRequestEntityTooLarge, CodeSyncTooLarge, fmt.Sprintf("the sync blob is over %d bytes", MaxSyncBytes))
+				return
+			}
+			writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, "reading the body failed: "+err.Error())
+			return
+		}
+		v, current, err := s.SyncPut(id, r.Header.Get(headerSyncDevice), expect, data)
+		if err != nil {
+			var e Error
+			if errors.As(err, &e) && e.Code == CodeSyncConflict && current > 0 {
+				w.Header().Set("ETag", syncETag(current))
+			}
+			fail(w, r, err)
+			return
+		}
+		w.Header().Set("ETag", syncETag(v.Version))
+		writeJSON(w, http.StatusOK, v)
+	})
+	mux.HandleFunc("DELETE /web/workspaces/{id}/sync", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.SyncDelete(r.PathValue("id")); err != nil {
+			fail(w, r, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 }
