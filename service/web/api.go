@@ -139,7 +139,12 @@ func Register(mux *http.ServeMux, m *Manager,
 		}
 		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxIconBytes+1))
 		if err != nil {
-			writeError(w, r, http.StatusRequestEntityTooLarge, CodeFaviconTooLarge, fmt.Sprintf("the icon is over %d bytes", maxIconBytes))
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				writeError(w, r, http.StatusRequestEntityTooLarge, CodeFaviconTooLarge, fmt.Sprintf("the icon is over %d bytes", maxIconBytes))
+				return
+			}
+			writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, "reading the body failed: "+err.Error())
 			return
 		}
 		tab, err := m.SetFavicon(r.PathValue("id"), r.Header.Get("Content-Type"), data)
@@ -371,21 +376,8 @@ func registerSync(mux *http.ServeMux, s *Store,
 			writeError(w, r, http.StatusUnsupportedMediaType, CodeSyncContentType, "the sync blob must be sent as application/octet-stream")
 			return
 		}
-		var expect int64
-		switch match, none := strings.TrimSpace(r.Header.Get("If-Match")), strings.TrimSpace(r.Header.Get("If-None-Match")); {
-		case match != "" && none != "":
-			writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, "give If-Match or If-None-Match, not both")
-			return
-		case none == "*":
-		case match != "":
-			v, err := strconv.ParseInt(strings.Trim(match, `"`), 10, 64)
-			if err != nil || v <= 0 {
-				writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, "If-Match must be a version from an earlier answer")
-				return
-			}
-			expect = v
-		default:
-			writeError(w, r, http.StatusPreconditionRequired, CodeSyncPrecondition, "send If-Match: <version> to replace the blob, or If-None-Match: * for the first write")
+		expect, ok := syncPrecondition(w, r, true, writeError)
+		if !ok {
 			return
 		}
 		if r.ContentLength > MaxSyncBytes {
@@ -415,10 +407,49 @@ func registerSync(mux *http.ServeMux, s *Store,
 		writeJSON(w, http.StatusOK, v)
 	})
 	mux.HandleFunc("DELETE /web/workspaces/{id}/sync", func(w http.ResponseWriter, r *http.Request) {
-		if err := s.SyncDelete(r.PathValue("id")); err != nil {
+		id := r.PathValue("id")
+		if err := s.syncWorkspace(id); err != nil {
+			fail(w, r, err)
+			return
+		}
+		expect, ok := syncPrecondition(w, r, false, writeError)
+		if !ok {
+			return
+		}
+		current, err := s.SyncDelete(id, expect)
+		if err != nil {
+			var e Error
+			if errors.As(err, &e) && e.Code == CodeSyncConflict && current > 0 {
+				w.Header().Set("ETag", syncETag(current))
+			}
 			fail(w, r, err)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
+}
+
+// syncPrecondition reads the version a write expects: If-Match <version>, or for a first write
+// (firstOK) If-None-Match: * which is 0. It answers 428 or 400 itself and reports false.
+func syncPrecondition(w http.ResponseWriter, r *http.Request, firstOK bool,
+	writeError func(http.ResponseWriter, *http.Request, int, string, string)) (int64, bool) {
+	match, none := strings.TrimSpace(r.Header.Get("If-Match")), strings.TrimSpace(r.Header.Get("If-None-Match"))
+	switch {
+	case match != "" && none != "":
+		writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, "give If-Match or If-None-Match, not both")
+	case none == "*" && firstOK:
+		return 0, true
+	case match != "":
+		v, err := strconv.ParseInt(strings.Trim(match, `"`), 10, 64)
+		if err != nil || v <= 0 {
+			writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, "If-Match must be a version from an earlier answer")
+			return 0, false
+		}
+		return v, true
+	case firstOK:
+		writeError(w, r, http.StatusPreconditionRequired, CodeSyncPrecondition, "send If-Match: <version> to replace the blob, or If-None-Match: * for the first write")
+	default:
+		writeError(w, r, http.StatusPreconditionRequired, CodeSyncPrecondition, "send If-Match: <version> to delete the blob")
+	}
+	return 0, false
 }

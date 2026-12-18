@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +37,9 @@ type syncStore struct {
 	dir string
 	now func() time.Time
 	mu  sync.Mutex
+	// check says whether the workspace may hold a blob; it runs under mu, so a write cannot land
+	// after the workspace's delete has removed the blob.
+	check func(workspace string) error
 }
 
 func (s *syncStore) path(workspace string) (string, error) {
@@ -111,6 +116,9 @@ func (s *syncStore) put(workspace, device string, expect int64, data []byte) (Sy
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.check(workspace); err != nil {
+		return SyncVersion{}, err
+	}
 	var current int64
 	if old, err := s.read(p, workspace); err == nil {
 		current = old.Version
@@ -123,9 +131,14 @@ func (s *syncStore) put(workspace, device string, expect int64, data []byte) (Sy
 	now := s.now().UTC()
 	// The version is the write's time in milliseconds, or one more than the last: it only grows,
 	// also across a delete, so no device can mistake a new blob for one it already holds.
-	version := max(now.UnixMilli(), current+1)
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return SyncVersion{}, internal("create %s: %v", s.dir, err)
+	}
+	// The high-water mark outlives a delete of the blob, so a version is never issued twice even
+	// if the clock moved back.
+	version := max(now.UnixMilli(), current+1, s.highWater(p)+1)
+	if err := writeFileDurable(p+".ver", []byte(strconv.FormatInt(version, 10))); err != nil {
+		return SyncVersion{}, internal("write sync version of %s: %v", workspace, err)
 	}
 	blob := SyncBlob{SyncVersion: SyncVersion{Version: version, Device: device, UpdatedAt: now}, Data: data}
 	if err := writeFileDurable(p, encodeSync(blob)); err != nil {
@@ -135,7 +148,43 @@ func (s *syncStore) put(workspace, device string, expect int64, data []byte) (Sy
 	return blob.SyncVersion, nil
 }
 
-// remove deletes the blob and reports whether there was one.
+func (s *syncStore) highWater(blobPath string) int64 {
+	raw, err := os.ReadFile(blobPath + ".ver")
+	if err != nil {
+		return 0
+	}
+	v, _ := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	return v
+}
+
+// del deletes the blob of a workspace that exists when the version on disk is expect, keeping
+// the version high-water mark. sync_not_found when there is none, sync_conflict when it moved on.
+func (s *syncStore) del(workspace string, expect int64) (current int64, err error) {
+	p, err := s.path(workspace)
+	if err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(workspace); err != nil {
+		return 0, err
+	}
+	b, err := s.read(p, workspace)
+	if err != nil {
+		return 0, err
+	}
+	if b.Version != expect {
+		return b.Version, SyncConflict{Current: b.Version}
+	}
+	if err := os.Remove(p); err != nil {
+		return 0, internal("remove sync blob of %s: %v", workspace, err)
+	}
+	syncDir(s.dir)
+	return 0, nil
+}
+
+// remove deletes everything kept for the workspace (blob and version mark) and reports whether
+// there was a blob. It is for a workspace that is going away.
 func (s *syncStore) remove(workspace string) (bool, error) {
 	p, err := s.path(workspace)
 	if err != nil {
@@ -143,6 +192,7 @@ func (s *syncStore) remove(workspace string) (bool, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = os.Remove(p + ".ver")
 	if err := os.Remove(p); err != nil {
 		if os.IsNotExist(err) {
 			return false, nil
@@ -153,16 +203,27 @@ func (s *syncStore) remove(workspace string) (bool, error) {
 	return true, nil
 }
 
+// removeTemporaries deletes the temporary files a crash left in the directory.
+func (s *syncStore) removeTemporaries() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tmp, _ := filepath.Glob(filepath.Join(s.dir, "sync-*.tmp"))
+	for _, f := range tmp {
+		_ = os.Remove(f)
+	}
+}
+
 // list returns the workspace ids that have a blob file.
 func (s *syncStore) list() []string {
 	entries, _ := os.ReadDir(s.dir)
 	var out []string
 	for _, e := range entries {
-		if id, ok := strings.CutSuffix(e.Name(), ".blob"); ok && idPattern.MatchString(id) && id[0] == 'w' {
+		name := strings.TrimSuffix(e.Name(), ".ver")
+		if id, ok := strings.CutSuffix(name, ".blob"); ok && idPattern.MatchString(id) && id[0] == 'w' {
 			out = append(out, id)
 		}
 	}
-	return out
+	return slices.Compact(out)
 }
 
 // SyncConflict is the error of a write whose precondition no longer holds.

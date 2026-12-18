@@ -93,6 +93,15 @@ func legacyBackupName(from int) string { return fmt.Sprintf("tree.schema%d.json"
 //
 // BRIDGE: goes with flattenLegacy.
 func backupLegacyTree(path string, from int) (string, error) {
+	return backupTreeAs(path, legacyBackupName(from))
+}
+
+// localBackupName is the copy of tree.json made before the first local tab is committed: the
+// last file an older Nas, which cannot read local tabs, can still read.
+const localBackupName = "tree.pre-local-tabs.json"
+
+// backupTreeAs copies the tree file at path to name beside it, once and durably.
+func backupTreeAs(path, name string) (string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
@@ -114,7 +123,7 @@ func backupLegacyTree(path string, from int) (string, error) {
 	if err := tmp.Close(); err != nil {
 		return "", err
 	}
-	backup := filepath.Join(dir, legacyBackupName(from))
+	backup := filepath.Join(dir, name)
 	if err := os.Link(tmp.Name(), backup); err != nil && !os.IsExist(err) {
 		return "", err
 	}

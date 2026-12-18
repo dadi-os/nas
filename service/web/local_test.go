@@ -198,6 +198,7 @@ func TestLocalReportUpdatesThePointer(t *testing.T) {
 
 func TestLocalExpiryIsMeasuredFromLastOpened(t *testing.T) {
 	a := newAPI(t)
+	a.h.store.sweepGap = 10000 * time.Hour // these tests jump the clock; the outage rules have their own
 	ws := a.workspace("Home")
 	plain := a.localTab(ws, `{"url":"https://a.example/","where":"local"}`)
 	pinned := a.localTab(ws, `{"url":"https://b.example/","where":"local","pinned":true}`)
@@ -354,7 +355,7 @@ func TestSyncBlobRoutes(t *testing.T) {
 	if rec := syncReq(a, "GET", ws, nil, nil); rec.Code != 404 || errType(rec) != CodeSyncNotFound {
 		t.Fatalf("empty get: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := syncReq(a, "DELETE", ws, nil, nil); rec.Code != 404 || errType(rec) != CodeSyncNotFound {
+	if rec := syncReq(a, "DELETE", ws, map[string]string{"If-Match": "1"}, nil); rec.Code != 404 || errType(rec) != CodeSyncNotFound {
 		t.Fatalf("empty delete: %d", rec.Code)
 	}
 	if rec := syncReq(a, "PUT", ws, octet, []byte("v1")); rec.Code != 428 || errType(rec) != CodeSyncPrecondition {
@@ -432,7 +433,20 @@ func TestSyncBlobRoutes(t *testing.T) {
 		t.Fatalf("temporary files left: %v", left)
 	}
 
-	if rec := syncReq(a, "DELETE", ws, nil, nil); rec.Code != 204 {
+	if rec := syncReq(a, "DELETE", ws, nil, nil); rec.Code != 428 || errType(rec) != CodeSyncPrecondition {
+		t.Fatalf("unconditional delete: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := syncReq(a, "DELETE", ws, map[string]string{"If-None-Match": "*"}, nil); rec.Code != 428 {
+		t.Fatalf("delete with If-None-Match: %d", rec.Code)
+	}
+	if rec := syncReq(a, "DELETE", ws, map[string]string{"If-Match": syncETag(v1.Version)}, nil); rec.Code != 412 || errType(rec) != CodeSyncConflict || rec.Header().Get("ETag") == "" {
+		t.Fatalf("stale delete: %d %v", rec.Code, rec.Header())
+	}
+	if rec := syncReq(a, "GET", ws, nil, nil); rec.Code != 200 {
+		t.Fatalf("a refused delete removed the blob: %d", rec.Code)
+	}
+	cur := syncReq(a, "GET", ws, nil, nil).Header().Get("ETag")
+	if rec := syncReq(a, "DELETE", ws, map[string]string{"If-Match": cur}, nil); rec.Code != 204 {
 		t.Fatalf("delete: %d", rec.Code)
 	}
 	last := a.h.sink.events[len(a.h.sink.events)-1]
@@ -443,7 +457,7 @@ func TestSyncBlobRoutes(t *testing.T) {
 		t.Fatalf("get after delete: %d", rec.Code)
 	}
 	// After a delete the next first write has a higher version than any before it.
-	a.h.clock.advance(time.Millisecond)
+	a.h.clock.advance(-48 * time.Hour) // a clock gone backwards must not repeat a version
 	var v4 SyncVersion
 	rec = syncReq(a, "PUT", ws, with("If-None-Match", "*"), []byte("again"))
 	_ = json.Unmarshal(rec.Body.Bytes(), &v4)
@@ -502,6 +516,12 @@ func TestWorkspaceDeletionRemovesPointersAndSyncBlob(t *testing.T) {
 	a.call("PATCH", "/web/tabs/"+fav.ID, `{"favorite":true}`, nil)
 	other := a.localTab(keep, `{"url":"https://c.example/","where":"local"}`)
 	hdr := map[string]string{"Content-Type": "application/octet-stream", "If-None-Match": "*"}
+	if err := os.MkdirAll(filepath.Join(a.h.dir, "sync"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.h.dir, "sync", "sync-crash.tmp"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	syncReq(a, "PUT", ws, hdr, []byte("a"))
 	syncReq(a, "PUT", keep, hdr, []byte("b"))
 	var res DeleteResult
@@ -529,8 +549,120 @@ func TestWorkspaceDeletionRemovesPointersAndSyncBlob(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(a.h.dir, "sync", "w-deadbeef.blob")); !os.IsNotExist(err) {
 		t.Fatal("orphan blob kept")
 	}
+	if _, err := os.Stat(filepath.Join(a.h.dir, "sync", "sync-crash.tmp")); !os.IsNotExist(err) {
+		t.Fatal("crash leftover kept")
+	}
+	if _, err := os.Stat(filepath.Join(a.h.dir, "sync", ws+".blob.ver")); !os.IsNotExist(err) {
+		t.Fatal("the version mark outlived its workspace")
+	}
 	if _, err := os.Stat(filepath.Join(a.h.dir, "sync", keep+".blob")); err != nil {
 		t.Fatal("a live workspace's blob was removed as an orphan")
 	}
 	_ = http.StatusOK
+}
+
+func TestTreeIsBackedUpOnceBeforeTheFirstLocalTab(t *testing.T) {
+	dir := t.TempDir()
+	h := openHarness(t, dir, &fakeClock{t: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)})
+	ws := h.workspace(t, "Home")
+	h.tab(t, ws.ID, "https://a.example/")
+	backup := filepath.Join(dir, localBackupName)
+	if _, err := os.Stat(backup); err == nil {
+		t.Fatal("backed up without a local tab")
+	}
+	before, _ := os.ReadFile(filepath.Join(dir, "tree.json"))
+	if _, err := h.CreateTab(ws.ID, TabCreate{URL: quizURL, Where: WhereLocal}); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := os.ReadFile(backup)
+	if err != nil || !bytes.Equal(kept, before) {
+		t.Fatalf("backup is not the tree as it was before: %v", err)
+	}
+	if err := decodeStrict(kept, &treeFile{}); err != nil || bytes.Contains(kept, []byte(`"local"`)) {
+		t.Fatalf("the backup holds local tabs: %v", err)
+	}
+	if _, err := h.CreateTab(ws.ID, TabCreate{URL: quizURL, Where: WhereLocal}); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := os.ReadFile(backup); !bytes.Equal(again, before) {
+		t.Fatal("the backup was overwritten")
+	}
+}
+
+func TestLocalPointersSurviveAnOutageAndABadClock(t *testing.T) {
+	dir := t.TempDir()
+	clock := &fakeClock{t: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)}
+	h := openHarness(t, dir, clock)
+	ws := h.workspace(t, "Home")
+	local, _ := h.CreateTab(ws.ID, TabCreate{URL: quizURL, Where: WhereLocal})
+	box := h.tab(t, ws.ID, "https://box.example/")
+	if _, err := h.Sweep(); err != nil {
+		t.Fatal(err)
+	}
+	// The box runs 10 hours, then is off for 100.
+	for i := 0; i < 10; i++ {
+		clock.advance(time.Hour - time.Minute)
+		h.Sweep()
+		clock.advance(time.Minute)
+		h.Sweep()
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	clock.advance(100 * time.Hour)
+	h2 := openHarness(t, dir, clock)
+	gone, err := h2.Sweep()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range gone {
+		if id == local.ID {
+			t.Fatal("an outage expired a local pointer")
+		}
+	}
+	if len(gone) != 1 || gone[0] != box.ID {
+		t.Fatalf("gone %v: a box tab keeps its old rule", gone)
+	}
+	got, _ := h2.Tab(local.ID)
+	if got.ExpiresAt.Sub(clock.now()) < 25*time.Hour {
+		t.Fatalf("the pointer's clock was not credited for the downtime: expires %v now %v", got.ExpiresAt, clock.now())
+	}
+	// 26 more hours of running (minute by minute) is not yet 36 of box time; after 36 it goes.
+	run := func(d time.Duration) []string {
+		var all []string
+		for end := clock.now().Add(d); clock.now().Before(end); {
+			clock.advance(time.Minute)
+			g, _ := h2.Sweep()
+			all = append(all, g...)
+		}
+		return all
+	}
+	if g := run(20 * time.Hour); len(g) != 0 {
+		t.Fatalf("expired early: %v", g)
+	}
+	if g := run(20 * time.Hour); len(g) != 1 || g[0] != local.ID {
+		t.Fatalf("not expired after running past 36 h: %v", g)
+	}
+	// A clock that reads before the last sweep removes nothing until it catches up.
+	other, _ := h2.CreateTab(ws.ID, TabCreate{URL: quizURL, Where: WhereLocal})
+	h2.Sweep()
+	clock.advance(-30 * 24 * time.Hour)
+	h2.Sweep()
+	clock.advance(30*24*time.Hour - time.Hour)
+	if g, _ := h2.Sweep(); len(g) != 0 {
+		t.Fatalf("swept with the clock behind: %v", g)
+	}
+	if _, err := h2.Tab(other.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTabStateEventSendsHistoryLengthNotTheList(t *testing.T) {
+	a := newAPI(t)
+	tab := a.localTab(a.workspace("Home"), `{"url":"`+quizURL+`","where":"local","history":[{"url":"`+quizURL+`"},{"url":"https://school.example/"}]}`)
+	a.call("PATCH", "/web/tabs/"+tab.ID+"/local", `{"scroll":{"x":0,"y":1}}`, nil)
+	states := a.h.sink.tabStates()
+	if len(states) == 0 || states[len(states)-1].HistoryLen != 2 || states[len(states)-1].HistoryIndex == nil {
+		t.Fatalf("%+v", states)
+	}
 }

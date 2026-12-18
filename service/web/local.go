@@ -3,6 +3,10 @@ package web
 import (
 	"log/slog"
 	"math"
+	"os"
+	"strconv"
+	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -205,20 +209,81 @@ func (s *Store) SyncPut(id, device string, expect int64, data []byte) (v SyncVer
 	return v, v.Version, nil
 }
 
-// SyncDelete removes the blob; a missing one is sync_not_found. It publishes
-// workspace_sync_changed with version 0.
-func (s *Store) SyncDelete(id string) error {
-	if err := s.syncWorkspace(id); err != nil {
-		return err
-	}
-	removed, err := s.sync.remove(id)
-	if err != nil {
-		return internal("remove sync blob of %s: %v", id, err)
-	}
-	if !removed {
-		return Error{404, CodeSyncNotFound, "workspace " + id + " has no sync blob"}
+// SyncDelete removes the blob when its version is expect; a missing one is sync_not_found, a
+// moved-on one sync_conflict (current is then its version). It publishes workspace_sync_changed
+// with version 0.
+func (s *Store) SyncDelete(id string, expect int64) (current int64, err error) {
+	if _, err := s.sync.del(id, expect); err != nil {
+		if c, ok := err.(SyncConflict); ok {
+			return c.Current, Error{412, CodeSyncConflict, c.Error()}
+		}
+		return 0, err
 	}
 	slog.Info("web sync blob deleted", "code", LogSyncDeleted, "workspace", id)
 	s.sink.Publish(WorkspaceSyncChangedEvent{Type: EventWorkspaceSyncChanged, ID: id, Version: 0})
-	return nil
+	return 0, nil
+}
+
+// sweepGap is the longest time between two sweeps that still counts as the box having run. The
+// sweeper runs every minute.
+const sweepGap = 10 * time.Minute
+
+// readSweepStamp returns when the sweeper last ran: the stamp file, else the tree file's
+// modification time, else zero.
+func readSweepStamp(stamp, tree string) time.Time {
+	if raw, err := os.ReadFile(stamp); err == nil {
+		if ns, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64); err == nil {
+			return time.Unix(0, ns).UTC()
+		}
+	}
+	if info, err := os.Stat(tree); err == nil {
+		return info.ModTime().UTC()
+	}
+	return time.Time{}
+}
+
+// guardLocalClock decides whether this sweep may remove local pointers. A pointer is Ankur's
+// data and only a device can refresh it, so the box being off or the clock being wrong must not
+// age it: when more than sweepGap passed since the last sweep (an outage, a suspend, a clock
+// jump forward) every pointer's last_opened_at moves forward by the gap, so expiry counts only
+// time the box ran (web_local_expiry_extended); when the clock reads earlier than the last sweep
+// no pointer is removed until it catches up (web_local_expiry_skipped, logged once). The caller
+// holds mu. It reports whether local pointers may be removed now.
+func (s *Store) guardLocalClock(now time.Time) bool {
+	prev := s.lastSweep
+	if !prev.IsZero() {
+		gap := now.Sub(prev)
+		if gap < 0 {
+			if !s.clockBehind {
+				slog.Warn("clock is behind the last sweep; local pointers are not expired until it catches up",
+					"code", LogLocalClockSkipped, "last_sweep", prev, "now", now)
+				s.clockBehind = true
+			}
+			return false
+		}
+		if gap > s.sweepGap {
+			shifted := 0
+			for i := range s.tree.Tabs {
+				if tab := &s.tree.Tabs[i]; tab.Where == WhereLocal && tab.LastOpenedAt != nil {
+					at := tab.LastOpenedAt.Add(gap)
+					if at.After(now) {
+						at = now.UTC()
+					}
+					tab.LastOpenedAt = &at
+					shifted++
+				}
+			}
+			slog.Warn("no sweep for a long time; local pointers keep the time the box was not running",
+				"code", LogLocalClockExtended, "gap", gap.String(), "pointers", shifted)
+			if shifted > 0 && s.dirty == nil {
+				s.dirty = time.AfterFunc(s.flushIn, s.flush)
+			}
+		}
+	}
+	s.clockBehind = false
+	s.lastSweep = now
+	if err := writeFileDurable(s.stampPath, []byte(strconv.FormatInt(now.UnixNano(), 10))); err != nil {
+		slog.Error("write sweep stamp failed", "code", CodeInternal, "err", err)
+	}
+	return true
 }

@@ -61,10 +61,12 @@ type TabStateEvent struct {
 	// Driving is present while a helper works on the tab; absent means none does.
 	Driving *Driving `json:"driving,omitempty"`
 	// The rest is a local tab's stored page and expiry clock; see Tab.
-	LastOpenedAt *time.Time     `json:"last_opened_at,omitempty"`
-	Scroll       *Scroll        `json:"scroll,omitempty"`
-	History      []HistoryEntry `json:"history,omitempty"`
-	HistoryIndex *int           `json:"history_index,omitempty"`
+	// The list itself is not sent (it can be 100 KB): HistoryLen says how long it is, and a
+	// client whose copy differs reads GET /web/tabs/{id}.
+	LastOpenedAt *time.Time `json:"last_opened_at,omitempty"`
+	Scroll       *Scroll    `json:"scroll,omitempty"`
+	HistoryLen   int        `json:"history_len,omitempty"`
+	HistoryIndex *int       `json:"history_index,omitempty"`
 }
 
 // WorkspaceSyncChangedEvent says a workspace's sync blob was written (Version is the new one) or

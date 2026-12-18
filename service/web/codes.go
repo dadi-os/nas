@@ -66,6 +66,8 @@ const (
 	LogAgentOwnerUnmatched   = "web_agent_owner_unmatched"
 	LogTreeMigrated          = "web_tree_migrated"
 	LogEventDropped          = "web_event_dropped"
+	LogLocalClockSkipped     = "web_local_expiry_skipped"
+	LogLocalClockExtended    = "web_local_expiry_extended"
 	LogSyncWritten           = "web_sync_written"
 	LogSyncDeleted           = "web_sync_deleted"
 	LogSyncOrphaned          = "web_sync_orphaned"

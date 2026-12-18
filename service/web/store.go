@@ -91,6 +91,13 @@ type Store struct {
 	// deleting is the ids of the workspaces a delete is working on, under mu.
 	deleting map[string]bool
 	sync     *syncStore
+	// lastSweep is when the sweeper last ran, kept in stampPath so a restart sees the downtime.
+	// sweepGap is the longest silence that counts as the box having run; clockBehind says the
+	// clock reads earlier than lastSweep. All under mu.
+	lastSweep   time.Time
+	stampPath   string
+	sweepGap    time.Duration
+	clockBehind bool
 	// agentMu serializes EnsureAgentWorkspace so one agent never gets two workspaces.
 	agentMu sync.Mutex
 	// legacyGrouped is the workspaces a schema 1 tree had in groups, until adoption has reported
@@ -174,6 +181,9 @@ func Open(o Options) (*Store, error) {
 	if s.flushIn == 0 {
 		s.flushIn = flushDelay
 	}
+	s.sweepGap, s.stampPath = sweepGap, filepath.Join(o.Dir, "sweep.stamp")
+	s.sync.check = s.syncWorkspace
+	s.lastSweep = readSweepStamp(s.stampPath, path)
 	s.throttle = newTabThrottle(interval, func(ev TabStateEvent) { o.Sink.Publish(ev) })
 	slog.Info("web tree loaded", "code", LogTreeLoaded, "rev", tree.Rev,
 		"workspaces", len(tree.Workspaces), "tabs", len(tree.Tabs))
@@ -389,6 +399,11 @@ func (s *Store) commit(fn func(t *Tree) error) error {
 	normalize(&next)
 	applyLive(&next)
 	next.Rev++
+	if hasLocal(next) && !hasLocal(s.tree) {
+		if err := s.backupBeforeLocal(); err != nil {
+			return internal("back up the tree before the first local tab: %v", err)
+		}
+	}
 	if err := writeTree(s.path, next); err != nil {
 		slog.Error("write web tree failed", "code", LogTreeWriteFailed, "err", err)
 		return internal("write tree: %v", err)
@@ -399,6 +414,30 @@ func (s *Store) commit(fn func(t *Tree) error) error {
 		s.dirty = nil
 	}
 	s.sink.TreeChanged(next.Rev, s.now())
+	return nil
+}
+
+func hasLocal(t Tree) bool {
+	for _, tab := range t.Tabs {
+		if tab.Where == WhereLocal {
+			return true
+		}
+	}
+	return false
+}
+
+// backupBeforeLocal keeps the tree file as it is before the first local tab is written, which an
+// older Nas can still read, as tree.pre-local-tabs.json, never overwritten. A tree that has not
+// been written yet has nothing to keep.
+func (s *Store) backupBeforeLocal() error {
+	if _, err := os.Stat(s.path); os.IsNotExist(err) {
+		return nil
+	}
+	backup, err := backupTreeAs(s.path, localBackupName)
+	if err != nil {
+		return err
+	}
+	slog.Info("web tree kept for a rollback before the first local tab", "code", LogTreeMigrated, "backup", backup)
 	return nil
 }
 
@@ -509,18 +548,21 @@ func (s *Store) deleteWorkspace(workspace string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	var removeErr error
+	var removeErr, blobErr error
 	if err := s.profiles.Remove(workspace); err != nil {
 		slog.Error("web profile folder left behind", "code", LogProfileOrphaned, "workspace", workspace, "err", err)
 		removeErr = err
 	}
 	if _, err := s.sync.remove(workspace); err != nil {
 		slog.Error("web sync blob left behind", "code", LogSyncOrphaned, "workspace", workspace, "err", err)
-		removeErr = err
+		blobErr = err
 	}
 	s.sink.Publish(WebDeletedEvent{Type: EventWebDeleted, Kind: "workspace", ID: workspace, FavoritesRemoved: favorites, Rev: rev, At: s.now().UTC()})
 	if removeErr != nil {
 		return favorites, internal("deleted, but a profile folder could not be removed (%v); it is removed at the next start", removeErr)
+	}
+	if blobErr != nil {
+		return favorites, internal("deleted, but its sync blob could not be removed (%v); it is removed at the next start", blobErr)
 	}
 	return favorites, nil
 }
@@ -593,6 +635,7 @@ func (s *Store) RemoveOrphanProfiles() ([]string, error) {
 		}
 	}
 	s.mu.Unlock()
+	s.sync.removeTemporaries()
 	for _, id := range blobs {
 		slog.Warn("web sync blob has no workspace; removing it", "code", LogSyncOrphaned, "workspace", id)
 		if _, err := s.sync.remove(id); err != nil && first == nil {
@@ -1258,7 +1301,7 @@ func (s *Store) sendState(tab Tab) {
 	s.throttle.send(TabStateEvent{Type: EventTabState, Tab: t.ID, Rev: s.tree.Rev, State: t.State, URL: t.URL, Domain: t.Domain,
 		Title: t.Title, Loading: t.Loading, CanBack: t.CanBack, CanForward: t.CanForward, FaviconURL: t.FaviconURL,
 		SnapshotVersion: t.SnapshotVersion, CrashReason: t.CrashReason, LastUsedAt: t.LastUsedAt, ExpiresAt: t.ExpiresAt, Driving: t.Driving,
-		LastOpenedAt: t.LastOpenedAt, Scroll: t.Scroll, History: t.History, HistoryIndex: t.HistoryIndex})
+		LastOpenedAt: t.LastOpenedAt, Scroll: t.Scroll, HistoryLen: len(t.History), HistoryIndex: t.HistoryIndex})
 }
 
 // SetDriving says a browser helper is working on the tab (d), or that none is (nil). It is
@@ -1293,8 +1336,19 @@ func (s *Store) Sweep() ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
+	if !s.guardLocalClock(now) {
+		return s.sweepExpired(now, false)
+	}
+	return s.sweepExpired(now, true)
+}
+
+// sweepExpired removes the expired tabs; local pointers only when locals is true.
+func (s *Store) sweepExpired(now time.Time, locals bool) ([]string, error) {
 	var gone []string
 	for _, tab := range s.tree.Tabs {
+		if tab.Where == WhereLocal && !locals {
+			continue
+		}
 		if !tab.Pinned && !jobDriven(s.tree.Tabs, tab) && now.Sub(expiryBase(tab)) > lifetimeOf(tab) {
 			gone = append(gone, tab.ID)
 		}
