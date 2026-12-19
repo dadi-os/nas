@@ -36,7 +36,7 @@ func (a *Agents) existing(agent string) (string, bool) {
 }
 
 // AdoptLegacyOwners gives the workspaces the pre-owner Nas recorded in the file at path (agents.json,
-// agent to workspace id) their owner, and clears pins and favorites on their tabs. It is idempotent
+// agent to workspace id) their owner, and clears pins on their tabs. It is idempotent
 // and resumable: a workspace that has its owner is counted as already adopted, an entry that cannot
 // be applied is logged (web_agent_owner_unmatched), and the file is never removed, so the previous
 // Nas image can still map agents after a rollback. A failure is returned and the caller must not

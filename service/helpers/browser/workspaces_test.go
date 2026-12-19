@@ -40,7 +40,7 @@ func TestAgentWorkspaceIsMadeOnFirstUseOwnedByItsAgentAndKeptByIdentity(t *testi
 		t.Fatal("looking up an agent without a workspace makes none")
 	}
 
-	if _, err := h.store.DeleteWorkspace(a); err != nil {
+	if err := h.store.DeleteWorkspace(a); err != nil {
 		t.Fatal(err)
 	}
 	made, err := agents.Workspace("agent-a")
@@ -403,22 +403,17 @@ func TestAdoptionRefusesAnUnreadableRecordAndLeavesIt(t *testing.T) {
 	}
 }
 
-func TestAdoptionClearsPinsAndFavoritesSoAgentTabsCanExpire(t *testing.T) {
+func TestAdoptionClearsPinsSoAgentTabsCanExpire(t *testing.T) {
 	h := newTree(t, "unused")
 	ws, _ := h.store.CreateWorkspace(web.WorkspaceCreate{Name: "agent-a"})
-	tab, err := h.store.CreateTab(ws.Workspace.ID, web.TabCreate{URL: "https://a.example", Pinned: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	yes := true
-	if _, err := h.store.PatchTab(tab.ID, web.TabPatch{Favorite: &yes}); err != nil {
+	if _, err := h.store.CreateTab(ws.Workspace.ID, web.TabCreate{URL: "https://a.example", Pinned: true}); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, err := h.store.AdoptAgentOwners(map[string]string{"agent-a": ws.Workspace.ID}); err != nil {
 		t.Fatal(err)
 	}
 	tree := h.store.Tree()
-	if tree.Tabs[0].Pinned || tree.Tabs[0].Favorite || len(tree.Favorites) != 0 {
-		t.Fatalf("agent tabs are never pinned: %+v %v", tree.Tabs[0], tree.Favorites)
+	if tree.Tabs[0].Pinned {
+		t.Fatalf("agent tabs are never pinned: %+v", tree.Tabs[0])
 	}
 }

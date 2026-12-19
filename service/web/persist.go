@@ -40,47 +40,49 @@ type groupsDropped struct {
 
 // readTree loads and validates the tree at path. A missing file is an empty tree at rev 0; a
 // file that does not parse or breaks a rule is an error. A file of the legacy schema is converted
-// and reported through the second result, which is nil otherwise.
-func readTree(path string) (Tree, *groupsDropped, error) {
+// and reported through the second result, which is nil otherwise. The third result says the file
+// still held favorites, which are dropped on the way in (see dropFavorites).
+func readTree(path string) (Tree, *groupsDropped, bool, error) {
 	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return Tree{Workspaces: []Workspace{}, Favorites: []string{}, Tabs: []Tab{}}, nil, nil
+		return Tree{Workspaces: []Workspace{}, Tabs: []Tab{}}, nil, false, nil
 	}
 	if err != nil {
-		return Tree{}, nil, fmt.Errorf("read %s: %w", path, err)
+		return Tree{}, nil, false, fmt.Errorf("read %s: %w", path, err)
 	}
 	var head struct {
 		Schema int `json:"schema"`
 	}
 	if err := json.Unmarshal(raw, &head); err != nil {
-		return Tree{}, nil, fmt.Errorf("parse %s: %w", path, err)
+		return Tree{}, nil, false, fmt.Errorf("parse %s: %w", path, err)
 	}
+	raw, hadFavorites := dropFavorites(raw)
 	var tree Tree
 	var dropped *groupsDropped
 	switch head.Schema {
 	case schemaVersion:
 		var f treeFile
 		if err := decodeStrict(raw, &f); err != nil {
-			return Tree{}, nil, fmt.Errorf("parse %s: %w", path, err)
+			return Tree{}, nil, false, fmt.Errorf("parse %s: %w", path, err)
 		}
 		tree = f.Tree
 	case agentTabSchemaVersion:
 		var f treeFile
 		if err := decodeStrict(upgradeAgentTabs(raw), &f); err != nil {
-			return Tree{}, nil, fmt.Errorf("parse %s: %w", path, err)
+			return Tree{}, nil, false, fmt.Errorf("parse %s: %w", path, err)
 		}
 		tree, dropped = f.Tree, &groupsDropped{From: agentTabSchemaVersion}
 	case legacySchemaVersion:
 		if tree, dropped, err = flattenLegacy(raw); err != nil {
-			return Tree{}, nil, fmt.Errorf("parse %s: %w", path, err)
+			return Tree{}, nil, false, fmt.Errorf("parse %s: %w", path, err)
 		}
 	default:
-		return Tree{}, nil, fmt.Errorf("%s has schema %d, want %d", path, head.Schema, schemaVersion)
+		return Tree{}, nil, false, fmt.Errorf("%s has schema %d, want %d", path, head.Schema, schemaVersion)
 	}
 	if err := validateTree(tree); err != nil {
-		return Tree{}, nil, fmt.Errorf("%s: %w", path, err)
+		return Tree{}, nil, false, fmt.Errorf("%s: %w", path, err)
 	}
-	return tree, dropped, nil
+	return tree, dropped, hadFavorites, nil
 }
 
 // legacyBackupName is the copy of the tree.json of schema from kept beside it, which the previous
@@ -136,6 +138,45 @@ func decodeStrict(raw []byte, into any) error {
 	return dec.Decode(into)
 }
 
+// favoritesBackupName is the copy of tree.json made when its favorites are dropped. An older Nas
+// reads the new tree as it is (no favorites listed, none flagged), so this is for a hand rollback
+// that wants the favorites back.
+const favoritesBackupName = "tree.pre-no-favorites.json"
+
+// dropFavorites removes the keys of the retired favorites feature, Tree.favorites and each tab's
+// favorite, and says whether the file had any. A favorite was a pinned tab, so every tab stays
+// where it was and stays pinned. A file it cannot read is returned as it is, for the strict
+// decode to report.
+//
+// BRIDGE: remove once every box has run this Nas and so holds a tree without the keys; then
+// delete favoritesBackupName and the third result of readTree with it.
+func dropFavorites(raw []byte) ([]byte, bool) {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return raw, false
+	}
+	_, found := doc["favorites"]
+	delete(doc, "favorites")
+	var tabs []map[string]json.RawMessage
+	if err := json.Unmarshal(doc["tabs"], &tabs); err == nil {
+		for _, tab := range tabs {
+			if _, has := tab["favorite"]; has {
+				found = true
+				delete(tab, "favorite")
+			}
+		}
+		doc["tabs"], _ = json.Marshal(tabs)
+	}
+	if !found {
+		return raw, false
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return raw, false
+	}
+	return out, true
+}
+
 // upgradeAgentTabs rewrites the tabs of a schema 2 file for schema 3: helper attachments and
 // user_touched_at go, last_active_at becomes last_used_at. A file it cannot read is returned as
 // it is, for the strict decode to report.
@@ -180,8 +221,7 @@ type legacyTree struct {
 		Workspace
 		GroupID *string `json:"group_id"`
 	} `json:"workspaces"`
-	Favorites []string `json:"favorites"`
-	Tabs      []Tab    `json:"tabs"`
+	Tabs []Tab `json:"tabs"`
 }
 
 // flattenLegacy converts a schema 1 tree: groups go and their workspaces follow the top-level
@@ -223,7 +263,7 @@ func flattenLegacy(raw []byte) (Tree, *groupsDropped, error) {
 		}
 		return all[i].w.Order < all[j].w.Order
 	})
-	tree := Tree{Rev: old.Rev + 1, Workspaces: []Workspace{}, Favorites: old.Favorites, Tabs: old.Tabs}
+	tree := Tree{Rev: old.Rev + 1, Workspaces: []Workspace{}, Tabs: old.Tabs}
 	for i, p := range all {
 		p.w.Order = i
 		tree.Workspaces = append(tree.Workspaces, p.w)
@@ -369,31 +409,12 @@ func validateTree(t Tree) error {
 		default:
 			return fmt.Errorf("tab %s has where %q", tab.ID, tab.Where)
 		}
-		if tab.Favorite && !tab.Pinned {
-			return fmt.Errorf("tab %s is a favorite but not pinned", tab.ID)
-		}
 		if tab.CreatedBy == "" {
 			return fmt.Errorf("tab %s has no created_by", tab.ID)
 		}
 		if err := place(fmt.Sprintf("tabs:%s:%t", tab.WorkspaceID, tab.Pinned), tab.Order); err != nil {
 			return err
 		}
-	}
-	listed := map[string]bool{}
-	for _, id := range t.Favorites {
-		if listed[id] {
-			return fmt.Errorf("favorite %q is listed twice", id)
-		}
-		listed[id] = true
-	}
-	for _, tab := range t.Tabs {
-		if tab.Favorite != listed[tab.ID] {
-			return fmt.Errorf("tab %s favorite flag and the favorites list disagree", tab.ID)
-		}
-		delete(listed, tab.ID)
-	}
-	for id := range listed {
-		return fmt.Errorf("favorite %q is not a tab", id)
 	}
 	return nil
 }

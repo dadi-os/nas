@@ -305,13 +305,13 @@ func TestFaviconIsCachedPerIconAndFrozenTabsKeepIt(t *testing.T) {
 	}
 }
 
-func TestMovedFavoriteTabStillServesItsIcon(t *testing.T) {
+func TestMovedPinnedTabStillServesItsIcon(t *testing.T) {
 	a := newAPI(t)
 	one, two := a.h.workspace(t, "one"), a.h.workspace(t, "two")
 	tab := a.h.tab(t, one.ID, "https://a.example/")
 	eventually(t, "icon", func() bool { return a.h.iconState(t, tab.ID) != "" })
 	var patched TabPatched
-	if rec := a.call("PATCH", "/web/tabs/"+tab.ID, `{"workspace_id":"`+two.ID+`","favorite":true}`, &patched); rec.Code != 200 {
+	if rec := a.call("PATCH", "/web/tabs/"+tab.ID, `{"workspace_id":"`+two.ID+`","pinned":true}`, &patched); rec.Code != 200 {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
 	if rec := a.call("GET", patched.Tab.FaviconURL, "", nil); rec.Code != 200 || !bytes.Equal(rec.Body.Bytes(), tinyPNG) {

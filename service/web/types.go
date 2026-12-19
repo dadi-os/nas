@@ -3,7 +3,6 @@
 package web
 
 import (
-	"encoding/json"
 	"time"
 )
 
@@ -95,18 +94,13 @@ type Driving struct {
 	Instruction string    `json:"instruction"`
 }
 
-// Tab is a page in a workspace. Pinned tabs sort above unpinned ones and never expire. A
-// favorite is a pinned tab that is also listed in Tree.Favorites.
+// Tab is a page in a workspace. Pinned tabs sort above unpinned ones and never expire.
 type Tab struct {
 	ID          string `json:"id"`
 	WorkspaceID string `json:"workspace_id"`
 	// Order is the zero-based position among the tabs of the same workspace and pinned flag.
 	Order  int  `json:"order"`
 	Pinned bool `json:"pinned"`
-	// Favorite implies Pinned and never expires. A favorite keeps its Order among the pinned
-	// tabs of its workspace, so unfavoriting returns it to that place; its place among all
-	// favorites is its index in Tree.Favorites.
-	Favorite bool `json:"favorite"`
 	// Where is WhereBox or WhereLocal.
 	Where string   `json:"where"`
 	State TabState `json:"state"`
@@ -158,36 +152,13 @@ type Tree struct {
 	// across restarts.
 	Rev        int64       `json:"rev"`
 	Workspaces []Workspace `json:"workspaces"`
-	// Favorites lists the ids of the tabs with Favorite set, in display order across workspaces.
-	Favorites []string `json:"favorites"`
-	Tabs      []Tab    `json:"tabs"`
+	Tabs       []Tab       `json:"tabs"`
 }
 
 // TabDetail is GET /web/tabs/{id}: the tab and its open prompts.
 type TabDetail struct {
 	Tab
 	Prompts []Prompt `json:"prompts"`
-}
-
-// NullableString tells an absent JSON field from an explicit null.
-type NullableString struct {
-	Set   bool
-	Value *string
-}
-
-// UnmarshalJSON records that the field was present.
-func (n *NullableString) UnmarshalJSON(b []byte) error {
-	n.Set = true
-	if string(b) == "null" {
-		n.Value = nil
-		return nil
-	}
-	var s string
-	if err := json.Unmarshal(b, &s); err != nil {
-		return err
-	}
-	n.Value = &s
-	return nil
 }
 
 // WorkspaceCreate is the body of POST /web/workspaces, which makes a user workspace. Name is
@@ -200,12 +171,6 @@ type WorkspaceCreate struct {
 	Where string `json:"where,omitempty"`
 	Icon  string `json:"icon,omitempty"`
 	Color string `json:"color,omitempty"`
-}
-
-// DeleteResult is the body of the 200 answer to DELETE /web/workspaces/{id}: how many favorites
-// went with the workspace.
-type DeleteResult struct {
-	FavoritesRemoved int `json:"favorites_removed"`
 }
 
 // WorkspaceCreated is the response of POST /web/workspaces; Tab is present when a URL was given.
@@ -298,18 +263,12 @@ type SyncVersion struct {
 // TabPatch is the body of PATCH /web/tabs/{id}. Pinned and After change the tab in place. A
 // WorkspaceID other than the tab's own moves it: the tab is reopened in the destination
 // profile under a new id. Pinning places a tab last among the pinned; unpinning places it first
-// among the unpinned, starts its 36 hours afresh and clears Favorite.
-//
-// Favorite true pins the tab and lists it in Tree.Favorites at FavoriteAfter: absent puts it
-// last, null first, a tab id after that favorite. FavoriteAfter alone moves a favorite. Favorite
-// false removes it from the list and leaves it pinned where it was. A move keeps Favorite and
-// the tab's place in the list. Only a user can set Favorite.
+// among the unpinned and starts its 36 hours afresh. A body naming any other field, `favorite`
+// included, is refused as invalid_request.
 type TabPatch struct {
-	Pinned        *bool          `json:"pinned,omitempty"`
-	After         *string        `json:"after,omitempty"`
-	WorkspaceID   *string        `json:"workspace_id,omitempty"`
-	Favorite      *bool          `json:"favorite,omitempty"`
-	FavoriteAfter NullableString `json:"favorite_after"`
+	Pinned      *bool   `json:"pinned,omitempty"`
+	After       *string `json:"after,omitempty"`
+	WorkspaceID *string `json:"workspace_id,omitempty"`
 }
 
 // TabPatched is the response of PATCH /web/tabs/{id}. Reopened is true when the tab moved to
@@ -342,7 +301,7 @@ type AgentWorkspaceList struct {
 }
 
 // AgentWorkspaceRemoval is the response of DELETE /web/agent-workspaces/{agent_id}: whether the
-// agent had a workspace, which is now gone with its tabs, favorites and profile folder.
+// agent had a workspace, which is now gone with its tabs and profile folder.
 type AgentWorkspaceRemoval struct {
 	Removed     bool   `json:"removed"`
 	WorkspaceID string `json:"workspace_id,omitempty"`

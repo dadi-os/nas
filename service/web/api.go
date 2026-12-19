@@ -85,8 +85,8 @@ func Register(mux *http.ServeMux, m *Manager,
 			fail(w, r, err)
 			return
 		}
-		favorites, err := s.DeleteWorkspace(r.PathValue("id"))
-		reply(w, r, http.StatusOK, DeleteResult{FavoritesRemoved: favorites}, err)
+		err := s.DeleteWorkspace(r.PathValue("id"))
+		reply(w, r, http.StatusOK, struct{}{}, err)
 	})
 	mux.HandleFunc("POST /web/workspaces/{id}/tabs", func(w http.ResponseWriter, r *http.Request) {
 		var req TabCreate

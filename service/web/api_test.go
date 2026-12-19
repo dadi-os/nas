@@ -87,36 +87,20 @@ func TestHandlersWalkTheContract(t *testing.T) {
 	if rec := a.call("PATCH", "/web/workspaces/"+created.Workspace.ID, `{"name":"Maths"}`, &ws); rec.Code != 200 || ws.Name != "Maths" {
 		t.Fatalf("patch workspace: %d %+v", rec.Code, ws)
 	}
-	var fav TabPatched
-	if rec := a.call("PATCH", "/web/tabs/"+patched.Tab.ID, `{"favorite":true,"favorite_after":null}`, &fav); rec.Code != 200 || !fav.Tab.Favorite || !fav.Tab.Pinned {
-		t.Fatalf("favorite: %d %s", rec.Code, rec.Body.String())
-	}
-	a.call("GET", "/web/tree", "", &tree)
-	if len(tree.Favorites) != 1 || tree.Favorites[0] != patched.Tab.ID {
-		t.Fatalf("favorites %v", tree.Favorites)
-	}
 	if rec := a.call("DELETE", "/web/tabs/"+patched.Tab.ID, "", nil); rec.Code != 204 {
 		t.Fatalf("DELETE tab: %d %s", rec.Code, rec.Body.String())
 	}
-	var res DeleteResult
-	if rec := a.call("DELETE", "/web/workspaces/"+created.Workspace.ID, "", &res); rec.Code != 200 || res.FavoritesRemoved != 0 {
+	if rec := a.call("DELETE", "/web/workspaces/"+created.Workspace.ID, "", nil); rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != "{}" {
 		t.Fatalf("DELETE workspace: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
-func TestHandlersReportFavoritesThatWentWithADelete(t *testing.T) {
+func TestHandlersCreateAWorkspaceWithIdentity(t *testing.T) {
 	a := newAPI(t)
 	var ws WorkspaceCreated
 	a.call("POST", "/web/workspaces", `{"name":"W","url":"https://a.example","icon":"flask","color":"teal"}`, &ws)
 	if ws.Workspace.Icon != "flask" || ws.Workspace.Color != "teal" {
 		t.Fatalf("%+v", ws.Workspace)
-	}
-	if rec := a.call("PATCH", "/web/tabs/"+ws.Tab.ID, `{"favorite":true}`, nil); rec.Code != 200 {
-		t.Fatalf("favorite: %d %s", rec.Code, rec.Body.String())
-	}
-	var res DeleteResult
-	if rec := a.call("DELETE", "/web/workspaces/"+ws.Workspace.ID, "", &res); rec.Code != 200 || res.FavoritesRemoved != 1 {
-		t.Fatalf("delete: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -146,8 +130,6 @@ func TestHandlerErrors(t *testing.T) {
 		{"GET", "/web/tabs/t-00000000", ``, 404, CodeNotFound},
 		{"PATCH", "/web/tabs/t-00000000", `{"pinned":true}`, 404, CodeNotFound},
 		{"PATCH", "/web/tabs/" + ws.Tab.ID, `{}`, 400, CodeInvalidRequest},
-		{"PATCH", "/web/tabs/" + ws.Tab.ID, `{"favorite":true,"pinned":false}`, 400, CodeInvalidRequest},
-		{"PATCH", "/web/tabs/" + ws.Tab.ID, `{"favorite_after":null}`, 400, CodeInvalidRequest},
 		{"POST", "/web/workspaces", `{"name":"x","color":"mauve"}`, 400, CodeInvalidRequest},
 		{"POST", "/web/workspaces", `{"name":"x","icon":"Not An Icon"}`, 400, CodeInvalidRequest},
 		{"PATCH", "/web/workspaces/" + ws.Workspace.ID, `{"icon":"abc def"}`, 400, CodeInvalidRequest},
@@ -193,7 +175,6 @@ func TestUserAPIRefusesAgentWorkspacesAndTheirTabs(t *testing.T) {
 		{"PATCH", "/web/workspaces/" + agentWS, `{"permissions":{"geolocation":"granted"}}`},
 		{"DELETE", "/web/workspaces/" + agentWS, ``},
 		{"POST", "/web/workspaces/" + agentWS + "/tabs", `{"url":"https://a.example"}`},
-		{"PATCH", "/web/tabs/" + agentTab.ID, `{"favorite":true}`},
 		{"PATCH", "/web/tabs/" + agentTab.ID, `{"pinned":true}`},
 		{"PATCH", "/web/tabs/" + agentTab.ID, `{"workspace_id":"` + user.Workspace.ID + `"}`},
 		{"PATCH", "/web/tabs/" + user.Tab.ID, `{"workspace_id":"` + agentWS + `"}`},

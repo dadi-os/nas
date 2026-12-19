@@ -123,10 +123,17 @@ func Open(o Options) (*Store, error) {
 		return nil, fmt.Errorf("create %s: %w", o.Dir, err)
 	}
 	path := filepath.Join(o.Dir, "tree.json")
-	tree, migrated, err := readTree(path)
+	tree, migrated, hadFavorites, err := readTree(path)
 	if err != nil {
 		slog.Error("web tree invalid", "code", LogTreeInvalid, "err", err)
 		return nil, err
+	}
+	if hadFavorites {
+		backup, err := backupTreeAs(path, favoritesBackupName)
+		if err != nil {
+			return nil, fmt.Errorf("back up %s before dropping its favorites: %w", path, err)
+		}
+		slog.Info("web tree kept for a rollback before its favorites are dropped", "code", LogTreeMigrated, "backup", backup)
 	}
 	if migrated != nil {
 		backup, err := backupLegacyTree(path, migrated.From)
@@ -134,10 +141,16 @@ func Open(o Options) (*Store, error) {
 			return nil, fmt.Errorf("back up %s before migrating it: %w", path, err)
 		}
 		slog.Info("web tree kept for a rollback", "code", LogTreeMigrated, "backup", backup)
+	}
+	if migrated != nil || hadFavorites {
 		if err := writeTree(path, tree); err != nil {
 			return nil, fmt.Errorf("write migrated %s: %w", path, err)
 		}
-		slog.Info("web tree migrated to flat workspaces", "code", LogTreeMigrated, "groups_dropped", migrated.Groups, "workspaces", len(tree.Workspaces))
+		groups := 0
+		if migrated != nil {
+			groups = migrated.Groups
+		}
+		slog.Info("web tree migrated", "code", LogTreeMigrated, "groups_dropped", groups, "favorites_dropped", hadFavorites, "workspaces", len(tree.Workspaces))
 	}
 	var agentTabs int
 	kept := tree.Tabs[:0]
@@ -163,9 +176,6 @@ func Open(o Options) (*Store, error) {
 		case WhereLocal:
 			tab.State, tab.Loading = TabFrozen, false
 		}
-	}
-	if tree.Favorites == nil {
-		tree.Favorites = []string{}
 	}
 	normalize(&tree)
 	applyLive(&tree)
@@ -250,7 +260,6 @@ func (t *Tree) tab(id string) *Tab {
 func (t Tree) clone() Tree {
 	c := Tree{Rev: t.Rev,
 		Workspaces: append([]Workspace{}, t.Workspaces...),
-		Favorites:  append([]string{}, t.Favorites...),
 		Tabs:       append([]Tab{}, t.Tabs...)}
 	return c
 }
@@ -349,7 +358,7 @@ func (s *Store) view(t Tree) Tree {
 }
 
 // isAgentTab reports whether an agent made the tab: it lives AgentTabLifetime and is never
-// frozen, pinned or favorited.
+// frozen or pinned.
 func isAgentTab(t Tab) bool { return strings.HasPrefix(t.CreatedBy, "agent:") }
 
 // expiryBase is the instant a tab's lifetime counts from: a local pointer from when a device last
@@ -507,14 +516,14 @@ type deletion struct {
 	tabs      []string
 }
 
-// DeleteWorkspace deletes the workspace, its tabs, favorites, cookies, sign-ins and profile
-// folder. It returns how many favorites went. See deleteWorkspace for the order.
-func (s *Store) DeleteWorkspace(id string) (int, error) {
-	favorites, err := s.deleteWorkspace(id)
+// DeleteWorkspace deletes the workspace, its tabs, cookies, sign-ins and profile folder. See
+// deleteWorkspace for the order.
+func (s *Store) DeleteWorkspace(id string) error {
+	err := s.deleteWorkspace(id)
 	if err == nil {
-		slog.Info("web workspace deleted", "code", LogWorkspaceDeleted, "workspace", id, "favorites", favorites)
+		slog.Info("web workspace deleted", "code", LogWorkspaceDeleted, "workspace", id)
 	}
-	return favorites, err
+	return err
 }
 
 // deleteWorkspace removes a workspace in this order, never holding the store's lock while a
@@ -523,30 +532,29 @@ func (s *Store) DeleteWorkspace(id string) (int, error) {
 // then is the profile folder removed. A failure before the commit leaves everything as it was; a
 // folder that cannot be removed after it is reported, logged web_profile_orphaned, and removed by
 // RemoveOrphanProfiles at the next start.
-func (s *Store) deleteWorkspace(workspace string) (int, error) {
+func (s *Store) deleteWorkspace(workspace string) error {
 	d, err := s.beginDelete(workspace)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer s.endDelete(d)
 	if s.stopper != nil {
 		if err := s.stopper(workspace, d.tabs); err != nil {
-			return 0, internal("stop browser of workspace %s: %v", workspace, err)
+			return internal("stop browser of workspace %s: %v", workspace, err)
 		}
 	}
 	s.mu.Lock()
-	var favorites int
 	err = s.commit(func(t *Tree) error {
 		if t.workspace(workspace) == nil {
 			return missing("workspace", workspace)
 		}
-		favorites = s.dropWorkspace(t, workspace)
+		s.dropWorkspace(t, workspace)
 		return nil
 	})
 	rev := s.tree.Rev
 	s.mu.Unlock()
 	if err != nil {
-		return 0, err
+		return err
 	}
 	var removeErr, blobErr error
 	if err := s.profiles.Remove(workspace); err != nil {
@@ -557,14 +565,14 @@ func (s *Store) deleteWorkspace(workspace string) (int, error) {
 		slog.Error("web sync blob left behind", "code", LogSyncOrphaned, "workspace", workspace, "err", err)
 		blobErr = err
 	}
-	s.sink.Publish(WebDeletedEvent{Type: EventWebDeleted, Kind: "workspace", ID: workspace, FavoritesRemoved: favorites, Rev: rev, At: s.now().UTC()})
+	s.sink.Publish(WebDeletedEvent{Type: EventWebDeleted, Kind: "workspace", ID: workspace, Rev: rev, At: s.now().UTC()})
 	if removeErr != nil {
-		return favorites, internal("deleted, but a profile folder could not be removed (%v); it is removed at the next start", removeErr)
+		return internal("deleted, but a profile folder could not be removed (%v); it is removed at the next start", removeErr)
 	}
 	if blobErr != nil {
-		return favorites, internal("deleted, but its sync blob could not be removed (%v); it is removed at the next start", blobErr)
+		return internal("deleted, but its sync blob could not be removed (%v); it is removed at the next start", blobErr)
 	}
-	return favorites, nil
+	return nil
 }
 
 func (s *Store) beginDelete(workspace string) (deletion, error) {
@@ -654,9 +662,8 @@ func (s *Store) RemoveOrphanProfiles() ([]string, error) {
 	return orphans, first
 }
 
-// dropWorkspace removes the workspace and its tabs from t and returns how many favorites went
-// with the tabs.
-func (s *Store) dropWorkspace(t *Tree, id string) int {
+// dropWorkspace removes the workspace and its tabs from t.
+func (s *Store) dropWorkspace(t *Tree, id string) {
 	workspaces := t.Workspaces[:0]
 	for _, w := range t.Workspaces {
 		if w.ID != id {
@@ -673,21 +680,6 @@ func (s *Store) dropWorkspace(t *Tree, id string) int {
 		}
 	}
 	t.Tabs = tabs
-	return t.dropStaleFavorites()
-}
-
-// dropStaleFavorites removes from Favorites the ids of tabs that no longer exist and returns how
-// many it removed.
-func (t *Tree) dropStaleFavorites() int {
-	kept := t.Favorites[:0]
-	for _, id := range t.Favorites {
-		if t.tab(id) != nil {
-			kept = append(kept, id)
-		}
-	}
-	removed := len(t.Favorites) - len(kept)
-	t.Favorites = kept
-	return removed
 }
 
 // CreateWorkspace allocates a profile folder and adds a user workspace last, with a first tab when
@@ -962,15 +954,11 @@ func (s *Store) Tab(id string) (TabDetail, error) {
 	return TabDetail{Tab: out, Prompts: []Prompt{}}, nil
 }
 
-// PatchTab pins, unpins, favorites, reorders or moves a tab. Moving to another workspace reopens
-// the tab there: a new id, signed out, frozen until opened; a favorite stays a favorite in the
-// same place of the list.
+// PatchTab pins, unpins, reorders or moves a tab. Moving to another workspace reopens the tab
+// there: a new id, signed out, frozen until opened.
 func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
-	if req.Pinned == nil && req.After == nil && req.WorkspaceID == nil && req.Favorite == nil && !req.FavoriteAfter.Set {
+	if req.Pinned == nil && req.After == nil && req.WorkspaceID == nil {
 		return TabPatched{}, invalid("nothing to change")
-	}
-	if req.Favorite != nil && *req.Favorite && req.Pinned != nil && !*req.Pinned {
-		return TabPatched{}, invalid("a favorite is pinned")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -985,14 +973,6 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 		pinned := tab.Pinned
 		if req.Pinned != nil {
 			pinned = *req.Pinned
-		}
-		favorite := tab.Favorite && pinned
-		if req.Favorite != nil {
-			favorite = *req.Favorite
-			pinned = pinned || favorite
-		}
-		if req.FavoriteAfter.Set && !favorite {
-			return invalid("favorite_after needs a favorite")
 		}
 		movedLocal := false
 		if req.WorkspaceID != nil && *req.WorkspaceID != tab.WorkspaceID {
@@ -1012,14 +992,9 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 		}
 		if req.WorkspaceID != nil && *req.WorkspaceID != tab.WorkspaceID {
 			reopenedID := newID("t", t.hasID)
-			reopened := Tab{ID: reopenedID, WorkspaceID: *req.WorkspaceID, Pinned: pinned, Favorite: favorite, Where: WhereBox,
+			reopened := Tab{ID: reopenedID, WorkspaceID: *req.WorkspaceID, Pinned: pinned, Where: WhereBox,
 				State: TabFrozen, URL: tab.URL, Title: tab.Title, FaviconURL: movedFavicon(tab.FaviconURL, reopenedID), CreatedBy: tab.CreatedBy,
 				CreatedAt: now, LastUsedAt: now}
-			if tab.Favorite {
-				if err := t.replaceFavorite(id, reopened.ID, favorite); err != nil {
-					return err
-				}
-			}
 			kept := t.Tabs[:0]
 			for _, other := range t.Tabs {
 				if other.ID != id {
@@ -1031,16 +1006,11 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 			if err := placeTab(t, added, req.After); err != nil {
 				return err
 			}
-			if favorite && !tab.Favorite {
-				if err := t.placeFavorite(added.ID, req.FavoriteAfter); err != nil {
-					return err
-				}
-			}
 			out = TabPatched{Tab: *added, Reopened: true, PreviousID: id}
 			moved = true
 			return nil
 		}
-		if pinned == tab.Pinned && favorite == tab.Favorite && req.After == nil && !req.FavoriteAfter.Set && !movedLocal {
+		if pinned == tab.Pinned && req.After == nil && !movedLocal {
 			out = TabPatched{Tab: *tab}
 			return errNoChange
 		}
@@ -1063,15 +1033,6 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 				return err
 			}
 		}
-		switch {
-		case favorite && (!tab.Favorite || req.FavoriteAfter.Set):
-			if err := t.placeFavorite(id, req.FavoriteAfter); err != nil {
-				return err
-			}
-		case !favorite && tab.Favorite:
-			t.removeFavorite(id)
-		}
-		tab.Favorite = favorite
 		out = TabPatched{Tab: *tab}
 		return nil
 	})
@@ -1089,49 +1050,9 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 	return out, nil
 }
 
-// placeFavorite lists the tab in Favorites at after: absent last, null first, else after the
-// named favorite.
-func (t *Tree) placeFavorite(id string, after NullableString) error {
-	t.removeFavorite(id)
-	index := len(t.Favorites)
-	if after.Set {
-		index = 0
-		if after.Value != nil {
-			i := slices.Index(t.Favorites, *after.Value)
-			if i < 0 {
-				return invalid("favorite_after %s is not a favorite", *after.Value)
-			}
-			index = i + 1
-		}
-	}
-	t.Favorites = slices.Insert(t.Favorites, index, id)
-	return nil
-}
-
-func (t *Tree) removeFavorite(id string) {
-	if i := slices.Index(t.Favorites, id); i >= 0 {
-		t.Favorites = slices.Delete(t.Favorites, i, i+1)
-	}
-}
-
-// replaceFavorite puts to where from is in the list, or drops from when keep is false.
-func (t *Tree) replaceFavorite(from, to string, keep bool) error {
-	i := slices.Index(t.Favorites, from)
-	if i < 0 {
-		return internal("favorite %s is not in the list", from)
-	}
-	if keep {
-		t.Favorites[i] = to
-	} else {
-		t.Favorites = slices.Delete(t.Favorites, i, i+1)
-	}
-	return nil
-}
-
 var errNoChange = errors.New("no change")
 
-// DeleteTab closes a tab, removing it from the favorites if it was one. Its workspace stays,
-// empty or not.
+// DeleteTab closes a tab. Its workspace stays, empty or not.
 func (s *Store) DeleteTab(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1146,7 +1067,6 @@ func (s *Store) DeleteTab(id string) error {
 			}
 		}
 		t.Tabs = kept
-		t.removeFavorite(id)
 		return nil
 	})
 	if err == nil {
@@ -1465,7 +1385,7 @@ func (s *Store) AgentWorkspaces() []AgentWorkspaceRef {
 	return out
 }
 
-// RemoveAgentWorkspace deletes the workspace of agent with its tabs, favorites, cookies, sign-ins
+// RemoveAgentWorkspace deletes the workspace of agent with its tabs, cookies, sign-ins
 // and profile folder, the way DeleteWorkspace does without the user API's guard. A missing
 // workspace is not an error.
 func (s *Store) RemoveAgentWorkspace(agent string) (AgentWorkspaceRemoval, error) {
@@ -1473,7 +1393,7 @@ func (s *Store) RemoveAgentWorkspace(agent string) (AgentWorkspaceRemoval, error
 	if !ok {
 		return AgentWorkspaceRemoval{}, nil
 	}
-	if _, err := s.deleteWorkspace(id); err != nil {
+	if err := s.deleteWorkspace(id); err != nil {
 		var e Error
 		if errors.As(err, &e) && e.Status == 404 {
 			return AgentWorkspaceRemoval{}, nil
@@ -1585,13 +1505,12 @@ func (s *Store) AdoptAgentOwners(agentToWorkspace map[string]string) (adopted, a
 	return adopted, already, missing, err
 }
 
-// unpinWorkspace clears Pinned and Favorite on the tabs of a workspace that became an agent's, and
-// drops them from Favorites: agent tabs are never pinned, so they can expire.
+// unpinWorkspace clears Pinned on the tabs of a workspace that became an agent's: agent tabs are
+// never pinned, so they can expire.
 func (t *Tree) unpinWorkspace(id string) {
 	for i := range t.Tabs {
-		if tab := &t.Tabs[i]; tab.WorkspaceID == id && (tab.Pinned || tab.Favorite) {
-			tab.Pinned, tab.Favorite = false, false
-			t.removeFavorite(tab.ID)
+		if tab := &t.Tabs[i]; tab.WorkspaceID == id && tab.Pinned {
+			tab.Pinned = false
 		}
 	}
 }

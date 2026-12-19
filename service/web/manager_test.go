@@ -660,7 +660,7 @@ func TestDeleteWorkspaceStopsTheProcessBeforeRemovingTheFolder(t *testing.T) {
 	g.order.mu.Lock()
 	g.order.events = nil
 	g.order.mu.Unlock()
-	if _, err := g.store.DeleteWorkspace(ws.ID); err != nil {
+	if err := g.store.DeleteWorkspace(ws.ID); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(g.order.list(), ","); got != "stop "+ws.ID+",remove "+ws.ID {
@@ -679,7 +679,7 @@ func TestFailedStopKeepsTheWorkspaceAndItsFolder(t *testing.T) {
 	ws := g.workspace(t, "W")
 	g.tab(t, ws.ID, "https://a.example/")
 	g.procs.stopErr[ws.ID] = errors.New("will not die")
-	if _, err := g.store.DeleteWorkspace(ws.ID); err == nil {
+	if err := g.store.DeleteWorkspace(ws.ID); err == nil {
 		t.Fatal("a process that cannot be stopped stops the delete")
 	}
 	if _, ok := g.store.Workspace(ws.ID); !ok {

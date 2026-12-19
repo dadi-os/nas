@@ -110,12 +110,12 @@ func TestAgentWorkspacesNeverGetLocalTabs(t *testing.T) {
 		t.Fatal("the store moved a local tab into an agent workspace")
 	}
 	if err := validateTree(Tree{Workspaces: []Workspace{{ID: "w-00000001", Name: "A", Owner: &Owner{Kind: OwnerAgent, AgentID: "x"}}},
-		Favorites: []string{}, Tabs: []Tab{{ID: "t-00000001", WorkspaceID: "w-00000001", State: TabFrozen, Where: WhereLocal, CreatedBy: "user", LastOpenedAt: &time.Time{}}}}); err == nil {
+		Tabs: []Tab{{ID: "t-00000001", WorkspaceID: "w-00000001", State: TabFrozen, Where: WhereLocal, CreatedBy: "user", LastOpenedAt: &time.Time{}}}}); err == nil {
 		t.Fatal("a tree with a local tab in an agent workspace validated")
 	}
 }
 
-func TestLocalTabPatchReorderMoveAndFavorite(t *testing.T) {
+func TestLocalTabPatchReorderAndMove(t *testing.T) {
 	a := newAPI(t)
 	home, other := a.workspace("Home"), a.workspace("Other")
 	t1 := a.localTab(home, `{"url":"https://a.example/","where":"local"}`)
@@ -125,12 +125,12 @@ func TestLocalTabPatchReorderMoveAndFavorite(t *testing.T) {
 		t.Fatalf("reorder: %d %+v", rec.Code, patched)
 	}
 	patched = TabPatched{}
-	if rec := a.call("PATCH", "/web/tabs/"+t1.ID, `{"favorite":true}`, &patched); rec.Code != 200 || !patched.Tab.Favorite || !patched.Tab.Pinned || patched.Tab.ExpiresAt != nil {
-		t.Fatalf("favorite: %d %+v", rec.Code, patched)
+	if rec := a.call("PATCH", "/web/tabs/"+t1.ID, `{"pinned":true}`, &patched); rec.Code != 200 || !patched.Tab.Pinned || patched.Tab.ExpiresAt != nil {
+		t.Fatalf("pin: %d %+v", rec.Code, patched)
 	}
-	// Moving keeps the id, the flags and the place in the favorites; nothing reopens.
+	// Moving keeps the id and the flags; nothing reopens.
 	if rec := a.call("PATCH", "/web/tabs/"+t1.ID, `{"workspace_id":"`+other+`"}`, &patched); rec.Code != 200 || patched.Reopened || patched.PreviousID != "" ||
-		patched.Tab.ID != t1.ID || patched.Tab.WorkspaceID != other || !patched.Tab.Favorite || patched.Tab.Where != WhereLocal {
+		patched.Tab.ID != t1.ID || patched.Tab.WorkspaceID != other || !patched.Tab.Pinned || patched.Tab.Where != WhereLocal {
 		t.Fatalf("move: %d %+v", rec.Code, patched)
 	}
 	if rec := a.call("PATCH", "/web/tabs/"+t2.ID, `{"workspace_id":"`+other+`","pinned":true}`, &patched); rec.Code != 200 || patched.Tab.ID != t2.ID || !patched.Tab.Pinned || patched.Tab.Order != 1 {
@@ -138,9 +138,6 @@ func TestLocalTabPatchReorderMoveAndFavorite(t *testing.T) {
 	}
 	var tree Tree
 	a.call("GET", "/web/tree", "", &tree)
-	if len(tree.Favorites) != 1 || tree.Favorites[0] != t1.ID {
-		t.Fatalf("favorites %v", tree.Favorites)
-	}
 	if err := validateTree(tree); err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +148,7 @@ func TestLocalTabPatchReorderMoveAndFavorite(t *testing.T) {
 		t.Fatalf("delete: %d", rec.Code)
 	}
 	a.call("GET", "/web/tree", "", &tree)
-	if len(tree.Favorites) != 0 || len(tree.Tabs) != 1 {
+	if len(tree.Tabs) != 1 {
 		t.Fatalf("%+v", tree)
 	}
 }
@@ -202,8 +199,6 @@ func TestLocalExpiryIsMeasuredFromLastOpened(t *testing.T) {
 	ws := a.workspace("Home")
 	plain := a.localTab(ws, `{"url":"https://a.example/","where":"local"}`)
 	pinned := a.localTab(ws, `{"url":"https://b.example/","where":"local","pinned":true}`)
-	fav := a.localTab(ws, `{"url":"https://c.example/","where":"local"}`)
-	a.call("PATCH", "/web/tabs/"+fav.ID, `{"favorite":true}`, nil)
 	reopened := a.localTab(ws, `{"url":"https://d.example/","where":"local"}`)
 	clock := a.h.clock
 
@@ -227,7 +222,7 @@ func TestLocalExpiryIsMeasuredFromLastOpened(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.expectError("GET", "/web/tabs/"+plain.ID, "", 404, CodeNotFound)
-	for name, id := range map[string]string{"reopened": reopened.ID, "pinned": pinned.ID, "favorite": fav.ID} {
+	for name, id := range map[string]string{"reopened": reopened.ID, "pinned": pinned.ID} {
 		if rec := a.call("GET", "/web/tabs/"+id, "", nil); rec.Code != 200 {
 			t.Fatalf("%s tab expired: %d", name, rec.Code)
 		}
@@ -237,10 +232,8 @@ func TestLocalExpiryIsMeasuredFromLastOpened(t *testing.T) {
 	a.expectError("GET", "/web/tabs/"+reopened.ID, "", 404, CodeNotFound)
 	clock.advance(1000 * time.Hour)
 	_ = a.h.Sweep(context.Background())
-	for _, id := range []string{pinned.ID, fav.ID} {
-		if rec := a.call("GET", "/web/tabs/"+id, "", nil); rec.Code != 200 {
-			t.Fatalf("pinned or favorite tab %s expired", id)
-		}
+	if rec := a.call("GET", "/web/tabs/"+pinned.ID, "", nil); rec.Code != 200 {
+		t.Fatalf("pinned tab %s expired", pinned.ID)
 	}
 	// Unpinning starts the 36 hours afresh.
 	var patched TabPatched
@@ -293,8 +286,8 @@ func TestLocalFaviconUpload(t *testing.T) {
 
 func TestMigrationKeepsAnExistingTreeAndLocalTabsSurviveARestart(t *testing.T) {
 	dir := t.TempDir()
-	old := `{"schema":3,"rev":7,"workspaces":[{"id":"w-00000001","name":"Home","order":0,"created_at":"2026-12-16T12:00:00Z"}],"favorites":[],` +
-		`"tabs":[{"id":"t-00000001","workspace_id":"w-00000001","order":0,"pinned":false,"favorite":false,"where":"box","state":"live","loading":true,"url":"https://a.example/","title":"A","snapshot_version":0,"can_back":false,"can_forward":false,"created_by":"user","created_at":"2026-12-16T12:00:00Z","last_used_at":"2026-12-16T12:00:00Z"}]}`
+	old := `{"schema":3,"rev":7,"workspaces":[{"id":"w-00000001","name":"Home","order":0,"created_at":"2026-12-16T12:00:00Z"}],` +
+		`"tabs":[{"id":"t-00000001","workspace_id":"w-00000001","order":0,"pinned":false,"where":"box","state":"live","loading":true,"url":"https://a.example/","title":"A","snapshot_version":0,"can_back":false,"can_forward":false,"created_by":"user","created_at":"2026-12-16T12:00:00Z","last_used_at":"2026-12-16T12:00:00Z"}]}`
 	if err := os.WriteFile(filepath.Join(dir, "tree.json"), []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -512,8 +505,7 @@ func TestWorkspaceDeletionRemovesPointersAndSyncBlob(t *testing.T) {
 	ws := a.workspace("Home")
 	keep := a.workspace("Keep")
 	a.localTab(ws, `{"url":"https://a.example/","where":"local"}`)
-	fav := a.localTab(ws, `{"url":"https://b.example/","where":"local"}`)
-	a.call("PATCH", "/web/tabs/"+fav.ID, `{"favorite":true}`, nil)
+	a.localTab(ws, `{"url":"https://b.example/","where":"local"}`)
 	other := a.localTab(keep, `{"url":"https://c.example/","where":"local"}`)
 	hdr := map[string]string{"Content-Type": "application/octet-stream", "If-None-Match": "*"}
 	if err := os.MkdirAll(filepath.Join(a.h.dir, "sync"), 0o700); err != nil {
@@ -524,13 +516,12 @@ func TestWorkspaceDeletionRemovesPointersAndSyncBlob(t *testing.T) {
 	}
 	syncReq(a, "PUT", ws, hdr, []byte("a"))
 	syncReq(a, "PUT", keep, hdr, []byte("b"))
-	var res DeleteResult
-	if rec := a.call("DELETE", "/web/workspaces/"+ws, "", &res); rec.Code != 200 || res.FavoritesRemoved != 1 {
+	if rec := a.call("DELETE", "/web/workspaces/"+ws, "", nil); rec.Code != 200 {
 		t.Fatalf("delete: %d %s", rec.Code, rec.Body.String())
 	}
 	var tree Tree
 	a.call("GET", "/web/tree", "", &tree)
-	if len(tree.Tabs) != 1 || tree.Tabs[0].ID != other.ID || len(tree.Favorites) != 0 {
+	if len(tree.Tabs) != 1 || tree.Tabs[0].ID != other.ID {
 		t.Fatalf("%+v", tree)
 	}
 	if _, err := os.Stat(filepath.Join(a.h.dir, "sync", ws+".blob")); !os.IsNotExist(err) {

@@ -283,7 +283,7 @@ func TestDeleteWorkspaceRemovesTabsAndProfile(t *testing.T) {
 	if err := os.WriteFile(cookies, []byte("secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.DeleteWorkspace(ws.ID); err != nil {
+	if err := h.DeleteWorkspace(ws.ID); err != nil {
 		t.Fatal(err)
 	}
 	if h.profileExists(ws.ID) || !h.profileExists(other.ID) {
@@ -293,7 +293,7 @@ func TestDeleteWorkspaceRemovesTabsAndProfile(t *testing.T) {
 	if len(tree.Workspaces) != 1 || len(tree.Tabs) != 1 || tree.Tabs[0].WorkspaceID != other.ID {
 		t.Fatalf("tree %+v", tree)
 	}
-	wantCode(t, deleteErr(h.DeleteWorkspace(ws.ID)), 404, CodeNotFound)
+	wantCode(t, h.DeleteWorkspace(ws.ID), 404, CodeNotFound)
 }
 
 func TestDeleteCommitsBeforeRemovingFoldersAndAFolderLeftBehindIsSweptAtStart(t *testing.T) {
@@ -307,7 +307,7 @@ func TestDeleteCommitsBeforeRemovingFoldersAndAFolderLeftBehindIsSweptAtStart(t 
 	}
 	b, _ := s.CreateWorkspace(WorkspaceCreate{Name: "b", URL: "https://b.example"})
 	profiles.failIDs[b.Workspace.ID] = true
-	_, err = s.DeleteWorkspace(b.Workspace.ID)
+	err = s.DeleteWorkspace(b.Workspace.ID)
 	wantCode(t, err, 500, CodeInternal)
 	tree := s.Tree()
 	if len(tree.Workspaces) != 0 || len(tree.Tabs) != 0 {
@@ -360,7 +360,7 @@ func TestDeleteDoesNotHoldTheStoreLockWhileAProcessIsStopped(t *testing.T) {
 		return nil
 	})
 	done := make(chan error, 1)
-	go func() { _, err := h.DeleteWorkspace(ws.ID); done <- err }()
+	go func() { done <- h.DeleteWorkspace(ws.ID) }()
 	<-entered
 	treeRead := make(chan struct{})
 	go func() { h.Tree(); close(treeRead) }()
@@ -514,7 +514,7 @@ func TestDebouncedStateWriteReachesDisk(t *testing.T) {
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		tree, _, err := readTree(filepath.Join(dir, "tree.json"))
+		tree, _, _, err := readTree(filepath.Join(dir, "tree.json"))
 		if err == nil && tree.Tabs[0].Title == "later" {
 			return
 		}
@@ -637,8 +637,6 @@ func TestUpdateTabValidates(t *testing.T) {
 	wantCode(t, h.UpdateTab("t-00000000", TabUpdate{State: &bad}), 400, CodeInvalidRequest)
 	wantCode(t, h.UpdateTab("t-00000000", TabUpdate{}), 404, CodeNotFound)
 }
-
-func deleteErr(_ int, err error) error { return err }
 
 func TestLegacyTreeWithGroupsIsFlattenedOnce(t *testing.T) {
 	dir := t.TempDir()

@@ -58,7 +58,7 @@ func TestFixturesRoundTrip(t *testing.T) {
 		{"workspace_created.json", &WorkspaceCreated{}},
 		{"event_web_changed.json", &WebChangedEvent{}},
 		{"event_web_deleted.json", &WebDeletedEvent{}},
-		{"workspace_deleted.json", &DeleteResult{}},
+		{"workspace_deleted.json", &struct{}{}},
 		{"agent_workspaces.json", &AgentWorkspaceList{}},
 		{"agent_workspace_removed.json", &AgentWorkspaceRemoval{}},
 		{"workspace_create_identity.json", &WorkspaceCreate{}},
@@ -235,18 +235,6 @@ func TestWorkspacePatchPermissionsFixtureDecodes(t *testing.T) {
 	}
 }
 
-func TestTabPatchFavoriteFixturesDecode(t *testing.T) {
-	var after, first TabPatch
-	strictDecode(t, fixture(t, "tab_patch_favorite.json"), &after)
-	strictDecode(t, fixture(t, "tab_patch_favorite_first.json"), &first)
-	if after.Favorite == nil || !*after.Favorite || !after.FavoriteAfter.Set || after.FavoriteAfter.Value == nil || *after.FavoriteAfter.Value != "t-a0000001" {
-		t.Fatalf("%+v", after)
-	}
-	if first.Favorite == nil || !first.FavoriteAfter.Set || first.FavoriteAfter.Value != nil {
-		t.Fatalf("%+v", first)
-	}
-}
-
 func TestWorkspacePatchIdentityFixtureDecodes(t *testing.T) {
 	var p WorkspacePatch
 	strictDecode(t, fixture(t, "workspace_patch_identity.json"), &p)
@@ -255,15 +243,12 @@ func TestWorkspacePatchIdentityFixtureDecodes(t *testing.T) {
 	}
 }
 
-func TestTreeFixtureFavoritesAndIdentity(t *testing.T) {
+func TestTreeFixtureTabsAndIdentity(t *testing.T) {
 	var tree Tree
 	strictDecode(t, fixture(t, "tree.json"), &tree)
-	if len(tree.Favorites) != 1 {
-		t.Fatalf("favorites %v", tree.Favorites)
-	}
 	for _, tab := range tree.Tabs {
-		if tab.Favorite != (tab.ID == tree.Favorites[0]) || (tab.Favorite && !tab.Pinned) || tab.Where != WhereBox {
-			t.Errorf("tab %s favorite=%v pinned=%v where=%q", tab.ID, tab.Favorite, tab.Pinned, tab.Where)
+		if tab.Where != WhereBox {
+			t.Errorf("tab %s where=%q", tab.ID, tab.Where)
 		}
 	}
 	if err := validateTree(tree); err != nil {

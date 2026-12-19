@@ -176,7 +176,7 @@ func TestRealChromium(t *testing.T) {
 		t.Fatalf("wake after crash: %v", err)
 	}
 
-	if _, err := store.DeleteWorkspace(ws); err != nil {
+	if err := store.DeleteWorkspace(ws); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(findPIDs("--user-data-dir=" + profiles + "/")); n != 0 {

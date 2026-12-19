@@ -20,7 +20,7 @@ const (
 	// CodeFaviconNotFound is 404: the tab has no favicon on the box.
 	CodeFaviconNotFound = "favicon_not_found"
 	// CodeSystemOwned is 403: the user API may not create, change or delete an agent's workspace,
-	// or favorite, pin, reorder or move a tab in one.
+	// or pin, reorder or move a tab in one.
 	CodeSystemOwned = "workspace_system_owned"
 	// CodeTabNotOnBox is 409: the route needs a page on the box (stream, input, navigate, snapshot,
 	// freeze, wake, close, prompts, rtc) and the tab is a local pointer.

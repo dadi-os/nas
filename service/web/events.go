@@ -26,16 +26,14 @@ type WebChangedEvent struct {
 	At   time.Time `json:"at"`
 }
 
-// WebDeletedEvent says a workspace was deleted and how many favorites went with it, so every
-// client can tell its user. It accompanies the web_changed event of the same commit. Kind is
+// WebDeletedEvent says a workspace was deleted, so every client can tell its user. It accompanies the web_changed event of the same commit. Kind is
 // always workspace.
 type WebDeletedEvent struct {
-	Type             string    `json:"type"`
-	Kind             string    `json:"kind"`
-	ID               string    `json:"id"`
-	FavoritesRemoved int       `json:"favorites_removed"`
-	Rev              int64     `json:"rev"`
-	At               time.Time `json:"at"`
+	Type string    `json:"type"`
+	Kind string    `json:"kind"`
+	ID   string    `json:"id"`
+	Rev  int64     `json:"rev"`
+	At   time.Time `json:"at"`
 }
 
 // TabStateEvent carries every volatile field of a tab; a client replaces them on the tab it
