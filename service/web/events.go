@@ -46,6 +46,7 @@ type TabStateEvent struct {
 	Rev             int64      `json:"rev"`
 	State           TabState   `json:"state"`
 	URL             string     `json:"url"`
+	PinnedURL       string     `json:"pinned_url,omitempty"`
 	Domain          string     `json:"domain,omitempty"`
 	Title           string     `json:"title"`
 	Loading         bool       `json:"loading"`

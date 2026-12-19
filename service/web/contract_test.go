@@ -84,6 +84,8 @@ func TestFixturesRoundTrip(t *testing.T) {
 		{"tab_local.json", &TabDetail{}},
 		{"tab_create_local.json", &TabCreate{}},
 		{"tab_local_patch.json", &LocalPatch{}},
+		{"tab_patch_pinned_url.json", &TabPatch{}},
+		{"tab_patch_pin_with_url.json", &TabPatch{}},
 		{"workspace_create_local.json", &WorkspaceCreate{}},
 		{"sync_version.json", &SyncVersion{}},
 		{"event_workspace_sync_changed.json", &WorkspaceSyncChangedEvent{}},

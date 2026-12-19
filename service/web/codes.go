@@ -3,6 +3,10 @@ package web
 // Domain error codes, reported as {error: {type, message}}. The shared codes invalid_request,
 // not_found, conflict, busy and internal_error are used as in the rest of Nas.
 const (
+	// CodeTabNotPinned is 409: pinned_url was set on a tab that is not pinned.
+	CodeTabNotPinned = "tab_not_pinned"
+	// CodeInvalidURL is 400: pinned_url is not an http or https address, or is too long.
+	CodeInvalidURL = "invalid_url"
 	// CodeFrozen is 409: input or a stream for a frozen tab; the client wakes it first.
 	CodeFrozen = "frozen"
 	// CodePromptClosed is 409: the prompt was already answered or closed.

@@ -54,6 +54,7 @@
    "workspace_id": "w-11111111",
    "order": 0,
    "pinned": true,
+   "pinned_url": "https://school.example/courses/201",
    "where": "box",
    "state": "live",
    "loading": false,

@@ -101,6 +101,12 @@ type Tab struct {
 	// Order is the zero-based position among the tabs of the same workspace and pinned flag.
 	Order  int  `json:"order"`
 	Pinned bool `json:"pinned"`
+	// PinnedURL is the bookmark address of a pinned tab, meaningful only while Pinned: where the
+	// tab goes back to and what a device loads when it lights the pointer again. URL stays the
+	// page the tab is on now; a device report changes URL, never PinnedURL. Set when the tab
+	// becomes pinned (to its URL, or the one given), changed only by PATCH pinned_url, cleared on
+	// unpin; omitted when empty.
+	PinnedURL string `json:"pinned_url,omitempty"`
 	// Where is WhereBox or WhereLocal.
 	Where string   `json:"where"`
 	State TabState `json:"state"`
@@ -263,12 +269,15 @@ type SyncVersion struct {
 // TabPatch is the body of PATCH /web/tabs/{id}. Pinned and After change the tab in place. A
 // WorkspaceID other than the tab's own moves it: the tab is reopened in the destination
 // profile under a new id. Pinning places a tab last among the pinned; unpinning places it first
-// among the unpinned and starts its 36 hours afresh. A body naming any other field, `favorite`
+// among the unpinned and starts its 36 hours afresh. PinnedURL changes only the bookmark address
+// of a pinned tab (tab_not_pinned otherwise, invalid_url when it is not an http(s) address);
+// together with Pinned true it is the address the new pin keeps. A body naming any other field, `favorite`
 // included, is refused as invalid_request.
 type TabPatch struct {
 	Pinned      *bool   `json:"pinned,omitempty"`
 	After       *string `json:"after,omitempty"`
 	WorkspaceID *string `json:"workspace_id,omitempty"`
+	PinnedURL   *string `json:"pinned_url,omitempty"`
 }
 
 // TabPatched is the response of PATCH /web/tabs/{id}. Reopened is true when the tab moved to

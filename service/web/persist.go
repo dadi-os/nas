@@ -409,6 +409,9 @@ func validateTree(t Tree) error {
 		default:
 			return fmt.Errorf("tab %s has where %q", tab.ID, tab.Where)
 		}
+		if tab.PinnedURL != "" && !tab.Pinned {
+			return fmt.Errorf("tab %s has a pinned_url but is not pinned", tab.ID)
+		}
 		if tab.CreatedBy == "" {
 			return fmt.Errorf("tab %s has no created_by", tab.ID)
 		}

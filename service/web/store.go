@@ -177,6 +177,13 @@ func Open(o Options) (*Store, error) {
 			tab.State, tab.Loading = TabFrozen, false
 		}
 	}
+	for i := range tree.Tabs {
+		// A tab pinned before pinned_url existed has its address as its bookmark; the next write
+		// stores it. No schema change: the file is not rewritten for this.
+		if tab := &tree.Tabs[i]; tab.Pinned && tab.PinnedURL == "" {
+			tab.PinnedURL = tab.URL
+		}
+	}
 	normalize(&tree)
 	applyLive(&tree)
 	var grouped []string
@@ -767,7 +774,25 @@ func localInAgentWorkspace(what string) error {
 // newTab builds a tab, last in its pinned partition of workspace.
 func (s *Store) newTab(t *Tree, workspace, rawURL string, pinned bool, now time.Time) Tab {
 	return Tab{ID: newID("t", t.hasID), WorkspaceID: workspace, Order: len(t.siblingTabs(workspace, pinned, "")),
-		Pinned: pinned, Where: WhereBox, State: TabFrozen, URL: rawURL, CreatedBy: "user", CreatedAt: now, LastUsedAt: now}
+		Pinned: pinned, PinnedURL: pinnedURLOf(pinned, rawURL), Where: WhereBox, State: TabFrozen, URL: rawURL, CreatedBy: "user", CreatedAt: now, LastUsedAt: now}
+}
+
+// pinnedURLOf is the bookmark a tab gets: its address while pinned, none otherwise.
+func pinnedURLOf(pinned bool, url string) string {
+	if pinned {
+		return url
+	}
+	return ""
+}
+
+// cleanPinnedURL accepts the bookmark address of a pinned tab: an http or https address within the
+// URL length cap (about:blank is no bookmark).
+func cleanPinnedURL(raw string) (string, error) {
+	clean, err := cleanURL(raw)
+	if err != nil || clean == "about:blank" {
+		return "", Error{400, CodeInvalidURL, "pinned_url must be an http or https address of at most " + fmt.Sprint(maxURLBytes) + " bytes"}
+	}
+	return clean, nil
 }
 
 // UpdateWorkspace renames or reorders a workspace, or changes its look or permission policy.
@@ -957,8 +982,15 @@ func (s *Store) Tab(id string) (TabDetail, error) {
 // PatchTab pins, unpins, reorders or moves a tab. Moving to another workspace reopens the tab
 // there: a new id, signed out, frozen until opened.
 func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
-	if req.Pinned == nil && req.After == nil && req.WorkspaceID == nil {
+	if req.Pinned == nil && req.After == nil && req.WorkspaceID == nil && req.PinnedURL == nil {
 		return TabPatched{}, invalid("nothing to change")
+	}
+	if req.PinnedURL != nil {
+		clean, err := cleanPinnedURL(*req.PinnedURL)
+		if err != nil {
+			return TabPatched{}, err
+		}
+		req.PinnedURL = &clean
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -973,6 +1005,19 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 		pinned := tab.Pinned
 		if req.Pinned != nil {
 			pinned = *req.Pinned
+		}
+		if req.PinnedURL != nil && !pinned {
+			return Error{409, CodeTabNotPinned, "tab " + id + " is not pinned; pin it first"}
+		}
+		bookmark := tab.PinnedURL
+		switch {
+		case !pinned:
+			bookmark = ""
+		case !tab.Pinned:
+			bookmark = tab.URL
+		}
+		if req.PinnedURL != nil {
+			bookmark = *req.PinnedURL
 		}
 		movedLocal := false
 		if req.WorkspaceID != nil && *req.WorkspaceID != tab.WorkspaceID {
@@ -992,7 +1037,7 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 		}
 		if req.WorkspaceID != nil && *req.WorkspaceID != tab.WorkspaceID {
 			reopenedID := newID("t", t.hasID)
-			reopened := Tab{ID: reopenedID, WorkspaceID: *req.WorkspaceID, Pinned: pinned, Where: WhereBox,
+			reopened := Tab{ID: reopenedID, WorkspaceID: *req.WorkspaceID, Pinned: pinned, PinnedURL: bookmark, Where: WhereBox,
 				State: TabFrozen, URL: tab.URL, Title: tab.Title, FaviconURL: movedFavicon(tab.FaviconURL, reopenedID), CreatedBy: tab.CreatedBy,
 				CreatedAt: now, LastUsedAt: now}
 			kept := t.Tabs[:0]
@@ -1010,10 +1055,11 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 			moved = true
 			return nil
 		}
-		if pinned == tab.Pinned && req.After == nil && !movedLocal {
+		if pinned == tab.Pinned && bookmark == tab.PinnedURL && req.After == nil && !movedLocal {
 			out = TabPatched{Tab: *tab}
 			return errNoChange
 		}
+		tab.PinnedURL = bookmark
 		if pinned != tab.Pinned || req.After != nil || movedLocal {
 			after := req.After
 			if pinned != tab.Pinned {
@@ -1219,7 +1265,7 @@ func (s *Store) applyUpdate(tab *Tab, u TabUpdate) {
 func (s *Store) sendState(tab Tab) {
 	t := exposeTab(tab)
 	s.throttle.send(TabStateEvent{Type: EventTabState, Tab: t.ID, Rev: s.tree.Rev, State: t.State, URL: t.URL, Domain: t.Domain,
-		Title: t.Title, Loading: t.Loading, CanBack: t.CanBack, CanForward: t.CanForward, FaviconURL: t.FaviconURL,
+		Title: t.Title, PinnedURL: t.PinnedURL, Loading: t.Loading, CanBack: t.CanBack, CanForward: t.CanForward, FaviconURL: t.FaviconURL,
 		SnapshotVersion: t.SnapshotVersion, CrashReason: t.CrashReason, LastUsedAt: t.LastUsedAt, ExpiresAt: t.ExpiresAt, Driving: t.Driving,
 		LastOpenedAt: t.LastOpenedAt, Scroll: t.Scroll, HistoryLen: len(t.History), HistoryIndex: t.HistoryIndex})
 }
@@ -1510,7 +1556,7 @@ func (s *Store) AdoptAgentOwners(agentToWorkspace map[string]string) (adopted, a
 func (t *Tree) unpinWorkspace(id string) {
 	for i := range t.Tabs {
 		if tab := &t.Tabs[i]; tab.WorkspaceID == id && tab.Pinned {
-			tab.Pinned = false
+			tab.Pinned, tab.PinnedURL = false, ""
 		}
 	}
 }
