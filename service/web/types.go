@@ -232,6 +232,9 @@ type PromptAnswer struct {
 // Where is WhereBox when absent. A local tab is only a record: nothing opens on the box. Title,
 // Scroll, History and HistoryIndex may seed it (an import does); they are invalid on a box tab.
 type TabCreate struct {
+	// ID is an id the caller made for the tab: "t-" and 8 lowercase hex digits. The same id again for the same workspace returns the tab
+	// that exists (200), so a retried create makes one tab; in another workspace it is 409 tab_id_conflict. Left out, the box mints one.
+	ID           string         `json:"id,omitempty"`
 	URL          string         `json:"url"`
 	Pinned       bool           `json:"pinned,omitempty"`
 	After        *string        `json:"after,omitempty"`

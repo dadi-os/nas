@@ -467,11 +467,18 @@ func (m *Manager) CreateTab(ctx context.Context, workspace string, req TabCreate
 
 // CreateTabBy is CreateTab for a tab made by createdBy: user or agent:<id>.
 func (m *Manager) CreateTabBy(ctx context.Context, workspace string, req TabCreate, createdBy string) (Tab, error) {
-	tab, err := m.store.CreateTabBy(workspace, req, createdBy)
-	if err != nil || tab.Where == WhereLocal {
-		return tab, err
+	tab, _, err := m.CreateTabOnce(ctx, workspace, req, createdBy)
+	return tab, err
+}
+
+// CreateTabOnce is CreateTabBy that also says whether the tab was made now: a create repeated with the same client id returns the existing tab and opens nothing.
+func (m *Manager) CreateTabOnce(ctx context.Context, workspace string, req TabCreate, createdBy string) (Tab, bool, error) {
+	tab, made, err := m.store.CreateTabOnce(workspace, req, createdBy)
+	if err != nil || !made || tab.Where == WhereLocal {
+		return tab, made, err
 	}
-	return m.openNew(ctx, tab.ID)
+	opened, err := m.openNew(ctx, tab.ID)
+	return opened, made, err
 }
 
 func (m *Manager) openNew(ctx context.Context, id string) (Tab, error) {

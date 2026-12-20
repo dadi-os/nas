@@ -217,7 +217,7 @@ func TestErrorFixtures(t *testing.T) {
 	strictDecode(t, fixture(t, "errors.json"), &all)
 	for _, code := range []string{CodeInvalidRequest, CodeNotFound, CodeConflict, CodeBusy, CodeInternal,
 		CodeFrozen, CodePromptClosed, CodeProfileUnavailable, CodeEncoderUnavailable, CodeRTCFailed, CodeStreamLimit, CodeFaviconNotFound, CodeSystemOwned,
-		CodeTabNotOnBox, CodeTabNotLocal, CodeSyncNotFound, CodeSyncConflict, CodeSyncPrecondition, CodeSyncTooLarge, CodeSyncContentType, CodeFaviconTooLarge} {
+		CodeTabNotOnBox, CodeTabNotLocal, CodeTabIDConflict, CodeSyncNotFound, CodeSyncConflict, CodeSyncPrecondition, CodeSyncTooLarge, CodeSyncContentType, CodeFaviconTooLarge} {
 		e, ok := all[code]
 		if !ok {
 			t.Errorf("no error fixture for %s", code)

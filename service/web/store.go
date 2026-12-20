@@ -915,26 +915,46 @@ func (s *Store) CreateTab(workspace string, req TabCreate) (Tab, error) {
 // CreateTabBy is CreateTab for a tab made by createdBy: user or agent:<id>. A local tab is a
 // record only and belongs to Ankur in one of his own workspaces.
 func (s *Store) CreateTabBy(workspace string, req TabCreate, createdBy string) (Tab, error) {
+	tab, _, err := s.CreateTabOnce(workspace, req, createdBy)
+	return tab, err
+}
+
+// clientTabID is the shape of a tab id a caller may make: "t-" and 8 lowercase hex digits, as the box's own.
+var clientTabID = regexp.MustCompile(`^t-[0-9a-f]{8}$`)
+
+// CreateTabOnce is CreateTabBy that also says whether the tab was made now. A request that carries the id of a tab already in the same workspace makes nothing and
+// returns that tab (false), so a create sent twice is one tab; the id of a tab in another workspace is 409 tab_id_conflict.
+func (s *Store) CreateTabOnce(workspace string, req TabCreate, createdBy string) (Tab, bool, error) {
+	if req.ID != "" && !clientTabID.MatchString(req.ID) {
+		return Tab{}, false, invalid("id must be t- and 8 lowercase hex digits")
+	}
 	if _, err := cleanURL(req.URL); err != nil {
-		return Tab{}, err
+		return Tab{}, false, err
 	}
 	var page localPage
 	switch req.Where {
 	case "", WhereBox:
 		if req.Title != "" || req.Scroll != nil || req.History != nil || req.HistoryIndex != nil {
-			return Tab{}, invalid("title, scroll and history are for local tabs")
+			return Tab{}, false, invalid("title, scroll and history are for local tabs")
 		}
 	case WhereLocal:
 		var err error
 		if page, err = cleanLocalPage(req.Title, req.Scroll, req.History, req.HistoryIndex); err != nil {
-			return Tab{}, err
+			return Tab{}, false, err
 		}
 	default:
-		return Tab{}, invalid("where must be box or local")
+		return Tab{}, false, invalid("where must be box or local")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out Tab
+	made := true
+	if existing := s.tree.tab(req.ID); req.ID != "" && existing != nil {
+		if existing.WorkspaceID != workspace {
+			return Tab{}, false, Error{409, CodeTabIDConflict, "tab " + req.ID + " exists in another workspace"}
+		}
+		return exposeTab(*existing), false, nil
+	}
 	err := s.commit(func(t *Tree) error {
 		w := t.workspace(workspace)
 		if w == nil {
@@ -945,6 +965,9 @@ func (s *Store) CreateTabBy(workspace string, req TabCreate, createdBy string) (
 		}
 		now := s.now().UTC()
 		tab := s.newTab(t, workspace, req.URL, req.Pinned, now)
+		if req.ID != "" {
+			tab.ID = req.ID
+		}
 		tab.CreatedBy = createdBy
 		if req.Where == WhereLocal {
 			if w.Owner != nil || createdBy != "user" {
@@ -962,9 +985,9 @@ func (s *Store) CreateTabBy(workspace string, req TabCreate, createdBy string) (
 		return nil
 	})
 	if err != nil {
-		return Tab{}, err
+		return Tab{}, false, err
 	}
-	return exposeTab(*s.tree.tab(out.ID)), nil
+	return exposeTab(*s.tree.tab(out.ID)), made, nil
 }
 
 // Tab returns one tab and its open prompts.

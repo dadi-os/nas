@@ -657,3 +657,36 @@ func TestTabStateEventSendsHistoryLengthNotTheList(t *testing.T) {
 		t.Fatalf("%+v", states)
 	}
 }
+
+func TestCreateTabWithAClientIDIsIdempotent(t *testing.T) {
+	a := newAPI(t)
+	ws := a.workspace("Home")
+	other := a.workspace("Work")
+	body := `{"id":"t-0a1b2c3d","url":"` + quizURL + `","where":"local"}`
+	var first, again Tab
+	if rec := a.call("POST", "/web/workspaces/"+ws+"/tabs", body, &first); rec.Code != 201 || first.ID != "t-0a1b2c3d" {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	if rec := a.call("POST", "/web/workspaces/"+ws+"/tabs", body, &again); rec.Code != 200 || again.ID != first.ID {
+		t.Fatalf("a repeated create: %d %s", rec.Code, rec.Body.String())
+	}
+	var tree Tree
+	a.call("GET", "/web/tree", "", &tree)
+	count := 0
+	for _, tab := range tree.Tabs {
+		if tab.ID == "t-0a1b2c3d" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("%d tabs with the id", count)
+	}
+	a.expectError("POST", "/web/workspaces/"+other+"/tabs", body, 409, CodeTabIDConflict)
+	for _, bad := range []string{"t-1", "x-0a1b2c3d", "t-0A1B2C3D", "t-0a1b2c3d4"} {
+		a.expectError("POST", "/web/workspaces/"+ws+"/tabs", `{"id":"`+bad+`","url":"`+quizURL+`","where":"local"}`, 400, CodeInvalidRequest)
+	}
+	var minted Tab
+	if rec := a.call("POST", "/web/workspaces/"+ws+"/tabs", `{"url":"`+quizURL+`","where":"local"}`, &minted); rec.Code != 201 || minted.ID == "" || minted.ID == first.ID {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+}

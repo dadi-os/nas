@@ -212,7 +212,7 @@ Browsing is organised as workspaces, which contain tabs; there are no groups. A 
 | `POST` | `/web/workspaces` | `{ name, url?, icon?, color? }` | `201` `{ workspace, tab? }` (a user workspace) | `invalid_request` |
 | `PATCH` | `/web/workspaces/{id}` | `{ name?, order?, icon?, color? ("" clears), permissions? }` | workspace | `invalid_request`, `not_found`, `workspace_system_owned` |
 | `DELETE` | `/web/workspaces/{id}` | — | `200` `{}` | `not_found`, `workspace_system_owned`, `internal_error` |
-| `POST` | `/web/workspaces/{id}/tabs` | `{ url, pinned?, after?, where? ("box" default, or "local"), title?, scroll?, history?, history_index? }` | `201` tab | `invalid_request`, `not_found`, `workspace_system_owned` |
+| `POST` | `/web/workspaces/{id}/tabs` | `{ id? (client-made, "t-" + 8 hex), url, pinned?, after?, where? ("box" default, or "local"), title?, scroll?, history?, history_index? }` | `201` tab; `200` the existing tab when `id` is already that workspace's | `invalid_request`, `not_found`, `workspace_system_owned`, `tab_id_conflict` |
 | `GET` | `/web/agent-workspaces` | — | `{ agent_workspaces: [{ agent_id, workspace_id, live }] }`, every agent workspace | — |
 | `DELETE` | `/web/agent-workspaces/{agent_id}` | — | `200` `{ removed, workspace_id? }`; Hath's call (see Agent workspaces); idempotent | `internal_error` |
 | `GET` | `/web/tabs/{id}` | — | tab and `prompts[]` | `not_found` |

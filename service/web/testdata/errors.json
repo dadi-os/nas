@@ -13,6 +13,7 @@
   "workspace_system_owned": {"status": 403, "body": {"error": {"type": "workspace_system_owned", "message": "workspace w-44444444 belongs to an agent; take over its tabs from the tab viewer and hand them back instead"}}},
   "favicon_not_found": {"status": 404, "body": {"error": {"type": "favicon_not_found", "message": "tab t-a0000002 has no favicon"}}},
   "tab_not_on_box": {"status": 409, "body": {"error": {"type": "tab_not_on_box", "message": "tab t-b0000001 is a local tab: its page runs on a device, not on the box"}}},
+  "tab_id_conflict": {"status": 409, "body": {"error": {"type": "tab_id_conflict", "message": "tab t-a0000002 exists in another workspace"}}},
   "tab_not_local": {"status": 409, "body": {"error": {"type": "tab_not_local", "message": "tab t-a0000002 runs on the box; this is for local tabs"}}},
   "sync_not_found": {"status": 404, "body": {"error": {"type": "sync_not_found", "message": "workspace w-11111111 has no sync blob"}}},
   "sync_conflict": {"status": 412, "body": {"error": {"type": "sync_conflict", "message": "the sync blob is at version 1797429600123; read it, merge and write again"}}},

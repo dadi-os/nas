@@ -95,8 +95,12 @@ func Register(mux *http.ServeMux, m *Manager,
 				fail(w, r, err)
 				return
 			}
-			tab, err := m.CreateTab(r.Context(), r.PathValue("id"), req)
-			reply(w, r, http.StatusCreated, tab, err)
+			tab, made, err := m.CreateTabOnce(r.Context(), r.PathValue("id"), req, "user")
+			status := http.StatusCreated
+			if !made {
+				status = http.StatusOK
+			}
+			reply(w, r, status, tab, err)
 		}
 	})
 	mux.HandleFunc("GET /web/agent-workspaces", func(w http.ResponseWriter, r *http.Request) {

@@ -31,6 +31,8 @@ const (
 	CodeTabNotOnBox = "tab_not_on_box"
 	// CodeTabNotLocal is 409: the route is for local tabs only.
 	CodeTabNotLocal = "tab_not_local"
+	// CodeTabIDConflict is 409: a tab id the caller made is already the id of a tab in another workspace.
+	CodeTabIDConflict = "tab_id_conflict"
 	// CodeSyncNotFound is 404: the workspace has no sync blob.
 	CodeSyncNotFound = "sync_not_found"
 	// CodeSyncConflict is 412: the blob moved on (or exists, or does not); ETag holds the current
