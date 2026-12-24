@@ -1437,7 +1437,11 @@ func (s *Store) applyUpdate(tab *Tab, u TabUpdate) {
 // sendState publishes the volatile fields of tab. Callers hold mu.
 func (s *Store) sendState(tab Tab) {
 	t := exposeTab(tab)
-	s.throttle.send(TabStateEvent{Type: EventTabState, Tab: t.ID, Rev: s.tree.Rev, State: t.State, URL: t.URL, Domain: t.Domain,
+	kind := t.Kind
+	if isWebTab(t) {
+		kind = ""
+	}
+	s.throttle.send(TabStateEvent{Type: EventTabState, Tab: t.ID, Kind: kind, Rev: s.tree.Rev, State: t.State, URL: t.URL, Domain: t.Domain,
 		Title: t.Title, PinnedURL: t.PinnedURL, Loading: t.Loading, CanBack: t.CanBack, CanForward: t.CanForward, FaviconURL: t.FaviconURL,
 		SnapshotVersion: t.SnapshotVersion, CrashReason: t.CrashReason, LastUsedAt: t.LastUsedAt, ExpiresAt: t.ExpiresAt, Driving: t.Driving,
 		LastOpenedAt: t.LastOpenedAt, Scroll: t.Scroll, HistoryLen: len(t.History), HistoryIndex: t.HistoryIndex,

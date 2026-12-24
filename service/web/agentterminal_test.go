@@ -43,7 +43,7 @@ func TestAgentTerminalTabIsMadeOnceInTheAgentsWorkspaceAndStartsNoSession(t *tes
 		t.Fatal("a tab that shows another session was reused")
 	}
 	var tree Tree
-	if rec := s.call("GET", "/web/tree", "", &tree); rec.Code != 200 || len(tree.Tabs) != 1 || tree.Tabs[0].Kind != KindTerminal {
+	if rec := s.call("GET", "/web/tree?v=4", "", &tree); rec.Code != 200 || len(tree.Tabs) != 1 || tree.Tabs[0].Kind != KindTerminal {
 		t.Fatalf("%d %+v", rec.Code, tree.Tabs)
 	}
 	for _, w := range tree.Workspaces {

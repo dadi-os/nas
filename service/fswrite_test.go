@@ -149,7 +149,7 @@ func TestFSWritesPublishAttributedChangeEvents(t *testing.T) {
 	fh, mux, root := testFSEnv(t)
 	bus := newChangeBus()
 	fh.bus = bus
-	_, reports, _, unsubscribe := bus.subscribe()
+	_, reports, _, unsubscribe := bus.subscribe(false)
 	defer unsubscribe()
 	next := func() FSChangedEvent {
 		t.Helper()

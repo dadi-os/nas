@@ -1,0 +1,213 @@
+{
+ "rev": 42,
+ "workspaces": [
+  {
+   "id": "w-11111111",
+   "name": "Math 201",
+   "icon": "\ud83d\udcd0",
+   "color": "blue",
+   "order": 0,
+   "created_at": "2026-12-01T09:00:00Z",
+   "permissions": {
+    "geolocation": "granted",
+    "notifications": "denied"
+   }
+  },
+  {
+   "id": "w-22222222",
+   "name": "Physics",
+   "order": 1,
+   "created_at": "2026-12-02T09:00:00Z"
+  },
+  {
+   "id": "w-33333333",
+   "name": "Personal",
+   "order": 2,
+   "created_at": "2026-11-20T09:00:00Z"
+  },
+  {
+   "id": "w-44444444",
+   "name": "application-manager",
+   "owner": {
+    "kind": "agent",
+    "agent_id": "application-manager"
+   },
+   "live": true,
+   "order": 0,
+   "created_at": "2026-12-10T09:00:00Z"
+  },
+  {
+   "id": "w-55555555",
+   "name": "finance-specialist",
+   "owner": {
+    "kind": "agent",
+    "agent_id": "finance-specialist"
+   },
+   "live": false,
+   "order": 1,
+   "created_at": "2026-12-15T09:00:00Z"
+  }
+ ],
+ "tabs": [
+  {
+   "id": "t-a0000001",
+   "workspace_id": "w-11111111",
+   "order": 0,
+   "pinned": true,
+   "pinned_url": "https://school.example/courses/201",
+   "where": "box",
+   "state": "live",
+   "loading": false,
+   "url": "https://school.example/courses/201",
+   "title": "Math 201",
+   "favicon_url": "/web/tabs/t-a0000001/favicon?v=3f2a91c07be45d18",
+   "snapshot_version": 3,
+   "can_back": true,
+   "can_forward": false,
+   "created_by": "user",
+   "created_at": "2026-12-01T09:05:00Z",
+   "last_used_at": "2026-12-16T13:55:00Z",
+   "domain": "school.example"
+  },
+  {
+   "id": "t-a0000002",
+   "workspace_id": "w-11111111",
+   "order": 0,
+   "pinned": false,
+   "where": "box",
+   "state": "live",
+   "loading": true,
+   "url": "https://school.example/quiz/7",
+   "title": "Quiz 7",
+   "snapshot_version": 0,
+   "can_back": false,
+   "can_forward": false,
+   "created_by": "user",
+   "created_at": "2026-12-16T12:00:00Z",
+   "expires_at": "2026-12-18T01:58:00Z",
+   "last_used_at": "2026-12-16T13:58:00Z",
+   "domain": "school.example"
+  },
+  {
+   "id": "t-a0000003",
+   "workspace_id": "w-11111111",
+   "order": 1,
+   "pinned": false,
+   "where": "box",
+   "state": "frozen",
+   "loading": false,
+   "url": "https://docs.example/notes",
+   "title": "Notes",
+   "snapshot_version": 2,
+   "can_back": false,
+   "can_forward": false,
+   "created_by": "user",
+   "created_at": "2026-12-15T08:00:00Z",
+   "expires_at": "2026-12-17T08:00:00Z",
+   "last_used_at": "2026-12-15T20:00:00Z",
+   "domain": "docs.example"
+  },
+  {
+   "workspace_id": "w-11111111",
+   "pinned": false,
+   "where": "box",
+   "state": "frozen",
+   "loading": false,
+   "url": "https://school.example/syllabus",
+   "title": "Syllabus",
+   "snapshot_version": 0,
+   "can_back": false,
+   "can_forward": false,
+   "created_by": "user",
+   "created_at": "2026-12-16T12:00:00Z",
+   "last_used_at": "2026-12-16T13:00:00Z",
+   "id": "t-a0000010",
+   "order": 2,
+   "domain": "school.example",
+   "expires_at": "2026-12-18T01:00:00Z"
+  },
+  {
+   "id": "t-a0000004",
+   "workspace_id": "w-22222222",
+   "order": 0,
+   "pinned": false,
+   "where": "box",
+   "state": "waking",
+   "loading": false,
+   "url": "https://physics.example/lab",
+   "title": "Lab 3",
+   "snapshot_version": 1,
+   "can_back": false,
+   "can_forward": false,
+   "created_by": "user",
+   "created_at": "2026-12-16T08:00:00Z",
+   "expires_at": "2026-12-17T20:00:00Z",
+   "last_used_at": "2026-12-16T08:00:00Z",
+   "domain": "physics.example"
+  },
+  {
+   "id": "t-a0000005",
+   "workspace_id": "w-33333333",
+   "order": 0,
+   "pinned": false,
+   "where": "box",
+   "state": "crashed",
+   "loading": false,
+   "url": "https://video.example/watch",
+   "title": "Video",
+   "snapshot_version": 5,
+   "can_back": false,
+   "can_forward": false,
+   "crash_reason": "oom",
+   "created_by": "user",
+   "created_at": "2026-12-16T07:00:00Z",
+   "expires_at": "2026-12-17T19:30:00Z",
+   "last_used_at": "2026-12-16T07:30:00Z",
+   "domain": "video.example"
+  },
+  {
+   "id": "t-a0000006",
+   "workspace_id": "w-44444444",
+   "order": 0,
+   "pinned": false,
+   "where": "box",
+   "state": "live",
+   "loading": false,
+   "url": "https://jobs.example/apply",
+   "title": "Apply",
+   "snapshot_version": 0,
+   "can_back": true,
+   "can_forward": false,
+   "created_by": "agent:application-manager",
+   "created_at": "2026-12-16T13:00:00Z",
+   "expires_at": "2026-12-16T14:59:00Z",
+   "last_used_at": "2026-12-16T13:59:00Z",
+   "domain": "jobs.example"
+  },
+  {
+   "id": "t-a0000007",
+   "workspace_id": "w-44444444",
+   "order": 1,
+   "pinned": false,
+   "where": "box",
+   "state": "live",
+   "loading": false,
+   "url": "https://jobs.example/status",
+   "title": "Status",
+   "snapshot_version": 0,
+   "can_back": false,
+   "can_forward": false,
+   "created_by": "agent:application-manager",
+   "created_at": "2026-12-16T13:10:00Z",
+   "opened_by": "t-a0000006",
+   "expires_at": "2026-12-16T14:59:30Z",
+   "last_used_at": "2026-12-16T13:59:30Z",
+   "domain": "jobs.example",
+   "driving": {
+    "task": "task/browser/9d41c7a2",
+    "since": "2026-12-16T13:19:40Z",
+    "instruction": "Open the application status page and read the stage."
+   }
+  }
+ ]
+}

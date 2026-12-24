@@ -60,7 +60,14 @@ func Register(mux *http.ServeMux, m *Manager,
 
 	registerSync(mux, s, writeError, writeJSON, fail)
 	mux.HandleFunc("GET /web/tree", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, s.Tree())
+		switch r.URL.Query().Get("v") {
+		case "4":
+			writeJSON(w, http.StatusOK, s.Tree())
+		case "":
+			writeJSON(w, http.StatusOK, s.Tree().Schema3())
+		default:
+			fail(w, r, invalid("v must be 4 or absent"))
+		}
 	})
 	mux.HandleFunc("POST /web/workspaces", func(w http.ResponseWriter, r *http.Request) {
 		var req WorkspaceCreate

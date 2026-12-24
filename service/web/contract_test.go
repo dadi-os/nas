@@ -53,6 +53,7 @@ func TestFixturesRoundTrip(t *testing.T) {
 		into any
 	}{
 		{"tree.json", &Tree{}},
+		{"tree_schema3.json", &TreeSchema3{}},
 		{"tab_detail.json", &TabDetail{}},
 		{"tab_patched_moved.json", &TabPatched{}},
 		{"workspace_created.json", &WorkspaceCreated{}},

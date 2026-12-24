@@ -211,6 +211,8 @@ Every 2 seconds (and at start) Nas reconciles terminal tabs with the box. A term
 
 Rolling back (gone tabs): the tree stays schema 4. An older Nas (the step before this one) reads terminal tabs as before, but they would carry a `gone` state it rejects at load (`web_tree_invalid`, browser unavailable until it is repaired): before rolling back, close the gone tabs or set their `state` to `frozen` in `tree.json`. tmux sessions made for terminal tabs stay and show in `GET /terminals`.
 
+**Older clients (BRIDGE, schema 3 shape).** Installed Thaali and Khisso builds decode `GET /web/tree` as schema 3 and cannot place a tab kind or an empty url. So the schema 4 tree is opt-in: `GET /web/tree?v=4` returns everything above; `GET /web/tree` without `v` returns `{ rev, workspaces, tabs }` with web tabs only, no `folders`, no `kind`, no `folder_id`, `order` renumbered per workspace and pinned flag (root tabs, then each folder's, in sidebar order), the same `rev`, every workspace in the same order, and an agent workspace's `live` true only while it has a web tab (a workspace holding only a terminal tab is not live to them). Decided per surface: `GET /web/tabs/{id}` and every tab write return a tab as before (extra keys are ignored by schema 3 decoders, and they cannot know a non-web id); `web_changed`, `web_deleted`, `workspace_sync_changed` and `tab_state` of web tabs are unchanged for everyone; `tab_state` of a terminal or file tab carries `kind` and is sent only on `GET /events?v=4` (an older client would otherwise act on a tab it does not have). `GET /web/agent-workspaces` serves agents and Hath, not these clients, and is unchanged. Delete the bridge (`service/web/schema3.go`, `V4Only`, the `v` handling in `GET /web/tree` and `GET /events`, `tree_schema3.json`) when no Thaali older than the schema 4 release and no Khisso older than f28248e is in use.
+
 ### Change stream
 
 `GET /events` is a Server-Sent Events stream that emits `{ "type": "changed", "at": <iso> }` when a task is started, steered or reports, and before and after every write to a terminal (create, close, `exec`, `keys`), so a client refetches `GET /tasks` and `GET /terminals` instead of polling them; it also carries each helper's report as a `helper_report` event (see Tasks). Browser input publishes nothing. A terminal whose working directory changes without an API call, is not announced; a client refetches on reconnect and when its window returns to view. No replay.
@@ -225,7 +227,7 @@ Browsing is organised as workspaces, which contain tabs; there are no groups. A 
 
 | Method | Path | Body | Success | Errors |
 | --- | --- | --- | --- | --- |
-| `GET` | `/web/tree` | — | `{ rev, workspaces, folders, tabs }` (user workspaces first, then agent workspaces with `owner` and `live`) | — |
+| `GET` | `/web/tree` | `?v=4` (schema 4) | `v=4`: `{ rev, workspaces, folders, tabs }` (user workspaces first, then agent workspaces with `owner` and `live`). Without `v`: the schema 3 shape, see **Older clients** | `invalid_request` for any other `v` |
 | `POST` | `/web/workspaces` | `{ name, url?, icon?, color? }` | `201` `{ workspace, tab? }` (a user workspace) | `invalid_request` |
 | `PATCH` | `/web/workspaces/{id}` | `{ name?, order?, icon?, color? ("" clears), permissions? }` | workspace | `invalid_request`, `not_found`, `workspace_system_owned` |
 | `DELETE` | `/web/workspaces/{id}` | — | `200` `{}` | `not_found`, `workspace_system_owned`, `internal_error` |

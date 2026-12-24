@@ -187,3 +187,8 @@ When a terminal helper task wakes, `GET /web/tree` shows its shell as a tab in t
 - **Thaali.** Treat it as any terminal tab (attach `/web/tabs/{id}/pty`), read-only for rename, move and pin: PATCH on an agent workspace tab stays `403 workspace_system_owned`; `DELETE /web/tabs/{id}` is allowed and ends the shell. `POST /web/workspaces/{agent workspace}/tabs` is `403 workspace_system_owned` for every kind.
 - **Input.** There is no lock. Typing pauses the task (a working helper at its next step, so a command it already sent may still finish), and its steers wait until the hand back (`POST /tasks/terminal/{id}/resume`).
 - **Rollback.** Agent terminal tabs are never stored in `tree.json`; nothing to undo.
+
+## Schema 3 bridge for installed clients (2026-12-24 evening; BRIDGE)
+- `GET /web/tree?v=4` is the schema 4 `Tree` (folders, kinds). **`GET /web/tree` without `v` now returns `TreeSchema3`** (`tree_schema3.json`): `{rev, workspaces, tabs}`, web tabs only, no `folders`, `kind` or `folder_id`, `order` renumbered per workspace and pinned flag, an agent workspace `live` only while it has a web tab. Any other `v`: 400 `invalid_request`. **Schema 4 clients must send `?v=4`.**
+- `GET /events?v=4` opts in to `tab_state` of non-web tabs; `TabStateEvent` gains `kind?` (absent for a web tab; `terminal` or `file` otherwise; `event_tab_state_terminal.json`). Without `v=4` those events are not sent; every other event is unchanged.
+- Delete when no Thaali older than the schema 4 release and no Khisso older than f28248e is in use.

@@ -132,7 +132,7 @@ func TestWebEventsReachSubscribersAndReconcileOnRev(t *testing.T) {
 
 func TestSlowSubscriberGetsOneWebChangedWithTheLatestRev(t *testing.T) {
 	bus := newChangeBus()
-	_, _, webSignals, unsubscribe := bus.subscribe()
+	_, _, webSignals, unsubscribe := bus.subscribe(false)
 	defer unsubscribe()
 	for rev := int64(1); rev <= 5; rev++ {
 		bus.TreeChanged(rev, time.Now())
@@ -147,7 +147,7 @@ func TestSlowSubscriberGetsOneWebChangedWithTheLatestRev(t *testing.T) {
 
 func TestSlowSubscriberDropsWebEventsWithoutBlocking(t *testing.T) {
 	bus := newChangeBus()
-	_, reports, _, unsubscribe := bus.subscribe()
+	_, reports, _, unsubscribe := bus.subscribe(false)
 	defer unsubscribe()
 	done := make(chan struct{})
 	go func() {
@@ -163,5 +163,21 @@ func TestSlowSubscriberDropsWebEventsWithoutBlocking(t *testing.T) {
 	}
 	if len(reports) != changesReportBuffer {
 		t.Fatalf("buffered %d, want %d", len(reports), changesReportBuffer)
+	}
+}
+
+func TestNonWebTabStateReachesOnlySubscribersThatOptedInToV4(t *testing.T) {
+	bus := newChangeBus()
+	_, old, _, unsubscribeOld := bus.subscribe(false)
+	defer unsubscribeOld()
+	_, current, _, unsubscribeCurrent := bus.subscribe(true)
+	defer unsubscribeCurrent()
+	bus.Publish(web.TabStateEvent{Type: web.EventTabState, Tab: "t-00000001", Kind: web.KindTerminal})
+	bus.Publish(web.TabStateEvent{Type: web.EventTabState, Tab: "t-00000002"})
+	if len(old) != 1 || len(current) != 2 {
+		t.Fatalf("old subscriber got %d events, v4 subscriber %d", len(old), len(current))
+	}
+	if ev := string(<-old); strings.Contains(ev, "t-00000001") {
+		t.Fatalf("an old client was sent a terminal tab's state: %s", ev)
 	}
 }

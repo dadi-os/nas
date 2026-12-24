@@ -27,14 +27,14 @@ const changesReportBuffer = 64
 type changeBus struct {
 	mu      sync.Mutex
 	subs    map[chan struct{}]struct{}
-	reports map[chan []byte]struct{}
+	reports map[chan []byte]bool
 	web     map[chan struct{}]struct{}
 	webRev  int64
 	webAt   time.Time
 }
 
 func newChangeBus() *changeBus {
-	return &changeBus{subs: map[chan struct{}]struct{}{}, reports: map[chan []byte]struct{}{}, web: map[chan struct{}]struct{}{}}
+	return &changeBus{subs: map[chan struct{}]struct{}{}, reports: map[chan []byte]bool{}, web: map[chan struct{}]struct{}{}}
 }
 
 // publishReport sends a helper's report to every subscriber as a helper_report event, and
@@ -48,7 +48,7 @@ func (b *changeBus) publishReport(report helpers.Report) {
 		slog.Error("encode helper report failed", "code", CodeInternal, "err", err)
 		return
 	}
-	b.fanout(raw, "helper_report", "task", report.Task, "seq", report.Seq)
+	b.fanout(raw, false, "helper_report", "task", report.Task, "seq", report.Seq)
 	b.publish()
 }
 
@@ -73,15 +73,18 @@ func (b *changeBus) publishFS(path string, mtime int64, by string) {
 		slog.Error("encode fs_changed failed", "code", CodeInternal, "err", err)
 		return
 	}
-	b.fanout(raw, "fs_changed", "path", path)
+	b.fanout(raw, false, "fs_changed", "path", path)
 }
 
-// fanout sends a raw event to every subscriber, dropping and logging it for one that is
-// too slow.
-func (b *changeBus) fanout(raw []byte, kind string, attrs ...any) {
+// fanout sends a raw event to every subscriber, or only to those that opted in to schema 4 when
+// v4Only, dropping and logging it for one that is too slow.
+func (b *changeBus) fanout(raw []byte, v4Only bool, kind string, attrs ...any) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for ch := range b.reports {
+	for ch, v4 := range b.reports {
+		if v4Only && !v4 {
+			continue
+		}
 		select {
 		case ch <- raw:
 		default:
@@ -98,7 +101,7 @@ func (b *changeBus) Publish(event any) {
 		slog.Error("encode web event failed", "code", CodeInternal, "err", err)
 		return
 	}
-	b.fanout(raw, "web")
+	b.fanout(raw, web.V4Only(event), "web")
 }
 
 // TreeChanged signals every subscriber that the web tree reached rev. A subscriber that has
@@ -127,13 +130,14 @@ func (b *changeBus) publish() {
 	}
 }
 
-func (b *changeBus) subscribe() (chan struct{}, chan []byte, chan struct{}, func()) {
+// subscribe registers a subscriber; v4 opts it in to the events only schema 4 clients can read.
+func (b *changeBus) subscribe(v4 bool) (chan struct{}, chan []byte, chan struct{}, func()) {
 	ch := make(chan struct{}, 1)
 	reports := make(chan []byte, changesReportBuffer)
 	webCh := make(chan struct{}, 1)
 	b.mu.Lock()
 	b.subs[ch] = struct{}{}
-	b.reports[reports] = struct{}{}
+	b.reports[reports] = v4
 	b.web[webCh] = struct{}{}
 	b.mu.Unlock()
 	return ch, reports, webCh, func() {
@@ -148,12 +152,20 @@ func (b *changeBus) subscribe() (chan struct{}, chan []byte, chan struct{}, func
 // handleEvents is GET /events: a Server-Sent Events stream that emits {"type":"changed"}
 // whenever a browser, terminal or task changes (see affectsSessions), and each helper report
 // as {"type":"helper_report", …}, plus the web tree's web_changed, tab_state and prompt events.
+// ?v=4 opts in to the events that only schema 4 clients can read: tab_state of a terminal or file
+// tab (see web.V4Only). Without it the stream carries exactly what it carried before schema 4.
 func (b *changeBus) handleEvents(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, r, http.StatusInternalServerError, CodeInternal, "streaming unsupported")
 		return
 	}
+	v := r.URL.Query().Get("v")
+	if v != "" && v != "4" {
+		writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, "v must be 4 or absent")
+		return
+	}
+	v4 := v == "4"
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -161,7 +173,7 @@ func (b *changeBus) handleEvents(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprint(w, ": connected\n\n")
 	flusher.Flush()
 
-	signals, reports, webSignals, unsubscribe := b.subscribe()
+	signals, reports, webSignals, unsubscribe := b.subscribe(v4)
 	defer unsubscribe()
 	heartbeat := time.NewTicker(changesHeartbeat)
 	defer heartbeat.Stop()

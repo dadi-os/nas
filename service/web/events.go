@@ -41,8 +41,10 @@ type WebDeletedEvent struct {
 // holding a lower one has missed a structural change and refetches the tree. Published at most
 // every 250 ms per tab, the latest state winning.
 type TabStateEvent struct {
-	Type            string     `json:"type"`
-	Tab             string     `json:"tab"`
+	Type string `json:"type"`
+	Tab  string `json:"tab"`
+	// Kind is the tab's kind when it is not a web tab, absent for a web tab.
+	Kind            string     `json:"kind,omitempty"`
 	Rev             int64      `json:"rev"`
 	State           TabState   `json:"state"`
 	URL             string     `json:"url"`
@@ -68,6 +70,16 @@ type TabStateEvent struct {
 	HistoryIndex *int       `json:"history_index,omitempty"`
 	// Terminal is the live state of a terminal tab.
 	Terminal *TerminalLive `json:"terminal,omitempty"`
+}
+
+// V4Only reports whether a published event is for the subscribers that opted in to schema 4
+// (GET /events?v=4) alone: the tab_state of a tab that is not a web tab, which a client that
+// predates schema 4 cannot place.
+//
+// BRIDGE: delete with TreeSchema3; every subscriber then gets every event.
+func V4Only(event any) bool {
+	e, ok := event.(TabStateEvent)
+	return ok && e.Kind != ""
 }
 
 // WorkspaceSyncChangedEvent says a workspace's sync blob was written (Version is the new one) or
