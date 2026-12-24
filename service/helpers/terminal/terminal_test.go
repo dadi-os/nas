@@ -456,3 +456,19 @@ func TestWakeWithoutABrowserTreeHasNoTab(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestInterruptPostsToTheTasksShellAndNothingWithoutOne(t *testing.T) {
+	f := &fakeNas{}
+	kit, task := newTestKit(t, f)
+	if err := kit.Interrupt(task); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.requests[len(f.requests)-1]; got != "POST /terminals/t3/interrupt" {
+		t.Fatalf("request %q", got)
+	}
+	n := len(f.requests)
+	task.Resource = ""
+	if err := kit.Interrupt(task); err != nil || len(f.requests) != n {
+		t.Fatalf("interrupt without a shell: %v, %d requests", err, len(f.requests)-n)
+	}
+}

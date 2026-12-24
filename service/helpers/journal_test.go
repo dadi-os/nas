@@ -215,7 +215,7 @@ func TestRunLoopLogsSteerTurnResultAndReportAndSurvivesForget(t *testing.T) {
 	if body.Task != "task/terminal/"+view.ID || body.NextSeq != nil {
 		t.Fatalf("body %+v", body)
 	}
-	if s := rows["steer"]; s["start"] != true || s["held"] != false || s["message"] != "list files" || s["from"] != "agent-a" {
+	if s := rows["steer"]; s["start"] != true || s["message"] != "list files" || s["from"] != "agent-a" {
 		t.Fatalf("steer %v", s)
 	}
 	turn := rows["turn"]
@@ -252,28 +252,17 @@ func TestRunLoopLogsSteerTurnResultAndReportAndSurvivesForget(t *testing.T) {
 	}
 }
 
-func TestStateRowsRecordPauseResumeStopAndHalt(t *testing.T) {
-	kit := &fakeKit{}
-	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "x"})}}}
+func TestStateRowsRecordInterruptAndHalt(t *testing.T) {
+	kit := &fakeKit{gate: make(chan struct{}), started: make(chan struct{}, 4)}
+	dwar := &fakeDwar{script: [][]Block{{use("u1", "run", map[string]any{"command": "sleep"})}}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
 	view, _ := r.Start("terminal", "agent-a", "job", Where{})
+	<-kit.started
+	if _, err := r.Interrupt("terminal", view.ID); err != nil {
+		t.Fatal(err)
+	}
+	close(kit.gate)
 	waitReport(t, reports)
-	if _, err := r.Pause("terminal", view.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.Resume("terminal", view.ID, ""); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.Pause("terminal", view.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.Stop("terminal", view.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.Steer("terminal", view.ID, "agent-a", "again"); err != nil {
-		t.Fatal(err)
-	}
-	waitStatus(t, r, "terminal", view.ID, StatusIdle)
 	if _, err := r.Halt("terminal", view.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +275,7 @@ func TestStateRowsRecordPauseResumeStopAndHalt(t *testing.T) {
 			reasons = append(reasons, row.Reason+":"+row.Status)
 		}
 	}
-	want := "wake:idle,ankur took over:paused,resume:idle,ankur took over:paused,stop:asleep,wake:idle,halt:stopped"
+	want := "wake:idle,interrupt:working,halt:stopped"
 	if got := strings.Join(reasons, ","); got != want {
 		t.Fatalf("states %s", got)
 	}

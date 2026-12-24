@@ -20,7 +20,6 @@ import (
 type shellTerminals struct {
 	t      *terminalHost
 	runner *helpers.Runner
-	bus    *changeBus
 }
 
 func (s shellTerminals) Home() string { return s.t.host.defaultCwd() }
@@ -36,10 +35,14 @@ func (s shellTerminals) Create(cwd string) (string, string, error) {
 
 func (s shellTerminals) Kill(id string) error { return s.t.kill(id, true) }
 
-// Helper is the status of the task whose shell is session id.
-func (s shellTerminals) Helper(id string) (string, bool) {
-	status, ok := s.runner.Holder("terminal", id)
-	return string(status), ok
+// Helper is the status of the task whose shell is session id, with its run while it works.
+func (s shellTerminals) Helper(id string) (web.HelperState, bool) {
+	status, driving, ok := s.runner.Holder("terminal", id)
+	state := web.HelperState{Status: string(status)}
+	if driving != nil {
+		state.Driving = &web.Driving{Task: driving.Task, Since: driving.Since, Instruction: driving.Instruction}
+	}
+	return state, ok
 }
 
 // List reads every session's foreground command and directory in one tmux call.
@@ -84,7 +87,7 @@ func (s shellTerminals) Attach(id string, cols, rows int) (web.TerminalConn, err
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("tmux -C attach-session: %w", err)
 	}
-	c := &tmuxConn{t: s.t, id: id, typed: s.takeover, cmd: cmd, stdin: stdin, out: make(chan []byte, 64), done: make(chan struct{})}
+	c := &tmuxConn{t: s.t, id: id, cmd: cmd, stdin: stdin, out: make(chan []byte, 64), done: make(chan struct{})}
 	go c.read(stdout)
 	if err := c.Resize(cols, rows); err != nil {
 		_ = c.Close()
@@ -93,20 +96,10 @@ func (s shellTerminals) Attach(id string, cols, rows int) (web.TerminalConn, err
 	return c, nil
 }
 
-// takeover is what typing into a helper's shell does, the same as POST /terminals/{id}/keys: the
-// helper is paused (a working one at its next boundary) until Ankur hands it back, and the task
-// stays awake while he types. Typing into any other shell changes nothing.
-func (s shellTerminals) takeover(id string) {
-	if s.runner.Drive("terminal", id) {
-		s.bus.publish()
-	}
-}
-
 // tmuxConn is a control-mode client of one tmux session.
 type tmuxConn struct {
 	t     *terminalHost
 	id    string
-	typed func(id string)
 	cmd   *exec.Cmd
 	stdin io.WriteCloser
 	wmu   sync.Mutex
@@ -167,7 +160,6 @@ func (c *tmuxConn) command(format string, args ...any) error {
 
 // Write sends p as hexadecimal bytes in chunks, which reach the pane unchanged.
 func (c *tmuxConn) Write(p []byte) error {
-	c.typed(c.id)
 	for len(p) > 0 {
 		n := min(len(p), 256)
 		hex := make([]string, n)

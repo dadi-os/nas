@@ -683,3 +683,119 @@ func TestClientGoneIsTrueOnlyOnceTheRequestContextEnds(t *testing.T) {
 		t.Fatal("clientGone false after cancel")
 	}
 }
+
+func newTerminalID(t *testing.T, mux *http.ServeMux) string {
+	t.Helper()
+	code, body := doJSON(t, mux, http.MethodPost, "/terminals", map[string]any{})
+	if code != http.StatusOK {
+		t.Fatalf("create %d %s", code, body)
+	}
+	var created createTerminalResponse
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatal(err)
+	}
+	return created.ID
+}
+
+func TestInterruptEndsARunningExecAndLeavesTheShellUsable(t *testing.T) {
+	th, mux := testTerminalEnv(t)
+	id := newTerminalID(t, mux)
+	type result struct {
+		code int
+		body []byte
+	}
+	done := make(chan result, 1)
+	go func() {
+		code, body := doJSON(t, mux, http.MethodPost, "/terminals/"+id+"/exec", map[string]any{"command": "sleep 60", "timeout_seconds": 60})
+		done <- result{code, body}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		th.mu.Lock()
+		_, running := th.busy[id]
+		th.mu.Unlock()
+		if running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the exec never started")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	time.Sleep(time.Second)
+	code, body := doJSON(t, mux, http.MethodPost, "/terminals/"+id+"/interrupt", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), `"interrupted":true`) {
+		t.Fatalf("interrupt %d %s", code, body)
+	}
+	res := <-done
+	var resp execResponse
+	if err := json.Unmarshal(res.body, &resp); err != nil || res.code != http.StatusOK {
+		t.Fatalf("exec %d %s %v", res.code, res.body, err)
+	}
+	if !resp.Interrupted || resp.TimedOut || !resp.Killed || resp.ShellEnded {
+		t.Fatalf("exec after interrupt %+v", resp)
+	}
+	code, body = doJSON(t, mux, http.MethodPost, "/terminals/"+id+"/exec", map[string]any{"command": "echo alive", "timeout_seconds": 30})
+	if code != http.StatusOK || !strings.Contains(string(body), "alive") {
+		t.Fatalf("shell after interrupt %d %s", code, body)
+	}
+}
+
+func TestInterruptSendsCtrlCToATypedCommandAndIsQuietWhenIdle(t *testing.T) {
+	th, mux := testTerminalEnv(t)
+	id := newTerminalID(t, mux)
+	code, body := doJSON(t, mux, http.MethodPost, "/terminals/"+id+"/interrupt", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), `"interrupted":false`) {
+		t.Fatalf("idle interrupt %d %s", code, body)
+	}
+	keys := "/terminals/" + id + "/keys"
+	doJSON(t, mux, http.MethodPost, keys, map[string]any{"keys": []string{"sleep 60"}, "literal": true})
+	doJSON(t, mux, http.MethodPost, keys, map[string]any{"keys": []string{"Enter"}})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if busy, _ := th.isPaneBusy(id); busy {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the typed command never started")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	code, body = doJSON(t, mux, http.MethodPost, "/terminals/"+id+"/interrupt", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), `"interrupted":true`) || !strings.Contains(string(body), `"killed":false`) {
+		t.Fatalf("interrupt %d %s", code, body)
+	}
+	if busy, _ := th.isPaneBusy(id); busy {
+		t.Fatal("the command survived Ctrl-C")
+	}
+	if code, _ = doJSON(t, mux, http.MethodPost, "/terminals/t999/interrupt", nil); code != http.StatusNotFound {
+		t.Fatalf("unknown terminal %d", code)
+	}
+}
+
+func TestInterruptKillsTheProcessGroupOfACommandThatIgnoresCtrlC(t *testing.T) {
+	th, mux := testTerminalEnv(t)
+	th.killGrace = time.Second
+	id := newTerminalID(t, mux)
+	keys := "/terminals/" + id + "/keys"
+	doJSON(t, mux, http.MethodPost, keys, map[string]any{"keys": []string{"trap '' INT; sleep 60"}, "literal": true})
+	doJSON(t, mux, http.MethodPost, keys, map[string]any{"keys": []string{"Enter"}})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if busy, _ := th.isPaneBusy(id); busy {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the command never started")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	code, body := doJSON(t, mux, http.MethodPost, "/terminals/"+id+"/interrupt", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), `"killed":true`) {
+		t.Fatalf("interrupt %d %s", code, body)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if busy, _ := th.isPaneBusy(id); busy {
+		t.Fatal("the command survived the kill")
+	}
+}

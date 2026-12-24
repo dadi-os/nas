@@ -61,12 +61,11 @@ func (h *head) header() *head { return h }
 // entry is a log row; every row type embeds head.
 type entry interface{ header() *head }
 
-// steerRow is a steer: who sent it, whether it was held while Ankur drove, and whether it started the task.
+// steerRow is a steer: who sent it, and whether it started the task.
 type steerRow struct {
 	head
 	From    string `json:"from"`
 	Message string `json:"message"`
-	Held    bool   `json:"held"`
 	Start   bool   `json:"start"`
 }
 

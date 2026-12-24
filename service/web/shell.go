@@ -3,6 +3,7 @@ package web
 import (
 	"errors"
 	"log/slog"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -31,9 +32,16 @@ type Terminals interface {
 	List() (map[string]TerminalState, error)
 	// Attach opens an interactive connection to session id at cols by rows, or ErrTerminalGone.
 	Attach(id string, cols, rows int) (TerminalConn, error)
-	// Helper returns the status of the helper task whose shell is session id; ok is false when
+	// Helper returns the state of the helper task whose shell is session id; ok is false when
 	// no task works in it. A reconcile leaves such a session alone.
-	Helper(id string) (status string, ok bool)
+	Helper(id string) (state HelperState, ok bool)
+}
+
+// HelperState is a helper task as a terminal tab shows it: its status (working, idle or asking)
+// and, only while it works, the run Ankur can interrupt.
+type HelperState struct {
+	Status  string
+	Driving *Driving
 }
 
 // TerminalConn is one live connection to a terminal's pane, shared by every viewer of its tab.
@@ -242,10 +250,12 @@ func (m *Manager) reconcileTerminal(sh *shellState, tab Tab, sessions map[string
 		state = TabGone
 	}
 	live := TerminalLive{Alive: alive, Busy: s.Busy, Cwd: s.Cwd}
+	var driving *Driving
 	if alive {
-		live.Helper, _ = sh.terminals.Helper(tab.TerminalID)
+		helper, _ := sh.terminals.Helper(tab.TerminalID)
+		live.Helper, driving = helper.Status, helper.Driving
 	}
-	if tab.State == state && tab.Terminal != nil && *tab.Terminal == live {
+	if tab.State == state && tab.Terminal != nil && *tab.Terminal == live && reflect.DeepEqual(tab.Driving, driving) {
 		return
 	}
 	if tab.State != TabGone && !alive {
@@ -253,6 +263,11 @@ func (m *Manager) reconcileTerminal(sh *shellState, tab Tab, sessions map[string
 	}
 	if err := m.store.UpdateTab(tab.ID, TabUpdate{State: &state, Terminal: &live}); err != nil && !isMissing(err) {
 		slog.Error("update terminal tab failed", "code", CodeInternal, "tab", tab.ID, "err", err)
+	}
+	if !reflect.DeepEqual(tab.Driving, driving) {
+		if err := m.store.SetDriving(tab.ID, driving); err != nil && !isMissing(err) {
+			slog.Error("update terminal tab failed", "code", CodeInternal, "tab", tab.ID, "err", err)
+		}
 	}
 }
 

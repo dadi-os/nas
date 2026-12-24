@@ -54,7 +54,7 @@ func TestTmuxConnStreamsInputOutputResizeAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := shellTerminals{t: th, runner: runner, bus: newChangeBus()}
+	st := shellTerminals{t: th, runner: runner}
 	id, _, err := st.Create("")
 	if err != nil {
 		t.Fatal(err)
@@ -141,14 +141,13 @@ type sinkCloser struct{ bytes.Buffer }
 
 func (*sinkCloser) Close() error { return nil }
 
-func TestTypingIntoAShellIsTakeoverInputOnce(t *testing.T) {
-	var typed []string
+func TestTypingIntoAShellSendsItsBytesAndPausesNothing(t *testing.T) {
 	var sent sinkCloser
-	c := &tmuxConn{id: "t3", typed: func(id string) { typed = append(typed, id) }, stdin: &sent}
+	c := &tmuxConn{id: "t3", stdin: &sent}
 	if err := c.Write([]byte("ls")); err != nil {
 		t.Fatal(err)
 	}
-	if len(typed) != 1 || typed[0] != "t3" || sent.String() != "send-keys -t t3 -H 6c 73\n" {
-		t.Fatalf("typed %v, sent %q", typed, sent.String())
+	if sent.String() != "send-keys -t t3 -H 6c 73\n" {
+		t.Fatalf("sent %q", sent.String())
 	}
 }

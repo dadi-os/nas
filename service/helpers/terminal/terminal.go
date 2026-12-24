@@ -212,6 +212,15 @@ func (k *Kit) Halt(t *helpers.Task) error {
 	return k.closeTab(t)
 }
 
+// Interrupt cancels the command t's shell runs and leaves the shell alive. A task with no shell has
+// nothing to cancel.
+func (k *Kit) Interrupt(t *helpers.Task) error {
+	if t.Resource == "" {
+		return nil
+	}
+	return k.call(http.MethodPost, k.nas+"/terminals/"+t.Resource+"/interrupt", nil, nil)
+}
+
 // State is the shell's directory, its running background jobs, and the files touched.
 func (k *Kit) State(t *helpers.Task) string {
 	lines := []string{"Working directory: " + t.Cwd}

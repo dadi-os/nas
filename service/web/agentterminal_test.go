@@ -126,21 +126,26 @@ func TestClosingAnAgentTerminalTabEndsItsShell(t *testing.T) {
 func TestAgentTerminalTabShowsTheHelpersStatusAndEvents(t *testing.T) {
 	s := newShellAPI(t)
 	tab := agentTerminalTab(t, s, "researcher", "t-0000abcd", "t5")
-	for _, status := range []string{"working", "paused", "idle"} {
+	for _, status := range []string{"working", "idle", "asking"} {
 		s.terms.mu.Lock()
 		s.terms.helpers["t5"] = status
 		s.terms.mu.Unlock()
 		s.h.ReconcileShell()
 		eventually(t, status, func() bool {
 			e, ok := lastState(s, tab.ID)
-			return ok && e.Terminal != nil && e.Terminal.Helper == status && e.Terminal.Alive
+			return ok && e.Terminal != nil && e.Terminal.Helper == status && e.Terminal.Alive && (e.Driving != nil) == (status == "working")
 		})
+		if status == "working" {
+			if e, _ := lastState(s, tab.ID); e.Driving.Task != "task/terminal/t5" || e.Driving.Instruction != "job" {
+				t.Fatalf("driving %+v", e.Driving)
+			}
+		}
 	}
 	s.terms.set("t5", TerminalState{Busy: true})
 	s.h.ReconcileShell()
 	eventually(t, "busy", func() bool {
 		e, _ := lastState(s, tab.ID)
-		return e.Terminal != nil && e.Terminal.Busy && e.Terminal.Helper == "idle"
+		return e.Terminal != nil && e.Terminal.Busy && e.Terminal.Helper == "asking"
 	})
 	s.terms.mu.Lock()
 	delete(s.terms.sessions, "t5")

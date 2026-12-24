@@ -36,7 +36,8 @@ type terminalHost struct {
 	host     *hostRuntime
 	mu       sync.Mutex
 	createMu sync.Mutex
-	busy     map[string]struct{}
+	// busy holds a channel per session with an exec in flight; closing it interrupts that exec.
+	busy map[string]chan struct{}
 	// killGrace is how long a shell gets, after the command that outlived its timeout is
 	// killed, to print the exec marker before the session itself is ended.
 	killGrace time.Duration
@@ -47,7 +48,7 @@ type terminalHost struct {
 func newTerminalHost(host *hostRuntime, killGrace time.Duration) *terminalHost {
 	return &terminalHost{
 		host:      host,
-		busy:      make(map[string]struct{}),
+		busy:      make(map[string]chan struct{}),
 		killGrace: killGrace,
 	}
 }
@@ -312,6 +313,9 @@ type execResponse struct {
 	// Killed is true when the command outlived its timeout and its process group was killed;
 	// the shell is still usable.
 	Killed bool `json:"killed"`
+	// Interrupted is true when POST /terminals/{id}/interrupt ended the command; the shell is
+	// still usable.
+	Interrupted bool `json:"interrupted"`
 	// ShellEnded is true when the shell did not answer within killGrace of that kill and the
 	// session was ended with every process under it; the terminal id is gone.
 	ShellEnded bool `json:"shell_ended"`
@@ -369,7 +373,8 @@ func (t *terminalHost) handleExec(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusConflict, CodeBusy, "terminal is busy")
 		return
 	}
-	t.busy[id] = struct{}{}
+	stop := make(chan struct{})
+	t.busy[id] = stop
 	t.mu.Unlock()
 	defer func() {
 		t.mu.Lock()
@@ -395,7 +400,7 @@ func (t *terminalHost) handleExec(w http.ResponseWriter, r *http.Request) {
 
 	markerPrefix := execMarker + nonce + " "
 	var resp execResponse
-	code, output, capOut, ok, err := t.awaitMarker(id, execLine, markerPrefix, time.Now().Add(time.Duration(timeout)*time.Second))
+	code, output, capOut, ok, err := t.awaitMarker(id, execLine, markerPrefix, time.Now().Add(time.Duration(timeout)*time.Second), stop)
 	if err != nil {
 		writeTmuxError(w, r, id, err)
 		return
@@ -403,9 +408,15 @@ func (t *terminalHost) handleExec(w http.ResponseWriter, r *http.Request) {
 	if ok {
 		resp.ExitCode = &code
 	} else {
-		resp.TimedOut = true
+		resp.Interrupted = isClosed(stop)
+		resp.TimedOut = !resp.Interrupted
 		output = partialExecOutput(capOut, execLine)
 		resp.Killed, resp.ShellEnded = t.endCommand(id, execLine, markerPrefix, timeout)
+		if resp.Killed && resp.Interrupted {
+			slog.Warn("terminal command interrupted", "code", CodeCommandInterrupted, "terminal", id)
+		} else if resp.Killed {
+			slog.Warn("terminal command killed at its timeout", "code", CodeCommandTimeout, "terminal", id, "timeout_seconds", timeout)
+		}
 	}
 
 	truncated, trunc := truncateHeadTail(output, maxBytes)
@@ -414,9 +425,20 @@ func (t *terminalHost) handleExec(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// awaitMarker polls session id's pane until markerPrefix's exit-code line appears or deadline
-// passes. It returns the exit code and output when ok, and always the last capture.
-func (t *terminalHost) awaitMarker(id, execLine, markerPrefix string, deadline time.Time) (code int, output, capture string, ok bool, err error) {
+// isClosed reports whether stop is closed.
+func isClosed(stop <-chan struct{}) bool {
+	select {
+	case <-stop:
+		return true
+	default:
+		return false
+	}
+}
+
+// awaitMarker polls session id's pane until markerPrefix's exit-code line appears, deadline
+// passes or stop (nil for none) is closed. It returns the exit code and output when ok, and always
+// the last capture.
+func (t *terminalHost) awaitMarker(id, execLine, markerPrefix string, deadline time.Time, stop <-chan struct{}) (code int, output, capture string, ok bool, err error) {
 	for {
 		capture, err = t.tmuxOutput("capture-pane", "-p", "-J", "-t", id, "-S", "-")
 		if err != nil {
@@ -425,22 +447,21 @@ func (t *terminalHost) awaitMarker(id, execLine, markerPrefix string, deadline t
 		if code, output, ok = parseExecCapture(capture, execLine, markerPrefix); ok {
 			return code, output, capture, true, nil
 		}
-		if time.Now().After(deadline) {
+		if time.Now().After(deadline) || isClosed(stop) {
 			return 0, "", capture, false, nil
 		}
 		time.Sleep(execPollInterval)
 	}
 }
 
-// endCommand deals with a command that outlived its timeout: it kills the pane's foreground
+// endCommand deals with a command that outlived its timeout or was interrupted: it kills the pane's foreground
 // process group, then waits up to killGrace for the shell to print the exec marker. A shell
 // that does so is killed=true and stays; one that does not is ended with every process under
 // it (shellEnded=true), so a wedged shell is never left behind for the next exec to queue on.
 func (t *terminalHost) endCommand(id, execLine, markerPrefix string, timeout int) (killed, shellEnded bool) {
 	if err := t.killForeground(id); err != nil {
 		slog.Error("terminal foreground kill failed", "code", CodeInternal, "terminal", id, "err", err)
-	} else if _, _, _, ok, err := t.awaitMarker(id, execLine, markerPrefix, time.Now().Add(t.killGrace)); err == nil && ok {
-		slog.Warn("terminal command killed at its timeout", "code", CodeCommandTimeout, "terminal", id, "timeout_seconds", timeout)
+	} else if _, _, _, ok, err := t.awaitMarker(id, execLine, markerPrefix, time.Now().Add(t.killGrace), nil); err == nil && ok {
 		return true, false
 	}
 	if err := t.kill(id, true); err != nil {
@@ -726,6 +747,71 @@ func (t *terminalHost) handleKeys(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"sent": true})
 }
 
+type interruptResponse struct {
+	// Interrupted is true when a command was running and has been cancelled; false when nothing
+	// ran.
+	Interrupted bool `json:"interrupted"`
+	// Killed is true when the command did not stop on Ctrl-C within killGrace and its process
+	// group was killed.
+	Killed bool `json:"killed"`
+}
+
+// handleInterrupt is POST /terminals/{id}/interrupt: cancels the command running in the session
+// and leaves the shell alive. An exec in flight is ended through its own kill path, since Ctrl-C
+// would make the shell drop the line that prints the exec marker; any other foreground command
+// gets Ctrl-C, then the foreground process group is killed if the pane is still busy after
+// killGrace. With nothing running it answers interrupted false.
+func (t *terminalHost) handleInterrupt(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !t.requireSession(w, r, id) {
+		return
+	}
+	t.mu.Lock()
+	stop := t.busy[id]
+	if stop != nil && !isClosed(stop) {
+		close(stop)
+	}
+	t.mu.Unlock()
+	if stop != nil {
+		writeJSON(w, http.StatusOK, interruptResponse{Interrupted: true})
+		return
+	}
+	busy, err := t.isPaneBusy(id)
+	if err != nil {
+		writeTmuxError(w, r, id, err)
+		return
+	}
+	if !busy {
+		writeJSON(w, http.StatusOK, interruptResponse{})
+		return
+	}
+	if err := t.tmuxCmd("send-keys", "-t", id, "C-c").Run(); err != nil {
+		writeError(w, r, http.StatusInternalServerError, CodeInternal, "send-keys: "+err.Error())
+		return
+	}
+	resp := interruptResponse{Interrupted: true}
+	for deadline := time.Now().Add(t.killGrace); ; time.Sleep(execPollInterval) {
+		if busy, err = t.isPaneBusy(id); err != nil {
+			writeTmuxError(w, r, id, err)
+			return
+		}
+		if !busy {
+			break
+		}
+		if time.Now().After(deadline) {
+			if err := t.killForeground(id); err != nil {
+				writeError(w, r, http.StatusInternalServerError, CodeInternal, err.Error())
+				return
+			}
+			resp.Killed = true
+			slog.Warn("terminal command ignored Ctrl-C; its process group was killed", "code", CodeInterruptEscalated, "terminal", id)
+			break
+		}
+	}
+	slog.Info("terminal command interrupted", "code", CodeCommandInterrupted, "terminal", id)
+	writeJSON(w, http.StatusOK, resp)
+}
+
 // handleDelete is DELETE /terminals/{id}: kills the session. With ?tree=true every process the
 // shell started, background jobs included, is killed with it. A session that is already gone
 // is a success.
@@ -773,6 +859,7 @@ func (t *terminalHost) register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /terminals/{id}/exec", t.handleExec)
 	mux.HandleFunc("GET /terminals/{id}/capture", t.handleCapture)
 	mux.HandleFunc("POST /terminals/{id}/keys", t.handleKeys)
+	mux.HandleFunc("POST /terminals/{id}/interrupt", t.handleInterrupt)
 	mux.HandleFunc("DELETE /terminals/{id}", t.handleDelete)
 }
 

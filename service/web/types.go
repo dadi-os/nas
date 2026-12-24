@@ -103,8 +103,8 @@ type Workspace struct {
 	Permissions map[string]string `json:"permissions,omitempty"`
 }
 
-// Driving says a browser helper is working on an agent tab: the run (task/browser/<id>, the id
-// POST /tasks/browser/<id>/interrupt takes), when it started and the instruction it was
+// Driving says a helper is working on an agent tab: the run (task/browser/<id> or
+// task/terminal/<id>, the id POST /tasks/<kind>/<id>/interrupt takes), when it started and the instruction it was
 // steered with, cut to 500 characters. It is present only while the run works and is not
 // stored: a restart clears it.
 type Driving struct {
@@ -183,7 +183,8 @@ type Tab struct {
 	// ExpiresAt is LastUsedAt plus 1 hour for an agent tab and plus 36 hours for a user tab;
 	// omitted for a pinned tab.
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
-	// Driving is present while a browser helper works on the tab.
+	// Driving is present while a helper works on the tab: a browser run, or a terminal task's loop on
+	// the tab of its shell.
 	Driving *Driving `json:"driving,omitempty"`
 	// LastOpenedAt, Scroll, History and HistoryIndex belong to a local tab. LastOpenedAt is when
 	// a device last opened (lit) the pointer and is the expiry clock: ExpiresAt is LastOpenedAt
@@ -208,7 +209,8 @@ type Tab struct {
 // TerminalLive is what the box knows of a terminal tab's tmux session while it runs: Busy is true
 // while a command, or an exec of an agent, occupies it, and Cwd is the shell's working directory.
 // Helper is present on the terminal tab of a helper task's shell and is that task's status:
-// working, paused (Ankur took the shell by typing into it), idle or asking.
+// working, idle or asking. While it is working the tab also carries Driving, whose task is the id
+// POST /tasks/terminal/<id>/interrupt takes. Typing into the terminal changes neither.
 type TerminalLive struct {
 	Alive  bool   `json:"alive"`
 	Busy   bool   `json:"busy"`

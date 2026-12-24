@@ -116,11 +116,15 @@ func (f *fakeTerminals) List() (map[string]TerminalState, error) {
 	}
 	return out, nil
 }
-func (f *fakeTerminals) Helper(id string) (string, bool) {
+func (f *fakeTerminals) Helper(id string) (HelperState, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	status, ok := f.helpers[id]
-	return status, ok
+	state := HelperState{Status: status}
+	if status == "working" {
+		state.Driving = &Driving{Task: "task/terminal/" + id, Since: time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC), Instruction: "job"}
+	}
+	return state, ok
 }
 func (f *fakeTerminals) Attach(id string, cols, rows int) (TerminalConn, error) {
 	f.mu.Lock()

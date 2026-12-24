@@ -23,14 +23,16 @@ func testWorkspace(t *testing.T) Workspace {
 // fakeKit is a Kit that records wakes, sleeps and calls; Call signals started, then blocks on
 // gate, when they are set.
 type fakeKit struct {
-	mu      sync.Mutex
-	wakes   int
-	sleeps  int
-	halts   int
-	calls   []string
-	room    func() bool
-	gate    chan struct{}
-	started chan struct{}
+	mu     sync.Mutex
+	wakes  int
+	sleeps int
+	halts  int
+	// interrupts counts Interrupt calls.
+	interrupts int
+	calls      []string
+	room       func() bool
+	gate       chan struct{}
+	started    chan struct{}
 	// wakeGate, when set, holds every Wake until it is closed.
 	wakeGate chan struct{}
 	// sleepGate, when set, holds every Sleep until it is closed; sleeping reports each Sleep that began.
@@ -83,6 +85,12 @@ func (k *fakeKit) Sleep(t *Task) error {
 	k.sleeps++
 	k.mu.Unlock()
 	t.Tab = ""
+	return nil
+}
+func (k *fakeKit) Interrupt(t *Task) error {
+	k.mu.Lock()
+	k.interrupts++
+	k.mu.Unlock()
 	return nil
 }
 func (k *fakeKit) Halt(t *Task) error { k.mu.Lock(); k.halts++; k.mu.Unlock(); return nil }
@@ -477,480 +485,6 @@ func waitStatus(t *testing.T, r *Runner, kind, id string, want Status) {
 	}
 }
 
-func TestDrivePausesAtTheBoundaryAndHandBackResumesWithTheNote(t *testing.T) {
-	kit := &fakeKit{gate: make(chan struct{}), started: make(chan struct{}, 4)}
-	dwar := &fakeDwar{script: [][]Block{
-		{use("u1", "run", map[string]any{"command": "login"})},
-		{use("u2", "finish", map[string]any{"answer": "carried on"})},
-	}}
-	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "sign in", Where{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	<-kit.started
-	if !r.Drive("terminal", "t1") {
-		t.Fatal("first input did not pause a working helper")
-	}
-	if r.Drive("terminal", "t1") {
-		t.Fatal("a second input changed the task again")
-	}
-	close(kit.gate)
-	time.Sleep(100 * time.Millisecond)
-	if got, _ := r.Get("terminal", view.ID); got.Status != StatusPaused {
-		t.Fatalf("status %s, want paused", got.Status)
-	}
-	if len(dwar.requests) != 1 {
-		t.Fatalf("a model turn started after the pause: %d requests", len(dwar.requests))
-	}
-	if len(kit.calls) != 1 {
-		t.Fatalf("the in-flight call did not finish: %v", kit.calls)
-	}
-	if _, err := r.Resume("terminal", view.ID, "I signed in by hand"); err != nil {
-		t.Fatal(err)
-	}
-	waitReport(t, reports)
-	last := dwar.requests[1].Messages[len(dwar.requests[1].Messages)-1]
-	text := fmt.Sprint(last.Content)
-	for _, want := range []string{"tool_result", "[Hand back from Ankur]", "I signed in by hand", "cwd /home", "summary of what Ankur did", "Look at the terminal again"} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("resume turn lacks %q: %s", want, text)
-		}
-	}
-	if strings.Contains(text, "not replayed") {
-		t.Fatalf("a summary was given, yet the turn says nothing is known: %s", text)
-	}
-}
-
-func TestPauseDropsAModelAnswerThatArrivesAfterIt(t *testing.T) {
-	kit := &fakeKit{}
-	dwar := &fakeDwar{hold: make(chan struct{}), script: [][]Block{
-		{use("u1", "finish", map[string]any{"answer": "too early"})},
-		{use("u2", "finish", map[string]any{"answer": "after the hand back"})},
-	}}
-	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", Where{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitRequests(t, dwar, 1)
-	if _, err := r.Pause("terminal", view.ID); err != nil {
-		t.Fatal(err)
-	}
-	dwar.hold <- struct{}{}
-	select {
-	case rep := <-reports:
-		t.Fatalf("a paused helper reported %+v", rep)
-	case <-time.After(300 * time.Millisecond):
-	}
-	if _, err := r.Resume("terminal", view.ID, ""); err != nil {
-		t.Fatal(err)
-	}
-	go func() { dwar.hold <- struct{}{} }()
-	if rep := waitReport(t, reports); rep.Text != "after the hand back" {
-		t.Fatalf("report %+v", rep)
-	}
-	plain := fmt.Sprint(dwar.requests[1].Messages)
-	if !strings.Contains(plain, "[Resumed after Ankur drove]") || !strings.Contains(plain, "not replayed to you") {
-		t.Fatalf("no plain resume turn: %v", dwar.requests[1].Messages)
-	}
-}
-
-func TestPauseAnswersTheCallsAfterTheRunningOneAsNotRun(t *testing.T) {
-	kit := &fakeKit{gate: make(chan struct{}), started: make(chan struct{}, 4)}
-	dwar := &fakeDwar{script: [][]Block{
-		{use("u1", "run", map[string]any{"command": "one"}), use("u2", "run", map[string]any{"command": "two"})},
-		{use("u3", "finish", map[string]any{"answer": "ok"})},
-	}}
-	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", Where{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	<-kit.started
-	r.Drive("terminal", "t1")
-	close(kit.gate)
-	waitStatus(t, r, "terminal", view.ID, StatusPaused)
-	if _, err := r.Resume("terminal", view.ID, ""); err != nil {
-		t.Fatal(err)
-	}
-	waitReport(t, reports)
-	if len(kit.calls) != 1 {
-		t.Fatalf("the second call ran after the pause: %v", kit.calls)
-	}
-	resumed := fmt.Sprint(dwar.requests[1].Messages)
-	if strings.Count(resumed, "[not run]") != 1 || !strings.Contains(resumed, "u2") {
-		t.Fatalf("second call not answered as not run: %s", resumed)
-	}
-}
-
-func TestSteerWhilePausedIsHeldUntilResume(t *testing.T) {
-	kit := &fakeKit{}
-	dwar := &fakeDwar{hold: make(chan struct{}), script: [][]Block{
-		{use("u1", "finish", map[string]any{"answer": "ignored"})},
-		{use("u2", "finish", map[string]any{"answer": "used the held steer"})},
-	}}
-	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", Where{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitRequests(t, dwar, 1)
-	if _, err := r.Pause("terminal", view.ID); err != nil {
-		t.Fatal(err)
-	}
-	held, err := r.Steer("terminal", view.ID, "agent-b", "also check the footer")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if held.Status != StatusPaused {
-		t.Fatalf("steer changed a paused task to %s", held.Status)
-	}
-	dwar.hold <- struct{}{}
-	time.Sleep(100 * time.Millisecond)
-	if len(dwar.requests) != 1 {
-		t.Fatalf("a held steer started a model turn: %d requests", len(dwar.requests))
-	}
-	if _, err := r.Resume("terminal", view.ID, ""); err != nil {
-		t.Fatal(err)
-	}
-	go func() { dwar.hold <- struct{}{} }()
-	rep := waitReport(t, reports)
-	if rep.AgentID != "agent-b" || !strings.Contains(fmt.Sprint(dwar.requests[1].Messages), "also check the footer") {
-		t.Fatalf("held steer not delivered: report %+v", rep)
-	}
-}
-
-func TestStopSleepsAPausedTaskAndTellsItsAgent(t *testing.T) {
-	kit := &fakeKit{}
-	dwar := &fakeDwar{hold: make(chan struct{}), script: [][]Block{{use("u1", "finish", map[string]any{"answer": "x"})}}}
-	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", Where{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitRequests(t, dwar, 1)
-	if _, err := r.Pause("terminal", view.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.Steer("terminal", view.ID, "agent-a", "hurry"); err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		dwar.hold <- struct{}{}
-	}()
-	stopped, err := r.Stop("terminal", view.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rep := waitReport(t, reports)
-	if stopped.Status != StatusAsleep || kit.sleeps != 1 {
-		t.Fatalf("status %s, sleeps %d", stopped.Status, kit.sleeps)
-	}
-	if rep.State != "stopped" || rep.AgentID != "agent-a" || !strings.Contains(rep.Text, "1 steer(s)") {
-		t.Fatalf("report %+v", rep)
-	}
-	if len(dwar.requests) != 1 {
-		t.Fatalf("the stopped loop went on: %d requests", len(dwar.requests))
-	}
-}
-
-func TestPauseResumeAndStopRefuseTheWrongStatus(t *testing.T) {
-	kit := &fakeKit{}
-	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "done"})}}}
-	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", Where{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitReport(t, reports)
-	waitStatus(t, r, "terminal", view.ID, StatusIdle)
-	for name, call := range map[string]func() error{
-		"resume": func() error { _, err := r.Resume("terminal", view.ID, ""); return err },
-		"stop":   func() error { _, err := r.Stop("terminal", view.ID); return err },
-	} {
-		var e Error
-		if err := call(); !errors.As(err, &e) || e.Status != http.StatusConflict || e.Code != "conflict" {
-			t.Errorf("%s on an idle task: %v", name, err)
-		}
-	}
-	r.Sweep(time.Now().Add(2 * time.Minute))
-	waitStatus(t, r, "terminal", view.ID, StatusAsleep)
-	for name, call := range map[string]func() error{
-		"pause":  func() error { _, err := r.Pause("terminal", view.ID); return err },
-		"resume": func() error { _, err := r.Resume("terminal", view.ID, ""); return err },
-		"stop":   func() error { _, err := r.Stop("terminal", view.ID); return err },
-	} {
-		var e Error
-		if err := call(); !errors.As(err, &e) || e.Status != http.StatusConflict || e.Code != "conflict" {
-			t.Errorf("%s on an asleep task: %v", name, err)
-		}
-	}
-	if _, err := r.Pause("terminal", "nope"); err == nil {
-		t.Error("paused a task that does not exist")
-	}
-}
-
-func TestDriveIgnoresResourcesNoAwakeTaskHolds(t *testing.T) {
-	kit := &fakeKit{}
-	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "done"})}}}
-	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", Where{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitReport(t, reports)
-	waitStatus(t, r, "terminal", view.ID, StatusIdle)
-	if r.Drive("terminal", "other") || r.Drive("browser", "t1") {
-		t.Fatal("input for a resource no task holds changed a task")
-	}
-	if got, _ := r.Get("terminal", view.ID); got.Status != StatusIdle {
-		t.Fatalf("status %s", got.Status)
-	}
-}
-
-func TestDriveTakesAnIdleTaskAndHoldsSteersUntilHandBack(t *testing.T) {
-	kit := &fakeKit{}
-	dwar := &fakeDwar{script: [][]Block{
-		{use("u1", "finish", map[string]any{"answer": "first"})},
-		{use("u2", "finish", map[string]any{"answer": "after the hand back"})},
-	}}
-	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", Where{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitReport(t, reports)
-	waitStatus(t, r, "terminal", view.ID, StatusIdle)
-	if !r.Drive("terminal", "t1") {
-		t.Fatal("input did not take an idle task")
-	}
-	if r.Drive("terminal", "t1") {
-		t.Fatal("a second input changed the task again")
-	}
-	held, err := r.Steer("terminal", view.ID, "agent-b", "check the footer")
-	if err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(100 * time.Millisecond)
-	if held.Status != StatusPaused || len(dwar.requests) != 1 {
-		t.Fatalf("steer started work on a task Ankur holds: %s, %d requests", held.Status, len(dwar.requests))
-	}
-	if _, err := r.Resume("terminal", view.ID, "I fixed the header"); err != nil {
-		t.Fatal(err)
-	}
-	rep := waitReport(t, reports)
-	if rep.AgentID != "agent-b" || rep.Text != "after the hand back" {
-		t.Fatalf("report %+v", rep)
-	}
-	turn := fmt.Sprint(dwar.requests[1].Messages[len(dwar.requests[1].Messages)-1].Content)
-	for _, want := range []string{"[Hand back from Ankur]", "I fixed the header", "[Steer from agent-b]", "check the footer", "cwd /home"} {
-		if !strings.Contains(turn, want) {
-			t.Fatalf("hand back turn lacks %q: %s", want, turn)
-		}
-	}
-}
-
-func TestHandBackOfAnIdleOrAskingTaskWithNoSteerKeepsItsStatusAndNote(t *testing.T) {
-	kit := &fakeKit{}
-	dwar := &fakeDwar{script: [][]Block{
-		{use("u1", "ask", map[string]any{"question": "which account?"})},
-		{use("u2", "finish", map[string]any{"answer": "used the note"})},
-	}}
-	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", Where{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitReport(t, reports)
-	waitStatus(t, r, "terminal", view.ID, StatusAsking)
-	if !r.Drive("terminal", "t1") {
-		t.Fatal("input did not take an asking task")
-	}
-	back, err := r.Resume("terminal", view.ID, "the account is the work one")
-	if err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(100 * time.Millisecond)
-	if back.Status != StatusAsking || len(dwar.requests) != 1 {
-		t.Fatalf("hand back with no steer: %s, %d requests", back.Status, len(dwar.requests))
-	}
-	if _, err := r.Steer("terminal", view.ID, "agent-a", "go on"); err != nil {
-		t.Fatal(err)
-	}
-	waitReport(t, reports)
-	turn := fmt.Sprint(dwar.requests[1].Messages[len(dwar.requests[1].Messages)-1].Content)
-	for _, want := range []string{"the account is the work one", "go on"} {
-		if !strings.Contains(turn, want) {
-			t.Fatalf("next turn lacks %q: %s", want, turn)
-		}
-	}
-}
-
-func TestPauseTakesAnIdleTask(t *testing.T) {
-	kit := &fakeKit{}
-	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "done"})}}}
-	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", Where{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitReport(t, reports)
-	waitStatus(t, r, "terminal", view.ID, StatusIdle)
-	paused, err := r.Pause("terminal", view.ID)
-	if err != nil || paused.Status != StatusPaused {
-		t.Fatalf("pause of an idle task: %+v, %v", paused, err)
-	}
-	back, err := r.Resume("terminal", view.ID, "")
-	if err != nil || back.Status != StatusIdle {
-		t.Fatalf("resume of a paused idle task: %+v, %v", back, err)
-	}
-}
-
-func TestStopOfAnIdleTaskSleepsItAndReportsOnlyDroppedSteers(t *testing.T) {
-	kit := &fakeKit{}
-	dwar := &fakeDwar{script: [][]Block{
-		{use("u1", "finish", map[string]any{"answer": "first"})},
-		{use("u2", "finish", map[string]any{"answer": "second"})},
-	}}
-	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", Where{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitReport(t, reports)
-	waitStatus(t, r, "terminal", view.ID, StatusIdle)
-	r.Drive("terminal", "t1")
-	stopped, err := r.Stop("terminal", view.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case rep := <-reports:
-		t.Fatalf("stopping a task that had already reported sent %+v", rep)
-	case <-time.After(100 * time.Millisecond):
-	}
-	if stopped.Status != StatusAsleep || kit.sleeps != 1 {
-		t.Fatalf("status %s, sleeps %d", stopped.Status, kit.sleeps)
-	}
-	if _, err := r.Steer("terminal", view.ID, "agent-a", "again"); err != nil {
-		t.Fatal(err)
-	}
-	waitReport(t, reports)
-	waitStatus(t, r, "terminal", view.ID, StatusIdle)
-	r.Drive("terminal", "t1")
-	if _, err := r.Steer("terminal", view.ID, "agent-b", "while he drove"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.Stop("terminal", view.ID); err != nil {
-		t.Fatal(err)
-	}
-	rep := waitReport(t, reports)
-	if rep.State != "stopped" || rep.AgentID != "agent-b" || !strings.Contains(rep.Text, "1 steer(s)") {
-		t.Fatalf("report %+v", rep)
-	}
-}
-
-func TestPausedIdleTaskStaysPausedAndSaysNothing(t *testing.T) {
-	kit := &fakeKit{}
-	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "done"})}}}
-	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", Where{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitReport(t, reports)
-	waitStatus(t, r, "terminal", view.ID, StatusIdle)
-	r.Drive("terminal", "t1")
-	r.Sweep(time.Now().Add(pauseNoticeAfter + time.Minute))
-	if got, _ := r.Get("terminal", view.ID); got.Status != StatusPaused || len(dwar.requests) != 1 {
-		t.Fatalf("takeover of an idle task: %s, %d requests", got.Status, len(dwar.requests))
-	}
-	select {
-	case rep := <-reports:
-		t.Fatalf("an idle task's agent was told: %+v", rep)
-	default:
-	}
-}
-
-func TestPausedWorkingTaskTellsItsAgentOnceAndNothingResumesIt(t *testing.T) {
-	kit := &fakeKit{idle: time.Hour}
-	dwar := &fakeDwar{hold: make(chan struct{}), script: [][]Block{
-		{use("u0", "finish", map[string]any{"answer": "dropped: it arrived after the pause"})},
-		{use("u1", "finish", map[string]any{"answer": "after the hand back"})},
-	}}
-	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", Where{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitRequests(t, dwar, 1)
-	if _, err := r.Pause("terminal", view.ID); err != nil {
-		t.Fatal(err)
-	}
-	dwar.hold <- struct{}{}
-	r.Sweep(time.Now().Add(pauseNoticeAfter - time.Minute))
-	if got, _ := r.Get("terminal", view.ID); got.Status != StatusPaused || kit.sleeps != 0 {
-		t.Fatalf("paused task after %s of quiet: %s, sleeps %d", pauseNoticeAfter-time.Minute, got.Status, kit.sleeps)
-	}
-	r.Sweep(time.Now().Add(pauseNoticeAfter + time.Minute))
-	rep := waitReport(t, reports)
-	if rep.State != "needs_input" || rep.AgentID != "agent-a" || !strings.Contains(rep.Text, "paused") {
-		t.Fatalf("notice %+v", rep)
-	}
-	r.Sweep(time.Now().Add(kit.idle - time.Minute))
-	if kit.sleepCount() != 0 {
-		t.Fatal("a paused task keeps its resource for the hour after Ankur's last input")
-	}
-	for deadline := time.Now().Add(2 * time.Second); kit.sleepCount() == 0 && time.Now().Before(deadline); {
-		r.Sweep(time.Now().Add(kit.idle + time.Minute))
-		time.Sleep(10 * time.Millisecond)
-	}
-	r.Sweep(time.Now().Add(2 * kit.idle))
-	if got, _ := r.Get("terminal", view.ID); got.Status != StatusPaused || len(dwar.requests) != 1 || kit.sleepCount() != 1 {
-		t.Fatalf("after the notice: %s, %d requests, %d sleeps (the resource sleeps once, the task stays paused)", got.Status, len(dwar.requests), kit.sleepCount())
-	}
-	select {
-	case again := <-reports:
-		t.Fatalf("a second notice: %+v", again)
-	default:
-	}
-	if _, err := r.Resume("terminal", view.ID, ""); err != nil {
-		t.Fatal(err)
-	}
-	go func() { dwar.hold <- struct{}{} }()
-	if rep := waitReport(t, reports); rep.Text != "after the hand back" {
-		t.Fatalf("report %+v", rep)
-	}
-	if kit.wakeCount() != 2 {
-		t.Fatalf("the hand back did not wake the slept resource: %d wakes", kit.wakeCount())
-	}
-}
-
-func TestPausedIdleTaskSleepsItsResourceAndAsleepWhenHandedBack(t *testing.T) {
-	kit := &fakeKit{}
-	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "done"})}}}
-	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", Where{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitReport(t, reports)
-	waitStatus(t, r, "terminal", view.ID, StatusIdle)
-	r.Drive("terminal", "t1")
-	r.Sweep(time.Now().Add(pauseNoticeAfter + time.Minute))
-	if got, _ := r.Get("terminal", view.ID); got.Status != StatusPaused || kit.sleepCount() != 1 {
-		t.Fatalf("abandoned takeover: %s, %d sleeps", got.Status, kit.sleepCount())
-	}
-	if got, err := r.Resume("terminal", view.ID, ""); err != nil || got.Status != StatusAsleep {
-		t.Fatalf("hand back of a slept idle task: %+v, %v", got, err)
-	}
-	if kit.wakeCount() != 1 {
-		t.Fatalf("a hand back with nothing to do woke the resource: %d wakes", kit.wakeCount())
-	}
-}
-
 func TestTextOnlyTurnsAreNudgedNeverFailed(t *testing.T) {
 	kit := &fakeKit{}
 	text := []Block{{"type": "text", "text": "thinking aloud"}}
@@ -962,28 +496,6 @@ func TestTextOnlyTurnsAreNudgedNeverFailed(t *testing.T) {
 	if rep := waitReport(t, reports); rep.State != "done" {
 		t.Fatalf("report %+v", rep)
 	}
-}
-
-func TestPausedTaskReloadsAsleepAfterRestart(t *testing.T) {
-	kit := &fakeKit{}
-	dwar := &fakeDwar{hold: make(chan struct{}), script: [][]Block{{use("u1", "finish", map[string]any{"answer": "x"})}}}
-	r, _, dir := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", Where{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitRequests(t, dwar, 1)
-	if _, err := r.Pause("terminal", view.ID); err != nil {
-		t.Fatal(err)
-	}
-	reloaded, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, nil, func(Report) {})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, err := reloaded.Get("terminal", view.ID); err != nil || got.Status != StatusAsleep {
-		t.Fatalf("reloaded %+v, %v", got, err)
-	}
-	dwar.hold <- struct{}{}
 }
 
 func TestHaltEndsAWorkingTaskAndALaterSteerRevivesItWithItsHistory(t *testing.T) {
@@ -1069,6 +581,120 @@ func TestHaltOfAnIdleOrStoppedTaskIsQuietAndRepeatable(t *testing.T) {
 	}
 	if got, err := reloaded.Get("terminal", view.ID); err != nil || got.Status != StatusStopped {
 		t.Fatalf("stopped task after restart: %+v %v", got, err)
+	}
+}
+
+func TestInterruptCancelsTheCommandEndsTheRunWithTheReportAndKeepsTheShell(t *testing.T) {
+	kit := &fakeKit{gate: make(chan struct{}), started: make(chan struct{}, 4)}
+	dwar := &fakeDwar{script: [][]Block{
+		{use("u1", "run", map[string]any{"command": "sleep 99"}), use("u2", "run", map[string]any{"command": "after"})},
+		{use("u3", "finish", map[string]any{"answer": "next steer"})},
+	}}
+	r, reports, _ := newTestRunner(t, kit, dwar)
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-kit.started
+	if _, err := r.Interrupt("terminal", view.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Interrupt("terminal", view.ID); err != nil {
+		t.Fatalf("a second interrupt of a run being interrupted: %v", err)
+	}
+	close(kit.gate)
+	rep := waitReport(t, reports)
+	if rep.State != StateInterrupted || rep.AgentID != "agent-a" || !strings.HasPrefix(rep.Text, ReasonInterrupted) {
+		t.Fatalf("report %+v", rep)
+	}
+	got, _ := r.Get("terminal", view.ID)
+	if got.Status != StatusIdle || kit.interrupts != 1 || len(kit.calls) != 1 || len(dwar.requests) != 1 {
+		t.Fatalf("status %s, %d interrupts, calls %v, %d requests", got.Status, kit.interrupts, kit.calls, len(dwar.requests))
+	}
+	if _, err := r.Steer("terminal", view.ID, "agent-a", "go on"); err != nil {
+		t.Fatal(err)
+	}
+	if rep := waitReport(t, reports); rep.State != "done" || rep.Text != "next steer" {
+		t.Fatalf("next report %+v", rep)
+	}
+	if text := fmt.Sprint(dwar.requests[1].Messages); !strings.Contains(text, "[not run] Ankur interrupted") || kit.wakeCount() != 1 {
+		t.Fatalf("the skipped call was not answered as not run, or the shell was woken again: %s", text)
+	}
+}
+
+func TestInterruptDuringAModelTurnDropsItsAnswer(t *testing.T) {
+	kit := &fakeKit{}
+	dwar := &fakeDwar{hold: make(chan struct{}), script: [][]Block{{use("u1", "run", map[string]any{"command": "x"})}}}
+	r, reports, _ := newTestRunner(t, kit, dwar)
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitRequests(t, dwar, 1)
+	if _, err := r.Interrupt("terminal", view.ID); err != nil {
+		t.Fatal(err)
+	}
+	dwar.hold <- struct{}{}
+	if rep := waitReport(t, reports); rep.State != StateInterrupted {
+		t.Fatalf("report %+v", rep)
+	}
+	if len(kit.calls) != 0 {
+		t.Fatalf("a tool ran after the interrupt: %v", kit.calls)
+	}
+}
+
+func TestInterruptRouteRefusesATaskThatIsNotWorking(t *testing.T) {
+	kit := &fakeKit{}
+	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "x"})}}}
+	r, reports, _ := newTestRunner(t, kit, dwar)
+	view, err := r.Start("terminal", "agent-a", "job", Where{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitReport(t, reports)
+	mux := http.NewServeMux()
+	r.Register(mux, func(w http.ResponseWriter, _ *http.Request, status int, code, msg string) {
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"type": code, "message": msg}})
+	}, func(w http.ResponseWriter, status int, v any) {
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(v)
+	})
+	post := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, nil))
+		return rec
+	}
+	if rec := post("/tasks/terminal/" + view.ID + "/interrupt"); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"type":"conflict"`) {
+		t.Fatalf("idle task %d %s", rec.Code, rec.Body)
+	}
+	if rec := post("/tasks/terminal/nope/interrupt"); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown task %d", rec.Code)
+	}
+	if kit.interrupts != 0 {
+		t.Fatalf("%d interrupts reached an idle shell", kit.interrupts)
+	}
+	for _, gone := range []string{"pause", "resume", "stop"} {
+		if rec := post("/tasks/terminal/" + view.ID + "/" + gone); rec.Code == http.StatusOK {
+			t.Fatalf("%s still answers", gone)
+		}
+	}
+}
+
+func TestHolderShowsTheRunOnlyWhileTheTaskWorks(t *testing.T) {
+	kit := &fakeKit{gate: make(chan struct{}), started: make(chan struct{}, 4)}
+	dwar := &fakeDwar{script: [][]Block{{use("u1", "run", map[string]any{"command": "x"})}, {use("u2", "finish", map[string]any{"answer": "x"})}}}
+	r, reports, _ := newTestRunner(t, kit, dwar)
+	view, _ := r.Start("terminal", "agent-a", "first steer", Where{})
+	<-kit.started
+	status, driving, ok := r.Holder("terminal", "t1")
+	if !ok || status != StatusWorking || driving == nil || driving.Task != "task/terminal/"+view.ID || driving.Instruction != "first steer" || driving.Since.IsZero() {
+		t.Fatalf("working holder %q %+v %v", status, driving, ok)
+	}
+	close(kit.gate)
+	waitReport(t, reports)
+	if status, driving, ok = r.Holder("terminal", "t1"); !ok || status != StatusIdle || driving != nil {
+		t.Fatalf("idle holder %q %+v %v", status, driving, ok)
 	}
 }
 
@@ -1382,93 +1008,6 @@ func TestPromptOverTheLimitLosesWholeOldTurnsAndKeepsOpenSteers(t *testing.T) {
 	}
 }
 
-func TestTwoQuickResumesOfAParkedTaskStartOneLoop(t *testing.T) {
-	kit := &fakeKit{}
-	dwar := &fakeDwar{hold: make(chan struct{}), script: [][]Block{
-		{use("u0", "finish", map[string]any{"answer": "dropped"})},
-		{use("u1", "finish", map[string]any{"answer": "after the hand back"})},
-		{use("u2", "finish", map[string]any{"answer": "a second loop"})},
-	}}
-	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", Where{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitRequests(t, dwar, 1)
-	if _, err := r.Pause("terminal", view.ID); err != nil {
-		t.Fatal(err)
-	}
-	dwar.hold <- struct{}{}
-	for deadline := time.Now().Add(2 * time.Second); kit.sleepCount() == 0 && time.Now().Before(deadline); {
-		r.Sweep(time.Now().Add(2 * pauseNoticeAfter))
-		time.Sleep(10 * time.Millisecond)
-	}
-	waitReport(t, reports)
-	kit.wakeGate = make(chan struct{})
-	var wg sync.WaitGroup
-	for range 2 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if _, err := r.Resume("terminal", view.ID, ""); err != nil {
-				t.Error(err)
-			}
-		}()
-	}
-	time.Sleep(100 * time.Millisecond)
-	close(kit.wakeGate)
-	wg.Wait()
-	go func() { dwar.hold <- struct{}{} }()
-	if rep := waitReport(t, reports); rep.Text != "after the hand back" {
-		t.Fatalf("report %+v", rep)
-	}
-	time.Sleep(100 * time.Millisecond)
-	dwar.mu.Lock()
-	defer dwar.mu.Unlock()
-	if len(dwar.requests) != 2 {
-		t.Fatalf("%d requests, want 2: a second Resume started a second loop", len(dwar.requests))
-	}
-}
-
-func TestResumeDuringParkWaitsForTheParkAndWakesNothingStale(t *testing.T) {
-	kit := &fakeKit{sleepGate: make(chan struct{}), sleeping: make(chan struct{}, 1)}
-	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "done"})}}}
-	r, reports, _ := newTestRunner(t, kit, dwar)
-	view, err := r.Start("terminal", "agent-a", "job", Where{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitReport(t, reports)
-	waitStatus(t, r, "terminal", view.ID, StatusIdle)
-	r.Drive("terminal", "t1")
-	swept := make(chan struct{})
-	go func() {
-		r.Sweep(time.Now().Add(pauseNoticeAfter + time.Minute))
-		close(swept)
-	}()
-	<-kit.sleeping
-	resumed := make(chan View, 1)
-	go func() {
-		got, err := r.Resume("terminal", view.ID, "")
-		if err != nil {
-			t.Error(err)
-		}
-		resumed <- got
-	}()
-	time.Sleep(100 * time.Millisecond)
-	close(kit.sleepGate)
-	<-swept
-	if got := <-resumed; got.Status != StatusAsleep {
-		t.Fatalf("a hand back during the park left the task %s with a closed resource", got.Status)
-	}
-	r.mu.Lock()
-	parked := r.tasks["terminal/"+view.ID].parked
-	r.mu.Unlock()
-	if parked {
-		t.Fatal("parked is set on a task that is no longer paused")
-	}
-}
-
 func TestStatusAndHoldsReadATaskWithoutItsResource(t *testing.T) {
 	dir := t.TempDir()
 	saved := fmt.Sprintf(`{"id":"cccc3333","kind":"terminal","status":"idle","resource":"t4","last_activity":%q,"last_report":{"seq":7,"task":"task/terminal/cccc3333"},"memo":{},"history":[],"result_sizes":{},"result_order":[],"cleared":{}}`, time.Now().UTC().Format(time.RFC3339))
@@ -1490,7 +1029,7 @@ func TestStatusAndHoldsReadATaskWithoutItsResource(t *testing.T) {
 			t.Fatalf("%v: %v", missing, err)
 		}
 	}
-	holds := func(kind, resource string) bool { _, ok := r.Holder(kind, resource); return ok }
+	holds := func(kind, resource string) bool { _, _, ok := r.Holder(kind, resource); return ok }
 	if !holds("terminal", "t4") || holds("terminal", "t5") || holds("terminal", "") || holds("browser", "t4") {
 		t.Fatal("holds")
 	}

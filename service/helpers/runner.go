@@ -34,11 +34,6 @@ const (
 	// cleared receipt.
 	resultsMaxChars = 120_000
 	keptResultChars = 50_000
-	// pauseNoticeAfter is how long a paused task may go without input from Ankur before its
-	// agent, if it was working, is told once that it is still paused. Its resource is put to
-	// sleep later, at its kind's IdleSleep like any other. The task stays paused: nothing resumes
-	// it but his hand back.
-	pauseNoticeAfter = 30 * time.Minute
 	// promptLimitTokens is the ceiling of one model request: Anthropic prices a whole request
 	// at 5x once its prompt passes 100k tokens. When a request would pass promptLimitTokens -
 	// promptMarginTokens, the oldest turns leave in one jump down to promptTrimTokens under that,
@@ -59,8 +54,8 @@ const (
 	// noProgressAfter is how many turns in a row without new information bring the
 	// [no progress] fact, which tells the helper what it has seen and never what to do about it.
 	noProgressAfter = 3
-	// notRun is the result of a tool call the helper asked for after Ankur took over.
-	notRun = "[not run] Ankur took over before this ran. Look again before you act."
+	// notRun is the result of a tool call the helper asked for after Ankur interrupted it.
+	notRun = "[not run] Ankur interrupted before this ran. Look again before you act."
 	// purposeChars is how much of a task's purpose its view shows.
 	purposeChars = 120
 	// logLimitDefault and logLimitMax are the default and largest page of a task's log.
@@ -71,14 +66,13 @@ const (
 	textTurn        = "[continue] Text you write reaches no one. Take the next step with a tool, call ask for something only the steering agent can give, or call finish with the result."
 )
 
-// Status is where a task stands: its helper is working, paused while Ankur drives its
-// browser or terminal, idle after a finish, waiting on an answer it asked for, or asleep
-// with its resource stopped and its history kept, or stopped for good by Halt.
+// Status is where a task stands: its helper is working, idle after a finish, waiting on an
+// answer it asked for, or asleep with its resource stopped and its history kept, or stopped for
+// good by Halt.
 type Status string
 
 const (
 	StatusWorking Status = "working"
-	StatusPaused  Status = "paused"
 	StatusIdle    Status = "idle"
 	StatusAsking  Status = "asking"
 	StatusAsleep  Status = "asleep"
@@ -99,12 +93,14 @@ type Kit interface {
 	// Halt ends the task's resource and every process it started, including background
 	// jobs that survive Sleep. It is safe to repeat.
 	Halt(t *Task) error
+	// Interrupt cancels the command the task's helper has running in its resource and leaves the
+	// resource alive. It is safe when nothing runs.
+	Interrupt(t *Task) error
 	Call(t *Task, name string, input json.RawMessage) (string, error)
 	// State is the short state of the work: tabs and their pages, or directory and files touched.
 	State(t *Task) string
 	// IdleSleep is how long a task of this kind keeps its resource after the last action on it
-	// (a steer, a step of its helper, a report, Ankur's input or hand back) while no step runs:
-	// idle, asking or paused.
+	// (a steer, a step of its helper, a report) while no step runs: idle or asking.
 	IdleSleep() time.Duration
 	// Room reports whether there is memory to wake one more task of this kind.
 	Room() (bool, error)
@@ -141,21 +137,22 @@ type Task struct {
 	// finds it working and queues; it is never held by the loop itself.
 	wakeMu sync.Mutex
 	// loopDone is closed when the helper loop started with the task's last move to working
-	// ends; resuming is set while a hand back waits for that loop to end; pausedFrom is the
-	// status the task had when Ankur took it (working, idle or asking); pauseNoticed is set
-	// once its agent has been told it is still paused; parked is set once the sweep has put its
-	// resource to sleep while it stays paused. All five are guarded by the runner's lock and are
-	// not saved.
-	loopDone     chan struct{}
-	resuming     bool
-	pausedFrom   Status
-	pauseNoticed bool
-	parked       bool
+	// ends. workSince and instruction are when that loop started and the steer that started it;
+	// interruptedBy is the reason Ankur interrupted it, empty until he does. All four are guarded
+	// by the runner's lock and are not saved.
+	loopDone      chan struct{}
+	workSince     time.Time
+	instruction   string
+	interruptedBy string
 }
 
-// startLoop marks t working with a new loop about to run on it. Callers hold the runner's lock.
-func (t *Task) startLoop() {
+// startLoop marks t working with a new loop about to run on it for the steer instruction.
+// Callers hold the runner's lock.
+func (t *Task) startLoop(instruction string) {
 	t.Status = StatusWorking
+	t.workSince = time.Now().UTC()
+	t.instruction = clipRunes(instruction, instructionChars)
+	t.interruptedBy = ""
 	t.loopDone = make(chan struct{})
 }
 
@@ -187,8 +184,8 @@ type Steer struct {
 	Message string `json:"message"`
 }
 
-// Report is what a helper hands back. A terminal task's state is done, needs_input, failed or
-// stopped; a browser run's is done, needs, failed, did_not_finish or interrupted. Text is the answer
+// Report is what a helper hands back. A terminal task's state is done, needs_input, failed,
+// interrupted or stopped; a browser run's is done, needs, failed, did_not_finish or interrupted. Text is the answer
 // followed by one "Not read:" line per source the helper did not read. Detail is the absolute
 // path of the file holding what the helper put in its finish's detail, empty when it gave
 // none. Seq orders reports across all tasks since Nas started.
@@ -395,31 +392,8 @@ func (r *Runner) Register(mux *http.ServeMux, writeError func(http.ResponseWrite
 		}
 		writeJSON(w, http.StatusOK, view)
 	})
-	mux.HandleFunc("POST /tasks/{kind}/{id}/pause", func(w http.ResponseWriter, req *http.Request) {
-		view, err := r.Pause(req.PathValue("kind"), req.PathValue("id"))
-		if err != nil {
-			fail(w, req, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, view)
-	})
-	mux.HandleFunc("POST /tasks/{kind}/{id}/resume", func(w http.ResponseWriter, req *http.Request) {
-		var body struct {
-			Note string `json:"note"`
-		}
-		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-			writeError(w, req, http.StatusBadRequest, "invalid_request", "body must be {note?}")
-			return
-		}
-		view, err := r.Resume(req.PathValue("kind"), req.PathValue("id"), body.Note)
-		if err != nil {
-			fail(w, req, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, view)
-	})
-	mux.HandleFunc("POST /tasks/{kind}/{id}/stop", func(w http.ResponseWriter, req *http.Request) {
-		view, err := r.Stop(req.PathValue("kind"), req.PathValue("id"))
+	mux.HandleFunc("POST /tasks/{kind}/{id}/interrupt", func(w http.ResponseWriter, req *http.Request) {
+		view, err := r.Interrupt(req.PathValue("kind"), req.PathValue("id"))
 		if err != nil {
 			fail(w, req, err)
 			return
@@ -568,9 +542,8 @@ func (r *Runner) Start(kind, agent, message string, where Where) (View, error) {
 }
 
 // Steer gives task kind/id a message from agent: joined to its stream between steps while it
-// works, held until Ankur hands it back while he has it paused, or starting its next stretch
-// of work, after waking it when it sleeps or was stopped: a stopped task revives with its
-// history.
+// works, or starting its next stretch of work, after waking it when it sleeps or was stopped: a
+// stopped task revives with its history.
 func (r *Runner) Steer(kind, id, agent, message string) (View, error) {
 	kit, err := r.kit(kind)
 	if err != nil {
@@ -599,13 +572,13 @@ func (r *Runner) Steer(kind, id, agent, message string) (View, error) {
 	return r.steer(kit, t, agent, message)
 }
 
-// steer queues message for a working or paused helper, or appends it and starts the loop.
+// steer queues message for a working helper, or appends it and starts the loop.
 func (r *Runner) steer(kit Kit, t *Task, agent, message string) (View, error) {
 	r.mu.Lock()
 	t.SteeredBy = agent
 	t.LastActivity = time.Now().UTC()
-	r.record(t, entrySteer, &steerRow{From: agent, Message: clipRunes(message, logLongMax), Held: t.Status == StatusPaused, Start: len(t.History) == 0})
-	if t.Status == StatusWorking || t.Status == StatusPaused {
+	r.record(t, entrySteer, &steerRow{From: agent, Message: clipRunes(message, logLongMax), Start: len(t.History) == 0})
+	if t.Status == StatusWorking {
 		t.Pending = append(t.Pending, Steer{From: agent, Message: message})
 		r.mu.Unlock()
 		return r.view(kit, t), r.save(t)
@@ -616,7 +589,7 @@ func (r *Runner) steer(kit Kit, t *Task, agent, message string) (View, error) {
 	} else {
 		t.History = append(t.History, Message{Role: "user", Content: []Block{text}})
 	}
-	t.startLoop()
+	t.startLoop(message)
 	r.mu.Unlock()
 	if err := r.save(t); err != nil {
 		return View{}, err
@@ -640,48 +613,17 @@ func (r *Runner) find(kind, id string) (Kit, *Task, error) {
 	return kit, t, nil
 }
 
-// interrupted reports whether t is no longer working, which ends its helper loop at the next
-// boundary: Ankur paused it.
+// interrupted reports whether t is no longer working or Ankur interrupted it, which ends its
+// helper loop at the next boundary.
 func (r *Runner) interrupted(t *Task) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return t.Status != StatusWorking
+	return t.Status != StatusWorking || t.interruptedBy != ""
 }
 
-// conflict is the Error for a pause, resume or stop the task's status does not allow.
+// conflict is the Error for an interrupt the task's status does not allow.
 func conflict(t *Task, status Status, want string) Error {
 	return Error{http.StatusConflict, "conflict", fmt.Sprintf("task/%s/%s is %s; only %s", t.Kind, t.ID, status, want)}
-}
-
-// Drive records that Ankur is acting on the resource of kind that tasks hold (a tmux session): every awake task holding it counts the input as activity, so it neither
-// sleeps nor is forgotten while he drives, and a working helper is paused at its next boundary
-// while an idle or asking one is paused at once, so steers sent to it wait until he hands it
-// back. Tasks that hold other tabs are not touched. It reports whether a task changed status;
-// input for a resource no awake task holds changes nothing. It is called for every input event, so it only takes the runner's lock.
-func (r *Runner) Drive(kind, resource string) bool {
-	r.mu.Lock()
-	var paused []*Task
-	for _, candidate := range r.tasks {
-		if candidate.Kind != kind || candidate.Status == StatusAsleep || candidate.Status == StatusStopped || !r.holds(candidate, resource) {
-			continue
-		}
-		candidate.LastActivity = time.Now().UTC()
-		if candidate.Status == StatusPaused {
-			continue
-		}
-		candidate.pausedFrom = candidate.Status
-		candidate.pauseNoticed = false
-		candidate.parked = false
-		candidate.Status = StatusPaused
-		paused = append(paused, candidate)
-	}
-	r.mu.Unlock()
-	for _, t := range paused {
-		if err := r.save(t); err != nil {
-			slog.Error("helper save failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
-		}
-	}
-	return len(paused) > 0
 }
 
 // holds reports whether t holds resource, the terminal session it works in. Callers hold r.mu.
@@ -689,228 +631,35 @@ func (r *Runner) holds(t *Task, resource string) bool {
 	return t.Resource == resource
 }
 
-// Pause pauses task kind/id's helper: a working one takes no new step once the one under way
-// ends, and an idle or asking one holds the steers it is sent. Pausing a paused task changes
-// nothing; an asleep task is a conflict.
-func (r *Runner) Pause(kind, id string) (View, error) {
+// Interrupt cancels the command the working task kind/id's helper has running and ends its loop
+// at the next boundary: a model answer that arrives after it is dropped, and the calls after the
+// one running are answered as not run. The agent whose steer was in flight then gets a report of
+// state interrupted, the shell stays open and the task is idle for its next steer. Interrupting a
+// task already interrupted changes nothing; a task that is not working is a conflict.
+func (r *Runner) Interrupt(kind, id string) (View, error) {
 	kit, t, err := r.find(kind, id)
 	if err != nil {
 		return View{}, err
 	}
 	r.mu.Lock()
-	switch t.Status {
-	case StatusPaused:
-	case StatusWorking, StatusIdle, StatusAsking:
-		t.pausedFrom = t.Status
-		t.pauseNoticed = false
-		t.parked = false
-		t.Status = StatusPaused
-		t.LastActivity = time.Now().UTC()
-		r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "ankur took over"})
-	default:
+	if t.Status != StatusWorking {
 		status := t.Status
 		r.mu.Unlock()
-		return View{}, conflict(t, status, "an awake task can be paused")
+		return View{}, conflict(t, status, "a working task can be interrupted")
+	}
+	first := t.interruptedBy == ""
+	if first {
+		t.interruptedBy = ReasonInterrupted
+		r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "interrupt"})
 	}
 	r.mu.Unlock()
-	return r.view(kit, t), r.save(t)
-}
-
-// Resume hands a paused task back to its helper with the note Ankur wrote, if any, and the
-// state of the work as he left it, and starts its loop again. Steers held while he drove
-// join the same turn. The hand back waits for the paused loop to finish the step it was in,
-// so a task can stay paused for a moment after Resume answers, and a second Resume in that
-// moment changes nothing. A task that was idle or asking when he took it has no loop to
-// continue: see handBackIdle. A task that is not paused is a conflict.
-func (r *Runner) Resume(kind, id, note string) (View, error) {
-	kit, t, err := r.find(kind, id)
-	if err != nil {
-		return View{}, err
-	}
-	r.mu.Lock()
-	if t.Status != StatusPaused {
-		status := t.Status
-		r.mu.Unlock()
-		return View{}, conflict(t, status, "a paused task can be resumed")
-	}
-	if t.resuming {
-		r.mu.Unlock()
-		return r.view(kit, t), nil
-	}
-	t.resuming = true
-	if t.pausedFrom != StatusWorking {
-		r.mu.Unlock()
-		return r.handBackIdle(kit, t, note)
-	}
-	done := t.loopDone
-	r.mu.Unlock()
-	select {
-	case <-done:
-		return r.handBackNow(kit, t, note)
-	default:
-	}
-	go func() {
-		<-done
-		if _, err := r.handBackNow(kit, t, note); err != nil {
-			slog.Error("helper resume failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
+	if first {
+		if err := kit.Interrupt(t); err != nil {
+			slog.Error("helper interrupt failed", "code", "interrupt_failed", "task", "task/"+t.Kind+"/"+t.ID, "err", err)
+			return View{}, fmt.Errorf("interrupt task/%s/%s: %w", t.Kind, t.ID, err)
 		}
-	}()
-	return r.view(kit, t), nil
-}
-
-// handBackNow hands t back to its helper and starts its loop, unless a stop came first. t.wakeMu
-// keeps the sweep from putting the resource to sleep between the check for a parked resource
-// and the hand back.
-func (r *Runner) handBackNow(kit Kit, t *Task, note string) (View, error) {
-	t.wakeMu.Lock()
-	defer t.wakeMu.Unlock()
-	return r.handBackWorking(kit, t, note)
-}
-
-// handBackWorking wakes t's resource if it was parked, then hands t back and starts its loop.
-// resuming stays set until the hand back has run, so a second Resume changes nothing. The
-// caller holds t.wakeMu and has set resuming.
-func (r *Runner) handBackWorking(kit Kit, t *Task, note string) (View, error) {
-	r.mu.Lock()
-	if t.Status != StatusPaused || !t.resuming {
-		r.mu.Unlock()
-		return r.view(kit, t), nil
+		slog.Info("helper interrupted", "code", "helper_interrupted", "task", "task/"+t.Kind+"/"+t.ID)
 	}
-	parked := t.parked
-	r.mu.Unlock()
-	if parked {
-		if err := r.wake(kit, t); err != nil {
-			r.mu.Lock()
-			t.resuming = false
-			r.mu.Unlock()
-			return View{}, err
-		}
-	}
-	r.mu.Lock()
-	if t.Status != StatusPaused || !t.resuming {
-		r.mu.Unlock()
-		return r.view(kit, t), nil
-	}
-	t.parked = false
-	r.handBack(kit, t, note)
-	r.mu.Unlock()
-	if err := r.save(t); err != nil {
-		return View{}, err
-	}
-	go r.run(kit, t)
-	return r.view(kit, t), nil
-}
-
-// handBackIdle hands back a task that was idle or asking when Ankur took it. Its helper has no
-// loop to continue, so with no steer held it goes back to the status it had, and his note
-// waits in its history for the next steer; with steers held it starts the stretch they ask
-// for, preceded by his note and the state of the work, as a working task would. The caller has
-// set resuming.
-func (r *Runner) handBackIdle(kit Kit, t *Task, note string) (View, error) {
-	t.wakeMu.Lock()
-	defer t.wakeMu.Unlock()
-	r.mu.Lock()
-	if t.Status != StatusPaused || !t.resuming {
-		r.mu.Unlock()
-		return r.view(kit, t), nil
-	}
-	if len(t.Pending) > 0 {
-		r.mu.Unlock()
-		return r.handBackWorking(kit, t, note)
-	}
-	t.resuming = false
-	t.Status = t.pausedFrom
-	if t.parked {
-		t.Status, t.parked = StatusAsleep, false
-	}
-	t.LastActivity = time.Now().UTC()
-	r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "resume"})
-	if note = strings.TrimSpace(note); note != "" {
-		text := Block{"type": "text", "text": "[Hand back from Ankur]\n" + note}
-		if n := len(t.History); n > 0 && t.History[n-1].Role == "user" {
-			t.History[n-1].Content = append(t.History[n-1].Content, text)
-		} else {
-			t.History = append(t.History, Message{Role: "user", Content: []Block{text}})
-		}
-	}
-	r.mu.Unlock()
-	return r.view(kit, t), r.save(t)
-}
-
-// handBack gives a paused helper its loop back: a turn with the summary of what Ankur did
-// (or the plain fact that he drove, when there is none), and the state of the work now,
-// joined by the steers held while he drove. The task is working again. Callers hold r.mu.
-func (r *Runner) handBack(kit Kit, t *Task, summary string) {
-	head := "[Resumed after Ankur drove]"
-	follow := "Ankur used this terminal while you were paused. What he did is not replayed to you: look at it again before your next step."
-	if summary = strings.TrimSpace(summary); summary != "" {
-		head = "[Hand back from Ankur]\n" + summary
-		follow = "That is a summary of what Ankur did in this terminal while you were paused. Look at the terminal again before your next step."
-	}
-	blocks := []Block{{"type": "text", "text": fmt.Sprintf("%s\n\n%s\n\n[State of the work]\n%s", head, follow, kit.State(t))}}
-	for _, s := range t.Pending {
-		blocks = append(blocks, Block{"type": "text", "text": fmt.Sprintf("[Steer from %s]\n%s", s.From, s.Message)})
-		t.SteeredBy = s.From
-	}
-	t.Pending = nil
-	if n := len(t.History); n > 0 && t.History[n-1].Role == "user" {
-		t.History[n-1].Content = append(t.History[n-1].Content, blocks...)
-	} else {
-		t.History = append(t.History, Message{Role: "user", Content: blocks})
-	}
-	t.resuming = false
-	t.startLoop()
-	t.LastActivity = time.Now().UTC()
-	r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "resume"})
-}
-
-// Stop ends a paused task's work once its loop has finished the step it was in: its resource
-// goes to sleep with its history kept and the steers held while Ankur drove are dropped. The
-// agent whose steer it was answering is told in a stopped report when the task was working or
-// steers were dropped; an idle or asking task had already reported. A task that is not paused
-// is a conflict.
-func (r *Runner) Stop(kind, id string) (View, error) {
-	kit, t, err := r.find(kind, id)
-	if err != nil {
-		return View{}, err
-	}
-	r.mu.Lock()
-	if t.Status != StatusPaused {
-		status := t.Status
-		r.mu.Unlock()
-		return View{}, conflict(t, status, "a paused task can be stopped")
-	}
-	held := len(t.Pending)
-	wasWorking := t.pausedFrom == StatusWorking
-	t.Pending = nil
-	t.resuming = false
-	done := t.loopDone
-	r.mu.Unlock()
-	if done != nil {
-		<-done
-	}
-	if err := kit.Sleep(t); err != nil {
-		return View{}, fmt.Errorf("sleep task/%s/%s: %w", t.Kind, t.ID, err)
-	}
-	r.mu.Lock()
-	t.Status = StatusAsleep
-	r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "stop"})
-	if !wasWorking && held == 0 {
-		t.LastActivity = time.Now().UTC()
-		r.mu.Unlock()
-		return r.view(kit, t), r.save(t)
-	}
-	text := "Ankur stopped this task while he was driving it."
-	if held > 0 {
-		text += fmt.Sprintf(" %d steer(s) sent while he drove were not read.", held)
-	}
-	report := r.newReport(t, "stopped", text, nil, "")
-	t.LastActivity = report.At
-	r.mu.Unlock()
-	if err := r.save(t); err != nil {
-		slog.Error("helper save failed", "code", "internal_error", "task", report.Task, "err", err)
-	}
-	r.publish(report)
 	return r.view(kit, t), nil
 }
 
@@ -928,7 +677,7 @@ func (r *Runner) Halt(kind, id string) (View, error) {
 	r.mu.Lock()
 	wasStopped := t.Status == StatusStopped
 	holdsResource := t.Status != StatusAsleep && (!wasStopped || t.Resource != "")
-	inFlight := t.Status == StatusWorking || t.Status == StatusPaused || len(t.Pending) > 0
+	inFlight := t.Status == StatusWorking || len(t.Pending) > 0
 	held := len(t.Pending)
 	state := ""
 	if inFlight && holdsResource {
@@ -936,7 +685,6 @@ func (r *Runner) Halt(kind, id string) (View, error) {
 	}
 	t.Status = StatusStopped
 	t.Pending = nil
-	t.resuming = false
 	t.LastActivity = time.Now().UTC()
 	r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "halt"})
 	r.mu.Unlock()
@@ -1026,9 +774,8 @@ func (r *Runner) sleep(kit Kit, t *Task, reason string) error {
 	return r.save(t)
 }
 
-// Sweep puts tasks idle past their kind's limit to sleep (a paused one keeps its status),
-// forgets tasks idle past forgetAfter, and tells the agent of a working task that Ankur has left
-// paused for pauseNoticeAfter that it still is. Failures are logged; the next sweep tries again.
+// Sweep puts tasks idle past their kind's limit to sleep and forgets tasks idle past
+// forgetAfter. Failures are logged; the next sweep tries again.
 func (r *Runner) Sweep(now time.Time) {
 	if r.tabs != nil {
 		r.tabs.Sweep()
@@ -1045,7 +792,7 @@ func (r *Runner) Sweep(now time.Time) {
 		status, idle := t.Status, now.Sub(t.LastActivity)
 		r.mu.Unlock()
 		switch {
-		case idle > forgetAfter && status != StatusWorking && status != StatusPaused:
+		case idle > forgetAfter && status != StatusWorking:
 			if status != StatusAsleep && status != StatusStopped {
 				if err := r.sleep(kit, t, "forget"); err != nil {
 					slog.Error("helper sleep failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
@@ -1059,13 +806,6 @@ func (r *Runner) Sweep(now time.Time) {
 			if err := os.Remove(r.path(t)); err != nil {
 				slog.Error("helper forget failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
 			}
-		case status == StatusPaused:
-			if idle > pauseNoticeAfter {
-				r.noticePaused(t, idle)
-			}
-			if idle > kit.IdleSleep() {
-				r.parkPaused(kit, t)
-			}
 		case (status == StatusIdle || status == StatusAsking) && idle > kit.IdleSleep():
 			if err := r.sleep(kit, t, "idle"); err != nil {
 				slog.Error("helper sleep failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
@@ -1075,54 +815,6 @@ func (r *Runner) Sweep(now time.Time) {
 	if err := r.journal.pruneDue(now); err != nil {
 		slog.Error("helper log prune failed", "code", "internal_error", "err", err)
 	}
-}
-
-// noticePaused tells t's steering agent, once per pause, that Ankur has not handed it back.
-// It publishes a needs_input report and leaves the task paused. A task that was idle or asking
-// when he took it has no agent waiting on it, so it says nothing.
-func (r *Runner) noticePaused(t *Task, idle time.Duration) {
-	r.mu.Lock()
-	if t.Status != StatusPaused || t.pauseNoticed || t.pausedFrom != StatusWorking {
-		r.mu.Unlock()
-		return
-	}
-	t.pauseNoticed = true
-	report := r.newReport(t, "needs_input", fmt.Sprintf("Ankur took over this task's %s %d minutes ago and has not handed it back. The task is paused and does not move until he does; a steer you send is held until then. Decide whether to wait, or to stop the task.", t.Kind, int(idle.Minutes())), nil, "")
-	r.mu.Unlock()
-	if err := r.save(t); err != nil {
-		slog.Error("helper save failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
-	}
-	r.publish(report)
-}
-
-// parkPaused puts the resource of t, still paused, to sleep once, so an abandoned takeover does
-// not hold it for ever. The hand back wakes it, and the helper looks at the work again before it
-// acts, as after any takeover. A working loop that has not ended its step keeps its resource.
-func (r *Runner) parkPaused(kit Kit, t *Task) {
-	t.wakeMu.Lock()
-	defer t.wakeMu.Unlock()
-	r.mu.Lock()
-	done, workingFrom := t.loopDone, t.pausedFrom == StatusWorking
-	if t.Status != StatusPaused || t.parked || t.resuming {
-		r.mu.Unlock()
-		return
-	}
-	r.mu.Unlock()
-	if workingFrom {
-		select {
-		case <-done:
-		default:
-			return
-		}
-	}
-	if err := kit.Sleep(t); err != nil {
-		slog.Error("helper sleep failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
-		return
-	}
-	r.mu.Lock()
-	t.parked = true
-	r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "paused idle"})
-	r.mu.Unlock()
 }
 
 // RunSweeper sweeps every sweepInterval until stop is closed.
@@ -1214,16 +906,20 @@ func reportSeq(rep *Report) int64 {
 }
 
 // Holder returns the status of the task of kind that works in resource, such as a terminal
-// session id, and false when none does.
-func (r *Runner) Holder(kind, resource string) (Status, bool) {
+// session id, and while it works the Driving that describes its run; false when no task holds the
+// resource.
+func (r *Runner) Holder(kind, resource string) (Status, *Driving, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, t := range r.tasks {
 		if t.Kind == kind && resource != "" && r.holds(t, resource) {
-			return t.Status, true
+			if t.Status != StatusWorking {
+				return t.Status, nil, true
+			}
+			return t.Status, &Driving{Task: "task/" + t.Kind + "/" + t.ID, Since: t.workSince, Instruction: t.instruction}, true
 		}
 	}
-	return "", false
+	return "", nil, false
 }
 
 // view is t as GET /tasks shows it. The kit's live read of its resource runs after the runner's
@@ -1501,8 +1197,12 @@ func (r *Runner) run(kit Kit, t *Task) {
 		}
 		r.mu.Lock()
 		r.record(t, entryTurn, newTurnRow(resp, time.Since(began)))
-		if t.Status != StatusWorking {
+		if t.Status != StatusWorking || t.interruptedBy != "" {
+			stopped := t.Status != StatusWorking
 			r.mu.Unlock()
+			if !stopped {
+				r.finishInterrupted(t)
+			}
 			return
 		}
 		t.History = append(t.History, Message{Role: "assistant", Content: resp.Content})
@@ -1578,13 +1278,17 @@ func (r *Runner) run(kit Kit, t *Task) {
 			results = append(results, Block{"type": "text", "text": noProgress()})
 		}
 		r.mu.Lock()
-		if t.Status != StatusWorking {
+		if t.Status != StatusWorking || t.interruptedBy != "" {
+			stopped := t.Status != StatusWorking
 			if len(results) > 0 {
 				t.History = append(t.History, Message{Role: "user", Content: results})
 			}
 			r.mu.Unlock()
 			if err := r.save(t); err != nil {
 				slog.Error("helper save failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
+			}
+			if !stopped {
+				r.finishInterrupted(t)
 			}
 			return
 		}
@@ -1615,6 +1319,14 @@ func (r *Runner) run(kit Kit, t *Task) {
 			return
 		}
 	}
+}
+
+// finishInterrupted ends the loop Ankur interrupted with a report of state interrupted.
+func (r *Runner) finishInterrupted(t *Task) {
+	r.mu.Lock()
+	reason := t.interruptedBy
+	r.mu.Unlock()
+	r.finish(t, StateInterrupted, reason+": its running command was cancelled and its shell stays open for the next steer", nil, "")
 }
 
 // newReport makes t's next report and records it as its last. Callers hold r.mu.
@@ -1649,7 +1361,9 @@ func (r *Runner) finish(t *Task, state, text string, files []string, detail stri
 	resume := len(t.Pending) > 0
 	if resume {
 		var steers []Block
+		instruction := ""
 		for _, s := range t.Pending {
+			instruction = s.Message
 			steers = append(steers, Block{"type": "text", "text": fmt.Sprintf("[Steer from %s]\n%s", s.From, s.Message)})
 			t.SteeredBy = s.From
 		}
@@ -1659,7 +1373,7 @@ func (r *Runner) finish(t *Task, state, text string, files []string, detail stri
 		} else {
 			t.History = append(t.History, Message{Role: "user", Content: steers})
 		}
-		t.startLoop()
+		t.startLoop(instruction)
 	}
 	r.mu.Unlock()
 	if resume {

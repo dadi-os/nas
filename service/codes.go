@@ -22,4 +22,6 @@ const (
 	CodeInternal             = "internal_error"
 	CodeCommandTimeout       = "command_timeout"
 	CodeShellUnresponsive    = "shell_unresponsive"
+	CodeCommandInterrupted   = "command_interrupted"
+	CodeInterruptEscalated   = "interrupt_escalated"
 )
