@@ -1063,8 +1063,8 @@ func (s *Store) CreateTabOnce(workspace string, req TabCreate, createdBy string)
 		}
 		tab.CreatedBy = createdBy
 		if kind != KindWeb {
-			if w.Owner != nil || createdBy != "user" {
-				return Error{403, CodeSystemOwned, "workspace " + workspace + " belongs to an agent; it holds only web tabs"}
+			if agentTerminal := kind == KindTerminal && w.Owner != nil && strings.HasPrefix(createdBy, "agent:"); !agentTerminal && (w.Owner != nil || createdBy != "user") {
+				return Error{403, CodeSystemOwned, "workspace " + workspace + " belongs to an agent; it holds only web tabs and its helper's terminal"}
 			}
 			tab.Kind, tab.Title = kind, title
 			if kind != KindFile {

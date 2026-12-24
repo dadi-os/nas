@@ -37,6 +37,8 @@ type fakeKit struct {
 	sleeping  chan struct{}
 	// idle, when set, is IdleSleep; it is a minute otherwise.
 	idle time.Duration
+	// tabs, when set, has Wake give the task the tab t-<id> and Sleep take it away.
+	tabs bool
 }
 
 func (k *fakeKit) sleepCount() int { k.mu.Lock(); defer k.mu.Unlock(); return k.sleeps }
@@ -64,6 +66,9 @@ func (k *fakeKit) Wake(t *Task) error {
 	if t.Resource == "" {
 		t.Resource = "t1"
 	}
+	if k.tabs {
+		t.Tab = "t-" + t.ID
+	}
 	return nil
 }
 func (k *fakeKit) Sleep(t *Task) error {
@@ -76,6 +81,7 @@ func (k *fakeKit) Sleep(t *Task) error {
 	k.mu.Lock()
 	k.sleeps++
 	k.mu.Unlock()
+	t.Tab = ""
 	return nil
 }
 func (k *fakeKit) Halt(t *Task) error { k.mu.Lock(); k.halts++; k.mu.Unlock(); return nil }
@@ -1483,7 +1489,49 @@ func TestStatusAndHoldsReadATaskWithoutItsResource(t *testing.T) {
 			t.Fatalf("%v: %v", missing, err)
 		}
 	}
-	if !r.Holds("terminal", "t4") || r.Holds("terminal", "t5") || r.Holds("terminal", "") || r.Holds("browser", "t4") {
+	holds := func(kind, resource string) bool { _, ok := r.Holder(kind, resource); return ok }
+	if !holds("terminal", "t4") || holds("terminal", "t5") || holds("terminal", "") || holds("browser", "t4") {
 		t.Fatal("holds")
+	}
+}
+
+func TestATerminalTasksTabIsInItsViewAndReportsAndGoesWithItsShellAfterTheIdleHour(t *testing.T) {
+	kit := &fakeKit{tabs: true}
+	dwar := &fakeDwar{script: [][]Block{
+		{use("u1", "finish", map[string]any{"answer": "first"})},
+		{use("u2", "finish", map[string]any{"answer": "second"})},
+	}}
+	r, reports, _ := newTestRunner(t, kit, dwar)
+	view, err := r.Start("terminal", "agent-a", "first job", Where{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tab := "t-" + view.ID
+	if rep := waitReport(t, reports); rep.Tab != tab {
+		t.Fatalf("report tab %q", rep.Tab)
+	}
+	raw, _ := json.Marshal(r.List())
+	if got, _ := r.Get("terminal", view.ID); got.Tab != tab || !strings.Contains(string(raw), `"tab":"`+tab+`"`) {
+		t.Fatalf("view tab %q in %s", got.Tab, raw)
+	}
+	r.Sweep(time.Now().Add(30 * time.Second))
+	if got, _ := r.Get("terminal", view.ID); got.Tab != tab {
+		t.Fatal("the tab went before the idle limit")
+	}
+	r.Sweep(time.Now().Add(2 * time.Minute))
+	got, _ := r.Get("terminal", view.ID)
+	raw, _ = json.Marshal(got)
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, has := fields["tab"]; has || got.Tab != "" {
+		t.Fatalf("an asleep task still has a tab: %s", raw)
+	}
+	if _, err := r.Steer("terminal", view.ID, "agent-a", "second job"); err != nil {
+		t.Fatal(err)
+	}
+	if rep := waitReport(t, reports); rep.Tab != tab {
+		t.Fatalf("a re-woken task's tab is not the same link: %q", rep.Tab)
 	}
 }

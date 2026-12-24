@@ -303,6 +303,31 @@
    "kind": "file",
    "order": 2,
    "path": "/home/dadi/Documents/todo.txt"
+  },
+  {
+   "workspace_id": "w-44444444",
+   "pinned": false,
+   "where": "box",
+   "state": "live",
+   "loading": false,
+   "url": "",
+   "title": "Reconcile the March statement",
+   "snapshot_version": 0,
+   "can_back": false,
+   "can_forward": false,
+   "created_by": "agent:application-manager",
+   "created_at": "2026-12-16T13:20:00Z",
+   "last_used_at": "2026-12-16T13:59:00Z",
+   "id": "t-a0000015",
+   "kind": "terminal",
+   "order": 2,
+   "terminal_id": "t4",
+   "terminal": {
+    "alive": true,
+    "busy": true,
+    "cwd": "/home/dadi/Projects/site",
+    "helper": "working"
+   }
   }
  ],
  "folders": [

@@ -75,13 +75,13 @@ type fakeTerminals struct {
 	sessions map[string]TerminalState
 	cwds     []string
 	killed   []string
-	owned    map[string]bool
+	helpers  map[string]string
 	conns    map[string]*fakeConn
 	attaches int
 }
 
 func newFakeTerminals(home string) *fakeTerminals {
-	return &fakeTerminals{home: home, sessions: map[string]TerminalState{}, owned: map[string]bool{}, conns: map[string]*fakeConn{}}
+	return &fakeTerminals{home: home, sessions: map[string]TerminalState{}, helpers: map[string]string{}, conns: map[string]*fakeConn{}}
 }
 
 func (f *fakeTerminals) Home() string { return f.home }
@@ -116,10 +116,11 @@ func (f *fakeTerminals) List() (map[string]TerminalState, error) {
 	}
 	return out, nil
 }
-func (f *fakeTerminals) Owned(id string) bool {
+func (f *fakeTerminals) Helper(id string) (string, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.owned[id]
+	status, ok := f.helpers[id]
+	return status, ok
 }
 func (f *fakeTerminals) Attach(id string, cols, rows int) (TerminalConn, error) {
 	f.mu.Lock()
@@ -303,7 +304,7 @@ func TestReconcileMarksVanishedTerminalsGoneAndReportsStrangersOnce(t *testing.T
 
 	s.terms.set("t8", TerminalState{})
 	s.terms.set("t9", TerminalState{})
-	s.terms.owned["t9"] = true
+	s.terms.helpers["t9"] = "idle"
 	s.h.ReconcileShell()
 	s.h.ReconcileShell()
 	s.h.ReconcileShell()

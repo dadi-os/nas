@@ -119,9 +119,12 @@ type Task struct {
 	// SteeredBy is the agent whose steer the helper is working on; its result goes there.
 	SteeredBy string `json:"steered_by"`
 	// Purpose is the whole first steer; views clip it.
-	Purpose      string            `json:"purpose"`
-	Status       Status            `json:"status"`
-	Resource     string            `json:"resource,omitempty"`
+	Purpose  string `json:"purpose"`
+	Status   Status `json:"status"`
+	Resource string `json:"resource,omitempty"`
+	// Tab is the agent-workspace tab showing the task's shell while it is awake; its kit sets it in
+	// Wake and clears it in Sleep and Halt. It is not saved: a Nas restart drops agent tabs.
+	Tab          string            `json:"-"`
 	Cwd          string            `json:"cwd,omitempty"`
 	Memo         map[string]string `json:"memo,omitempty"`
 	History      []Message         `json:"history"`
@@ -198,7 +201,8 @@ type Report struct {
 	Text    string   `json:"text"`
 	Files   []string `json:"files"`
 	Detail  string   `json:"detail"`
-	// Tab is the agent tab a browser run worked on; omitted for a terminal task.
+	// Tab is the agent tab a browser run worked on, or the tab of a terminal task's shell while
+	// it was awake; omitted when there is none.
 	Tab string `json:"tab,omitempty"`
 	// Hosts is the host names a browser run navigated, in first-visit order; empty for a
 	// terminal task.
@@ -217,7 +221,8 @@ type View struct {
 	Status    Status `json:"status"`
 	Resource  string `json:"resource,omitempty"`
 	State     string `json:"state"`
-	// Tab is the agent tab a browser run works on; omitted for a terminal task.
+	// Tab is the agent tab a browser run works on, or the tab of a terminal task's shell while it
+	// is awake; omitted when there is none. The link is tab://<id>.
 	Tab string `json:"tab,omitempty"`
 	// ActiveURL is the address of the page in a browser run's tab while it works; omitted otherwise.
 	ActiveURL    string    `json:"active_url,omitempty"`
@@ -1201,16 +1206,17 @@ func reportSeq(rep *Report) int64 {
 	return rep.Seq
 }
 
-// Holds reports whether a task of kind works in resource, such as a terminal session id.
-func (r *Runner) Holds(kind, resource string) bool {
+// Holder returns the status of the task of kind that works in resource, such as a terminal
+// session id, and false when none does.
+func (r *Runner) Holder(kind, resource string) (Status, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, t := range r.tasks {
 		if t.Kind == kind && resource != "" && r.holds(t, resource) {
-			return true
+			return t.Status, true
 		}
 	}
-	return false
+	return "", false
 }
 
 // view is t as GET /tasks shows it. The kit's live read of its resource runs after the runner's
@@ -1220,7 +1226,7 @@ func (r *Runner) view(kit Kit, t *Task) View {
 	awake := t.Status != StatusAsleep
 	v := View{
 		Task: "task/" + t.Kind + "/" + t.ID, Kind: t.Kind, ID: t.ID, Owner: t.Owner, SteeredBy: t.SteeredBy,
-		Purpose: clip(t.Purpose, purposeChars), Status: t.Status, Resource: t.Resource,
+		Purpose: clip(t.Purpose, purposeChars), Status: t.Status, Resource: t.Resource, Tab: t.Tab,
 		CreatedAt: t.CreatedAt, LastActivity: t.LastActivity, LastReport: t.LastReport,
 	}
 	r.mu.Unlock()
@@ -1596,7 +1602,7 @@ func (r *Runner) run(kit Kit, t *Task) {
 func (r *Runner) newReport(t *Task, state, text string, files []string, detail string) Report {
 	r.seq++
 	report := Report{
-		Seq: r.seq, Task: "task/" + t.Kind + "/" + t.ID, Kind: t.Kind, ID: t.ID, AgentID: t.SteeredBy,
+		Seq: r.seq, Task: "task/" + t.Kind + "/" + t.ID, Kind: t.Kind, ID: t.ID, AgentID: t.SteeredBy, Tab: t.Tab,
 		State: state, Text: strings.TrimSpace(text), Files: files, Detail: detail, Hosts: []string{}, At: time.Now().UTC(),
 	}
 	if report.Files == nil {

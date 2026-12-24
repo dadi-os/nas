@@ -215,10 +215,13 @@ type Tab struct {
 
 // TerminalLive is what the box knows of a terminal tab's tmux session while it runs: Busy is true
 // while a command, or an exec of an agent, occupies it, and Cwd is the shell's working directory.
+// Helper is present on the terminal tab of a helper task's shell and is that task's status:
+// working, paused (Ankur took the shell by typing into it), idle or asking.
 type TerminalLive struct {
-	Alive bool   `json:"alive"`
-	Busy  bool   `json:"busy"`
-	Cwd   string `json:"cwd,omitempty"`
+	Alive  bool   `json:"alive"`
+	Busy   bool   `json:"busy"`
+	Cwd    string `json:"cwd,omitempty"`
+	Helper string `json:"helper,omitempty"`
 }
 
 // SessionLive mirrors the helper task a session tab follows: Status is the task's status

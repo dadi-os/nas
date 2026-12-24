@@ -97,6 +97,7 @@ func TestFixturesRoundTrip(t *testing.T) {
 		{"tab_create_session.json", &TabCreate{}},
 		{"tab_patch_title.json", &TabPatch{}},
 		{"event_tab_state_terminal.json", &TabStateEvent{}},
+		{"event_tab_state_terminal_helper.json", &TabStateEvent{}},
 		{"event_tab_state_session_gone.json", &TabStateEvent{}},
 		{"pty_resize.json", &ptyMessage{}},
 		{"pty_closed.json", &ptyNotice{}},

@@ -36,9 +36,9 @@ type Terminals interface {
 	List() (map[string]TerminalState, error)
 	// Attach opens an interactive connection to session id at cols by rows, or ErrTerminalGone.
 	Attach(id string, cols, rows int) (TerminalConn, error)
-	// Owned reports whether id is the working session of a helper task, which a reconcile leaves
-	// alone.
-	Owned(id string) bool
+	// Helper returns the status of the helper task whose shell is session id; ok is false when
+	// no task works in it. A reconcile leaves such a session alone.
+	Helper(id string) (status string, ok bool)
 }
 
 // TerminalConn is one live connection to a terminal's pane, shared by every viewer of its tab.
@@ -159,6 +159,37 @@ func (m *Manager) createTerminal(workspace string, req TabCreate, createdBy stri
 	return tab, true, nil
 }
 
+// OpenAgentTerminal records tab id, a terminal tab in agent's workspace (made the first time), for
+// session terminal, the shell of a helper task, and returns the id. The tab is made by
+// agent:<agent> and titled title; no tmux session is started, the helper's own is shown. A repeat
+// for the same id returns the tab that exists; one that shows another session is an error.
+func (m *Manager) OpenAgentTerminal(agent, id, title, terminal string) (string, error) {
+	if _, err := m.shellOf(); err != nil {
+		return "", err
+	}
+	ws, err := m.store.EnsureAgentWorkspace(agent, FitName(agent))
+	if err != nil {
+		return "", err
+	}
+	tab, made, err := m.store.CreateTabOnce(ws, TabCreate{ID: id, Kind: KindTerminal, Title: title, TerminalID: terminal}, "agent:"+agent)
+	if err != nil {
+		return "", err
+	}
+	if !made && tab.TerminalID != terminal {
+		return "", internal("tab %s shows terminal %s, not %s", id, tab.TerminalID, terminal)
+	}
+	return tab.ID, nil
+}
+
+// CloseAgentTerminal removes the tab of a helper's shell; the tmux session is the helper's to end.
+// A tab already gone, closed by Ankur or dropped by a restart, is not an error.
+func (m *Manager) CloseAgentTerminal(id string) error {
+	if err := m.store.DeleteTab(id); err != nil && !isMissing(err) {
+		return err
+	}
+	return nil
+}
+
 // terminalCwd is the directory a new terminal tab starts in: the request's, else the folder's bound
 // path when it is a directory, else "" for the box home.
 func (m *Manager) terminalCwd(sh *shellState, workspace string, req TabCreate) (string, error) {
@@ -236,7 +267,7 @@ func (m *Manager) ReconcileShell() {
 		case KindTerminal:
 			known[tab.TerminalID] = true
 			if listErr == nil {
-				m.reconcileTerminal(tab, sessions)
+				m.reconcileTerminal(sh, tab, sessions)
 			}
 		case KindSession:
 			m.reconcileSession(sh, tab)
@@ -248,7 +279,7 @@ func (m *Manager) ReconcileShell() {
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 	for id := range sessions {
-		if known[id] || sh.terminals.Owned(id) {
+		if _, helped := sh.terminals.Helper(id); known[id] || helped {
 			continue
 		}
 		if sh.orphans[id]++; sh.orphans[id] == 2 {
@@ -262,13 +293,16 @@ func (m *Manager) ReconcileShell() {
 	}
 }
 
-func (m *Manager) reconcileTerminal(tab Tab, sessions map[string]TerminalState) {
+func (m *Manager) reconcileTerminal(sh *shellState, tab Tab, sessions map[string]TerminalState) {
 	s, alive := sessions[tab.TerminalID]
 	state := TabLive
 	if !alive {
 		state = TabGone
 	}
 	live := TerminalLive{Alive: alive, Busy: s.Busy, Cwd: s.Cwd}
+	if alive {
+		live.Helper, _ = sh.terminals.Helper(tab.TerminalID)
+	}
 	if tab.State == state && tab.Terminal != nil && *tab.Terminal == live {
 		return
 	}

@@ -2,6 +2,7 @@ package terminal
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/dadi-os/nas/service/helpers"
+	"github.com/dadi-os/nas/service/web"
 )
 
 // fakeNas records the requests the kit makes to Nas's own API and Chaavi, answering exec with
@@ -65,7 +67,7 @@ func (f *fakeNas) server(t *testing.T) *httptest.Server {
 func newTestKit(t *testing.T, f *fakeNas) (*Kit, *helpers.Task) {
 	t.Helper()
 	srv := f.server(t)
-	kit, err := New(srv.URL, srv.URL, "/var/home/dadi")
+	kit, err := New(srv.URL, srv.URL, "/var/home/dadi", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +79,7 @@ func newTestKit(t *testing.T, f *fakeNas) (*Kit, *helpers.Task) {
 }
 
 func TestCharterCarriesTheDoctrine(t *testing.T) {
-	kit, err := New("http://nas", "http://chaavi", "/home")
+	kit, err := New("http://nas", "http://chaavi", "/home", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +91,7 @@ func TestCharterCarriesTheDoctrine(t *testing.T) {
 }
 
 func TestCharterCarriesTheManagersRules(t *testing.T) {
-	kit, err := New("http://nas", "http://chaavi", "/home")
+	kit, err := New("http://nas", "http://chaavi", "/home", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +277,7 @@ func TestVaultFindShowsNamesAndNeverSecrets(t *testing.T) {
 }
 
 func TestCharterGivesTheSteerAuthorityAndDoesNotContradictTheDoctrine(t *testing.T) {
-	kit, err := New("http://nas", "http://chaavi", "/home")
+	kit, err := New("http://nas", "http://chaavi", "/home", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,5 +375,84 @@ func TestVaultSaveCommandSourceFailuresShowNothing(t *testing.T) {
 	}
 	if _, err := kit.Call(task, "vault_save", json.RawMessage(`{"kind":"login","name":"X","folder":"Finance","fields":[{"field":"password","file":"/x","secrets":[{"name":"n","env":"E"}]}]}`)); err == nil {
 		t.Fatal("secrets with a file")
+	}
+}
+
+type fakeTabs struct {
+	opened []string
+	closed []string
+	fail   error
+}
+
+func (f *fakeTabs) OpenAgentTerminal(agent, id, title, terminal string) (string, error) {
+	if f.fail != nil {
+		return "", f.fail
+	}
+	f.opened = append(f.opened, agent+"|"+id+"|"+title+"|"+terminal)
+	return id, nil
+}
+
+func (f *fakeTabs) CloseAgentTerminal(id string) error {
+	f.closed = append(f.closed, id)
+	return nil
+}
+
+func tabbedKit(t *testing.T, f *fakeNas, tabs Tabs) *Kit {
+	t.Helper()
+	srv := f.server(t)
+	kit, err := New(srv.URL, srv.URL, "/var/home/dadi", tabs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return kit
+}
+
+func TestWakeShowsTheShellAsTheTasksTabAndSleepAndHaltTakeItAway(t *testing.T) {
+	f := &fakeNas{}
+	tabs := &fakeTabs{}
+	kit := tabbedKit(t, f, tabs)
+	task := &helpers.Task{ID: "ab12cd34", Kind: "terminal", Owner: "finance", Purpose: "Reconcile the statement\nthen file it", Memo: map[string]string{}}
+	if err := kit.Wake(task); err != nil {
+		t.Fatal(err)
+	}
+	if task.Tab != "t-ab12cd34" || len(tabs.opened) != 1 || tabs.opened[0] != "finance|t-ab12cd34|Reconcile the statement|t3" {
+		t.Fatalf("tab %q, opened %v", task.Tab, tabs.opened)
+	}
+	if err := kit.Sleep(task); err != nil {
+		t.Fatal(err)
+	}
+	if task.Tab != "" || len(tabs.closed) != 1 || tabs.closed[0] != "t-ab12cd34" {
+		t.Fatalf("tab %q, closed %v", task.Tab, tabs.closed)
+	}
+	if err := kit.Wake(task); err != nil || task.Tab != "t-ab12cd34" {
+		t.Fatalf("a re-wake gives another link: %q %v", task.Tab, err)
+	}
+	if err := kit.Halt(task); err != nil || task.Tab != "" || tabs.closed[len(tabs.closed)-1] != "t-ab12cd34" {
+		t.Fatalf("halt: tab %q, closed %v, %v", task.Tab, tabs.closed, err)
+	}
+	if kit.IdleSleep() != web.AgentTabLifetime {
+		t.Fatal("a shell and its tab do not live the agent tab hour")
+	}
+}
+
+func TestWakeThatCannotShowTheShellEndsItAndFails(t *testing.T) {
+	f := &fakeNas{}
+	kit := tabbedKit(t, f, &fakeTabs{fail: errors.New("tree unavailable")})
+	task := &helpers.Task{ID: "ab12cd34", Kind: "terminal", Owner: "finance", Memo: map[string]string{}}
+	if err := kit.Wake(task); err == nil || task.Tab != "" || task.Resource != "" {
+		t.Fatalf("%v %+v", err, task)
+	}
+	if got := f.requests[len(f.requests)-1]; got != "DELETE /terminals/t3" {
+		t.Fatalf("the shell was left running: %s", got)
+	}
+}
+
+func TestWakeWithoutABrowserTreeHasNoTab(t *testing.T) {
+	kit, task := newTestKit(t, &fakeNas{})
+	if task.Tab != "" || task.Resource != "t3" {
+		t.Fatalf("%+v", task)
+	}
+	if err := kit.Sleep(task); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -288,7 +289,7 @@ func flattenLegacy(raw []byte) (Tree, *groupsDropped, error) {
 // writeTree writes t to path through a temporary file and a rename, so a crash leaves the old
 // file or the new one.
 func writeTree(path string, t Tree) error {
-	t.Tabs = append([]Tab(nil), t.Tabs...)
+	t.Tabs = slices.DeleteFunc(slices.Clone(t.Tabs), func(tab Tab) bool { return tab.Kind == KindTerminal && isAgentTab(tab) })
 	if t.Folders == nil {
 		t.Folders = []Folder{}
 	}
@@ -472,7 +473,8 @@ func validateTree(t Tree) error {
 }
 
 // validateKind checks the fields a tab's kind owns: a web tab has none of the other kinds', and a
-// file, terminal or session tab is box-owned, has no page and carries exactly its own fields.
+// file, terminal or session tab is box-owned, has no page and carries exactly its own fields. Only
+// a terminal tab an agent's helper made may belong to an agent, in that agent's workspace.
 func validateKind(tab Tab, agentWorkspace bool) error {
 	other := tab.Path != "" || tab.ViewState != nil || tab.TerminalID != "" || tab.TaskKind != "" || tab.TaskID != ""
 	switch tab.Kind {
@@ -485,7 +487,7 @@ func validateKind(tab Tab, agentWorkspace bool) error {
 	default:
 		return fmt.Errorf("tab %s has kind %q", tab.ID, tab.Kind)
 	}
-	if agentWorkspace || isAgentTab(tab) {
+	if (agentWorkspace || isAgentTab(tab)) && !(tab.Kind == KindTerminal && agentWorkspace && isAgentTab(tab)) {
 		return fmt.Errorf("tab %s is a %s tab but belongs to an agent", tab.ID, tab.Kind)
 	}
 	if tab.Where != "" && tab.Where != WhereBox {

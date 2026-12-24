@@ -57,7 +57,11 @@ func readUntil(t *testing.T, c web.TerminalConn, want string) string {
 
 func TestTmuxConnStreamsInputOutputResizeAndReplay(t *testing.T) {
 	th, _ := testTerminalEnv(t)
-	st := shellTerminals{t: th}
+	runner, err := helpers.NewRunner(t.TempDir(), "http://unused", helpers.Workspace{Home: t.TempDir(), AsDadi: func(fn func() error) error { return fn() }}, nil, nil, func(helpers.Report) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := shellTerminals{t: th, runner: runner, bus: newChangeBus()}
 	id, _, err := st.Create("")
 	if err != nil {
 		t.Fatal(err)
@@ -204,7 +208,7 @@ func TestTaskFilesRouteNamesAnExistingTask(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "terminal-abc.json"), []byte(saved), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	kit, err := terminal.New("http://127.0.0.1:1", "http://127.0.0.1:1", t.TempDir())
+	kit, err := terminal.New("http://127.0.0.1:1", "http://127.0.0.1:1", t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,5 +236,21 @@ func TestTaskFilesRouteNamesAnExistingTask(t *testing.T) {
 		if rec := get(path); rec.Code != 404 || errorType(t, rec.Body.Bytes()) != "not_found" {
 			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body)
 		}
+	}
+}
+
+type sinkCloser struct{ bytes.Buffer }
+
+func (*sinkCloser) Close() error { return nil }
+
+func TestTypingIntoAShellIsTakeoverInputOnce(t *testing.T) {
+	var typed []string
+	var sent sinkCloser
+	c := &tmuxConn{id: "t3", typed: func(id string) { typed = append(typed, id) }, stdin: &sent}
+	if err := c.Write([]byte("ls")); err != nil {
+		t.Fatal(err)
+	}
+	if len(typed) != 1 || typed[0] != "t3" || sent.String() != "send-keys -t t3 -H 6c 73\n" {
+		t.Fatalf("typed %v, sent %q", typed, sent.String())
 	}
 }

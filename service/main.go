@@ -126,11 +126,6 @@ func main() {
 	})
 	changes := newChangeBus()
 	files.bus = changes
-	terminalKit, err := terminal.New(selfURL(listen), chaaviURL, host.homeDir)
-	if err != nil {
-		slog.Error(err.Error(), "code", CodeInternal)
-		os.Exit(1)
-	}
 	siteProfiles, err := sites.New(filepath.Join(state.dir, "sites"), time.Now)
 	if err != nil {
 		slog.Error(err.Error(), "code", CodeInternal)
@@ -146,14 +141,21 @@ func main() {
 	webDir := filepath.Join(state.dir, "web")
 	webGate := web.NewGate(writeError)
 	webUp, webErr := startWeb(webDir, browserCgroup, host, changes, haltAgent, webGate, rtcPort, rtcInterfaces, stopWeb)
-	kits := []helpers.Kit{terminalKit}
 	var browserKit helpers.TabKit
+	var terminalTabs terminal.Tabs
 	if webErr != nil {
 		slog.Error("browser unavailable; every other Nas function keeps running", "code", web.CodeWebUnavailable, "err", webErr)
 		webGate.Fail(webErr)
 	} else {
 		browserKit = webUp.kit(host, chaaviURL, siteProfiles)
+		terminalTabs = webUp.manager
 	}
+	terminalKit, err := terminal.New(selfURL(listen), chaaviURL, host.homeDir, terminalTabs)
+	if err != nil {
+		slog.Error(err.Error(), "code", CodeInternal)
+		os.Exit(1)
+	}
+	kits := []helpers.Kit{terminalKit}
 	helperRunner, err := helpers.NewRunner(filepath.Join(state.dir, "helpers"), dwarURL, helpers.Workspace{Home: host.homeDir, AsDadi: host.asDadi}, kits, browserKit, changes.publishReport)
 	if err != nil {
 		slog.Error(err.Error(), "code", CodeInternal)
@@ -161,7 +163,7 @@ func main() {
 	}
 	runnerRef.Store(helperRunner)
 	if webErr == nil {
-		if err := webUp.manager.StartShell(web.ShellConfig{Terminals: shellTerminals{t: terminals, runner: helperRunner}, Tasks: shellTasks{runner: helperRunner}, Every: shellReconcileEvery}, stopWeb); err != nil {
+		if err := webUp.manager.StartShell(web.ShellConfig{Terminals: shellTerminals{t: terminals, runner: helperRunner, bus: changes}, Tasks: shellTasks{runner: helperRunner}, Every: shellReconcileEvery}, stopWeb); err != nil {
 			slog.Error(err.Error(), "code", CodeInternal)
 			os.Exit(1)
 		}

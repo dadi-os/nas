@@ -36,8 +36,21 @@ const (
 	touchedMax = 20
 )
 
-// Kit is the terminal helper kind. nas is Nas's own API base URL, chaavi Chaavi's.
+// Tabs shows a helper's shell as a tab of its agent's workspace. *web.Manager is one.
+type Tabs interface {
+	// OpenAgentTerminal makes, or returns, tab id for session terminal of agent and returns the id.
+	OpenAgentTerminal(agent, id, title, terminal string) (string, error)
+	// CloseAgentTerminal removes tab id; one already gone is not an error.
+	CloseAgentTerminal(id string) error
+}
+
+// tabTitleRunes is how much of a task's purpose titles its tab.
+const tabTitleRunes = 60
+
+// Kit is the terminal helper kind. nas is Nas's own API base URL, chaavi Chaavi's. tabs is nil when
+// the browser tree is unavailable, and a task then has no tab.
 type Kit struct {
+	tabs    Tabs
 	nas     string
 	chaavi  string
 	vault   *vault.Client
@@ -47,7 +60,7 @@ type Kit struct {
 }
 
 // New builds the terminal kit, reading its charter and doctrine. home is the dadi home.
-func New(nasURL, chaaviURL, home string) (*Kit, error) {
+func New(nasURL, chaaviURL, home string, tabs Tabs) (*Kit, error) {
 	charter, err := charterFiles.ReadFile("charter.md")
 	if err != nil {
 		return nil, err
@@ -65,7 +78,7 @@ func New(nasURL, chaaviURL, home string) (*Kit, error) {
 		}
 		parts = append(parts, string(text))
 	}
-	return &Kit{nas: nasURL, chaavi: chaaviURL, vault: vault.New(chaaviURL), home: home, charter: strings.Join(parts, "\n\n"), http: &http.Client{Timeout: (maxTimeout + 30) * time.Second}}, nil
+	return &Kit{tabs: tabs, nas: nasURL, chaavi: chaaviURL, vault: vault.New(chaaviURL), home: home, charter: strings.Join(parts, "\n\n"), http: &http.Client{Timeout: (maxTimeout + 30) * time.Second}}, nil
 }
 
 // Kind is "terminal".
@@ -148,12 +161,43 @@ func (k *Kit) Wake(t *helpers.Task) error {
 	}
 	t.Resource = created.ID
 	t.Cwd = created.Cwd
+	if k.tabs == nil {
+		return nil
+	}
+	title, _, _ := strings.Cut(strings.TrimSpace(t.Purpose), "\n")
+	if r := []rune(title); len(r) > tabTitleRunes {
+		title = string(r[:tabTitleRunes]) + "…"
+	}
+	tab, err := k.tabs.OpenAgentTerminal(t.Owner, "t-"+t.ID, title, created.ID)
+	if err != nil {
+		if killErr := k.call(http.MethodDelete, k.nas+"/terminals/"+created.ID, nil, nil); killErr != nil {
+			err = errors.Join(err, killErr)
+		}
+		t.Resource = ""
+		return err
+	}
+	t.Tab = tab
 	return nil
 }
 
-// Sleep closes t's shell; its files and history stay.
+// Sleep closes t's shell and its tab; its files and history stay.
 func (k *Kit) Sleep(t *helpers.Task) error {
-	return k.call(http.MethodDelete, k.nas+"/terminals/"+t.Resource, nil, nil)
+	if err := k.call(http.MethodDelete, k.nas+"/terminals/"+t.Resource, nil, nil); err != nil {
+		return err
+	}
+	return k.closeTab(t)
+}
+
+// closeTab removes t's tab.
+func (k *Kit) closeTab(t *helpers.Task) error {
+	if k.tabs == nil {
+		return nil
+	}
+	if err := k.tabs.CloseAgentTerminal("t-" + t.ID); err != nil {
+		return err
+	}
+	t.Tab = ""
+	return nil
 }
 
 // Halt kills t's shell and every process under it, background jobs included. A task whose
@@ -162,7 +206,10 @@ func (k *Kit) Halt(t *helpers.Task) error {
 	if t.Resource == "" {
 		return nil
 	}
-	return k.call(http.MethodDelete, k.nas+"/terminals/"+t.Resource+"?tree=true", nil, nil)
+	if err := k.call(http.MethodDelete, k.nas+"/terminals/"+t.Resource+"?tree=true", nil, nil); err != nil {
+		return err
+	}
+	return k.closeTab(t)
 }
 
 // State is the shell's directory, its running background jobs, and the files touched.
