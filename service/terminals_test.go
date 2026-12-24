@@ -418,55 +418,39 @@ func TestTerminalsExecTruncation(t *testing.T) {
 	}
 }
 
-func TestParseExecCaptureScrubsMarker(t *testing.T) {
-	sent := "echo hi; printf '\\n" + execMarker + "%s %d\\n' 'abc' $?"
-	capture := strings.Join([]string{
-		sent,
-		"hi",
-		"wrap " + execMarker + " fragment",
-		execMarker + "abc 0",
-	}, "\n")
-	code, out, ok := parseExecCapture(capture, sent, execMarker+"abc ")
-	if !ok {
-		t.Fatal("expected parse ok")
-	}
-	if code != 0 {
-		t.Fatalf("code %d", code)
-	}
-	if strings.Contains(out, execMarker) {
-		t.Fatalf("marker leaked: %q", out)
-	}
-	if !strings.Contains(out, "hi") {
-		t.Fatalf("missing output: %q", out)
-	}
-
-	partial := partialExecOutput(capture, sent)
-	if strings.Contains(partial, execMarker) {
-		t.Fatalf("partial marker leaked: %q", partial)
+func TestParseExecCaptureReadsBetweenTheNonceLinesWhateverTheEchoLooksLike(t *testing.T) {
+	older := "[dadi@os ~]$ printf '\\n" + execBegin + "%s\\n' 'old'; ( eval 'head f.csv' ); printf '\\n" + execMarker + "%s %d\\n' 'old' $?"
+	for name, capture := range map[string]string{
+		"echo wrapped in lines": older + "\n\n" + execBegin + "old\nSTATION,DATE\n\n" + execMarker + "old 0\n" +
+			"[dadi@os ~]$ printf '\\n" + execBegin + "\n%s\\n' 'new'; ( eval 'awk f.csv' );\n" + "\n" + execBegin + "new\n12-18,43.5\n\n" + execMarker + "new 0\n",
+		"echo as wide as the pane joins the begin line": older + "\n\n" + execBegin + "old\nSTATION,DATE\n\n" + execMarker + "old 0\n" +
+			"[dadi@os ~]$ printf ... 'new' $?" + execBegin + "new\n12-18,43.5\n\n" + execMarker + "new 0\n",
+	} {
+		code, out, ok := parseExecCapture(capture, "new")
+		if !ok || code != 0 || out != "12-18,43.5\n" {
+			t.Errorf("%s: ok=%v code=%d out=%q", name, ok, code, out)
+		}
 	}
 }
 
-func TestParseExecCaptureIgnoresEarlierCommandsWhenTheEchoWraps(t *testing.T) {
-	older := "( eval 'head -n 1 f.csv' ); printf '\\n" + execMarker + "%s %d\\n' 'old' $?"
-	sent := "( eval 'awk -F, f.csv' ); printf '\\n" + execMarker + "%s %d\\n' 'new' $?"
-	capture := strings.Join([]string{
-		"[dadi@os ~]$ " + older,
-		"STATION,DATE,HEADER",
-		execMarker + "old 0",
-		"[dadi@os ~]$ ( eval 'awk -F, f.csv' ); printf '\\n" + execMarker,
-		"%s %d\\n' 'new' $?",
-		"12-18,43.5",
-		execMarker + "new 0",
-	}, "\n")
-	code, out, ok := parseExecCapture(capture, sent, execMarker+"new ")
-	if !ok || code != 0 {
-		t.Fatalf("parse ok=%v code=%d", ok, code)
+func TestParseExecCaptureWaitsForTheExitLineAndReadsPartialOutput(t *testing.T) {
+	echo := "$ printf '\\n" + execBegin + "%s\\n' 'n'; ( eval 'x' ); printf '\\n" + execMarker + "%s %d\\n' 'n' $?\n"
+	running := echo + "\n" + execBegin + "n\nso far\n"
+	if _, _, ok := parseExecCapture(running, "n"); ok {
+		t.Fatal("the echo is not the exit line")
 	}
-	if strings.Contains(out, "STATION,DATE,HEADER") {
-		t.Fatalf("earlier command's output leaked: %q", out)
+	if got := partialExecOutput(running, "n"); got != "so far" {
+		t.Fatalf("partial %q", got)
 	}
-	if !strings.Contains(out, "12-18,43.5") {
-		t.Fatalf("missing this command's output: %q", out)
+	if got := partialExecOutput(echo, "n"); got != "" {
+		t.Fatalf("nothing printed yet: %q", got)
+	}
+	code, out, ok := parseExecCapture(running+"\n"+execMarker+"n 130\n", "n")
+	if !ok || code != 130 || out != "so far\n" {
+		t.Fatalf("ok=%v code=%d out=%q", ok, code, out)
+	}
+	if _, out, _ := parseExecCapture(echo+"\n"+execBegin+"n\n\n"+execMarker+"n 0\n", "n"); out != "" {
+		t.Fatalf("a command with no output: %q", out)
 	}
 }
 
@@ -701,6 +685,7 @@ func newTerminalID(t *testing.T, mux *http.ServeMux) string {
 func TestInterruptEndsARunningExecAndLeavesTheShellUsable(t *testing.T) {
 	th, mux := testTerminalEnv(t)
 	id := newTerminalID(t, mux)
+	settle(t, mux, id)
 	type result struct {
 		code int
 		body []byte
@@ -882,4 +867,16 @@ func modernBash(t *testing.T) string {
 	}
 	t.Skip("needs bash 4 or newer")
 	return ""
+}
+
+func TestTerminalsExecKeepsItsOutputWhateverWidthTheEchoFills(t *testing.T) {
+	_, mux := testTerminalEnv(t)
+	id := createTerminal(t, mux)
+	settle(t, mux, id)
+	for pad := 0; pad < 90; pad++ {
+		r := execJSON(t, mux, id, "echo recovered #"+strings.Repeat("x", pad), 10)
+		if r.ExitCode == nil || *r.ExitCode != 0 || r.Output != "recovered\n" {
+			t.Fatalf("pad %d: %+v", pad, r)
+		}
+	}
 }

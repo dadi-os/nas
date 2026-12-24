@@ -23,6 +23,7 @@ import (
 
 const (
 	execMarker       = "__NAS_EXEC__"
+	execBegin        = "__NAS_BEGIN__"
 	defaultExecTO    = 120
 	maxExecTO        = 3600
 	defaultMaxBytes  = 32768
@@ -431,7 +432,7 @@ func (t *terminalHost) handleExec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nonce := hex.EncodeToString(nonceBytes)
-	execLine := "( eval " + shellSingleQuote(req.Command) + " ) </dev/null; printf '\\n" + execMarker + "%s %d\\n' " + shellSingleQuote(nonce) + " $?"
+	execLine := "printf '\\n" + execBegin + "%s\\n' " + shellSingleQuote(nonce) + "; ( eval " + shellSingleQuote(req.Command) + " ) </dev/null; printf '\\n" + execMarker + "%s %d\\n' " + shellSingleQuote(nonce) + " $?"
 	if err := t.tmuxCmd("send-keys", "-t", id, "-l", "--", execLine).Run(); err != nil {
 		writeError(w, r, http.StatusInternalServerError, CodeInternal, "send-keys: "+err.Error())
 		return
@@ -441,9 +442,8 @@ func (t *terminalHost) handleExec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	markerPrefix := execMarker + nonce + " "
 	var resp execResponse
-	code, output, capOut, ok, err := t.awaitMarker(id, execLine, markerPrefix, time.Now().Add(time.Duration(timeout)*time.Second), stop)
+	code, output, capOut, ok, err := t.awaitMarker(id, nonce, time.Now().Add(time.Duration(timeout)*time.Second), stop)
 	if err != nil {
 		writeTmuxError(w, r, id, err)
 		return
@@ -453,8 +453,8 @@ func (t *terminalHost) handleExec(w http.ResponseWriter, r *http.Request) {
 	} else {
 		resp.Interrupted = isClosed(stop)
 		resp.TimedOut = !resp.Interrupted
-		output = partialExecOutput(capOut, execLine)
-		resp.Killed, resp.ShellEnded = t.endCommand(id, execLine, markerPrefix, timeout)
+		output = partialExecOutput(capOut, nonce)
+		resp.Killed, resp.ShellEnded = t.endCommand(id, nonce, timeout)
 		if resp.Killed && resp.Interrupted {
 			slog.Warn("terminal command interrupted", "code", CodeCommandInterrupted, "terminal", id)
 		} else if resp.Killed {
@@ -478,16 +478,16 @@ func isClosed(stop <-chan struct{}) bool {
 	}
 }
 
-// awaitMarker polls session id's pane until markerPrefix's exit-code line appears, deadline
+// awaitMarker polls session id's pane until the exit-code line of the exec with nonce appears, deadline
 // passes or stop (nil for none) is closed. It returns the exit code and output when ok, and always
 // the last capture.
-func (t *terminalHost) awaitMarker(id, execLine, markerPrefix string, deadline time.Time, stop <-chan struct{}) (code int, output, capture string, ok bool, err error) {
+func (t *terminalHost) awaitMarker(id, nonce string, deadline time.Time, stop <-chan struct{}) (code int, output, capture string, ok bool, err error) {
 	for {
 		capture, err = t.tmuxOutput("capture-pane", "-p", "-J", "-t", id, "-S", "-")
 		if err != nil {
 			return 0, "", "", false, err
 		}
-		if code, output, ok = parseExecCapture(capture, execLine, markerPrefix); ok {
+		if code, output, ok = parseExecCapture(capture, nonce); ok {
 			return code, output, capture, true, nil
 		}
 		if time.Now().After(deadline) || isClosed(stop) {
@@ -501,10 +501,10 @@ func (t *terminalHost) awaitMarker(id, execLine, markerPrefix string, deadline t
 // process group, then waits up to killGrace for the shell to print the exec marker. A shell
 // that does so is killed=true and stays; one that does not is ended with every process under
 // it (shellEnded=true), so a wedged shell is never left behind for the next exec to queue on.
-func (t *terminalHost) endCommand(id, execLine, markerPrefix string, timeout int) (killed, shellEnded bool) {
+func (t *terminalHost) endCommand(id, nonce string, timeout int) (killed, shellEnded bool) {
 	if err := t.killForeground(id); err != nil {
 		slog.Error("terminal foreground kill failed", "code", CodeInternal, "terminal", id, "err", err)
-	} else if _, _, _, ok, err := t.awaitMarker(id, execLine, markerPrefix, time.Now().Add(t.killGrace), nil); err == nil && ok {
+	} else if _, _, _, ok, err := t.awaitMarker(id, nonce, time.Now().Add(t.killGrace), nil); err == nil && ok {
 		return true, false
 	}
 	if err := t.kill(id, true); err != nil {
@@ -612,98 +612,59 @@ func killTree(tty string) error {
 	return nil
 }
 
-// parseExecCapture finds markerPrefix's exit-code line in a pane capture and returns the
-// output between the echoed sentLine and that marker. ok is false until the marker appears.
-// When the echo does not match whole (a long command wraps), the nearest earlier echo of
-// any exec line is the start: searching from the top of the scrollback would return every
-// earlier command's output too.
-func parseExecCapture(capture, sentLine, markerPrefix string) (exitCode int, output string, ok bool) {
-	lines := splitPaneLines(capture)
-	markerIdx := -1
-	var code int
-	for i, ln := range lines {
-		if strings.HasPrefix(ln, markerPrefix) {
-			rest := strings.TrimPrefix(ln, markerPrefix)
-			n, err := strconv.Atoi(strings.TrimSpace(rest))
-			if err != nil {
-				continue
+// parseExecCapture finds the exit-code line of the exec with nonce in a pane capture and returns
+// the output between its begin line and that line. ok is false until the exit-code line appears.
+// Both lines are found by their nonce, never by the echo of the typed command: a command echo that
+// fills the pane's width is joined by capture-pane -J to the output that follows it, and an echo
+// cannot be told from the output by its shape.
+func parseExecCapture(capture, nonce string) (exitCode int, output string, ok bool) {
+	capture = normalizePane(capture)
+	endTok := execMarker + nonce + " "
+	end := strings.Index(capture, endTok)
+	for end >= 0 {
+		rest := capture[end+len(endTok):]
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			rest = rest[:nl]
+		}
+		if n, err := strconv.Atoi(strings.TrimSpace(rest)); err == nil {
+			body, begun := afterBegin(capture[:end], nonce)
+			if !begun {
+				return 0, "", false
 			}
-			markerIdx = i
-			code = n
+			return n, strings.TrimSuffix(body, "\n"), true
+		}
+		next := strings.Index(capture[end+len(endTok):], endTok)
+		if next < 0 {
 			break
 		}
+		end += len(endTok) + next
 	}
-	if markerIdx < 0 {
-		return 0, "", false
-	}
-	cmdIdx := -1
-	for i := markerIdx - 1; i >= 0; i-- {
-		if lines[i] == sentLine || strings.HasSuffix(lines[i], sentLine) || strings.Contains(lines[i], sentLine) {
-			cmdIdx = i
-			break
-		}
-	}
-	if cmdIdx < 0 {
-		for i := markerIdx - 1; i >= 0; i-- {
-			if strings.Contains(lines[i], execMarker) && strings.Contains(lines[i], "printf") {
-				cmdIdx = i
-				break
-			}
-		}
-	}
-	start := cmdIdx + 1
-	if cmdIdx < 0 {
-		start = 0
-	}
-	if start > markerIdx {
-		start = markerIdx
-	}
-	body := scrubExecMarkerLines(strings.Join(lines[start:markerIdx], "\n"))
-	return code, body, true
+	return 0, "", false
 }
 
-// partialExecOutput returns the output after the last echo of sentLine, for a timed-out exec.
-func partialExecOutput(capture, sentLine string) string {
-	lines := splitPaneLines(capture)
-	cmdIdx := -1
-	for i := len(lines) - 1; i >= 0; i-- {
-		if lines[i] == sentLine || strings.HasSuffix(lines[i], sentLine) || strings.Contains(lines[i], sentLine) {
-			cmdIdx = i
-			break
-		}
-	}
-	if cmdIdx < 0 {
-		for i := len(lines) - 1; i >= 0; i-- {
-			if strings.Contains(lines[i], execMarker) && strings.Contains(lines[i], "printf") {
-				cmdIdx = i
-				break
-			}
-		}
-	}
-	if cmdIdx < 0 {
-		return scrubExecMarkerLines(strings.Join(lines, "\n"))
-	}
-	return scrubExecMarkerLines(strings.Join(lines[cmdIdx+1:], "\n"))
+// partialExecOutput returns what the exec with nonce has printed so far, for a timed-out exec.
+func partialExecOutput(capture, nonce string) string {
+	body, _ := afterBegin(normalizePane(capture), nonce)
+	return strings.TrimRight(body, "\n")
 }
 
-// scrubExecMarkerLines drops any line that still contains the exec marker (wrapped pane echo).
-func scrubExecMarkerLines(s string) string {
-	lines := splitPaneLines(s)
-	out := make([]string, 0, len(lines))
-	for _, ln := range lines {
-		if strings.Contains(ln, execMarker) {
-			continue
-		}
-		out = append(out, ln)
+// afterBegin returns the text after the begin line of the exec with nonce, and whether that line
+// is there.
+func afterBegin(capture, nonce string) (string, bool) {
+	tok := execBegin + nonce
+	i := strings.Index(capture, tok)
+	if i < 0 {
+		return "", false
 	}
-	return strings.Join(out, "\n")
+	rest := capture[i+len(tok):]
+	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+		return rest[nl+1:], true
+	}
+	return "", true
 }
 
-// splitPaneLines splits pane text into lines, normalizing CR and CRLF.
-func splitPaneLines(s string) []string {
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
-	return strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+func normalizePane(s string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
 }
 
 // truncateHeadTail keeps s within maxBytes by eliding its middle, and reports whether it did.
