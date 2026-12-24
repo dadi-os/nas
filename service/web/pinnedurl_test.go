@@ -88,7 +88,7 @@ func TestTabStateCarriesThePinnedURL(t *testing.T) {
 
 func TestAPinnedTabFromBeforeTheBookmarkGetsItsAddressOnLoad(t *testing.T) {
 	dir := t.TempDir()
-	old := `{"schema":3,"rev":7,"workspaces":[{"id":"w-00000001","name":"Home","order":0,"created_at":"2026-12-16T12:00:00Z"}],` +
+	old := `{"schema":4,"rev":7,"workspaces":[{"id":"w-00000001","name":"Home","order":0,"created_at":"2026-12-16T12:00:00Z"}],` +
 		`"tabs":[{"id":"t-00000001","workspace_id":"w-00000001","order":0,"pinned":true,"where":"box","state":"frozen","loading":false,"url":"https://a.example/x","title":"A","snapshot_version":0,"can_back":false,"can_forward":false,"created_by":"user","created_at":"2026-12-16T12:00:00Z","last_used_at":"2026-12-16T12:00:00Z"}]}`
 	if err := os.WriteFile(filepath.Join(dir, "tree.json"), []byte(old), 0o600); err != nil {
 		t.Fatal(err)

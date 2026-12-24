@@ -17,6 +17,7 @@ type fakeNas struct {
 	mu       sync.Mutex
 	requests []string
 	bodies   []map[string]any
+	by       []string
 	exec     func(command string) map[string]any
 }
 
@@ -27,6 +28,7 @@ func (f *fakeNas) server(t *testing.T) *httptest.Server {
 		f.mu.Lock()
 		f.requests = append(f.requests, r.Method+" "+r.URL.Path)
 		f.bodies = append(f.bodies, body)
+		f.by = append(f.by, r.Header.Get("X-Dadi-By"))
 		f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -185,6 +187,13 @@ func TestReadRangeAndEditsShowInTheState(t *testing.T) {
 	}
 	if state := kit.State(task); !strings.Contains(state, "Files touched: /a.go, /b.go") {
 		t.Fatalf("state %q", state)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, req := range f.requests {
+		if (req == "POST /fs/edit" || req == "POST /fs/write") && f.by[i] != "helper:ab12cd34" {
+			t.Fatalf("%s sent X-Dadi-By %q", req, f.by[i])
+		}
 	}
 }
 

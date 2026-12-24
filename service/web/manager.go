@@ -476,7 +476,7 @@ func (m *Manager) CreateTabBy(ctx context.Context, workspace string, req TabCrea
 // CreateTabOnce is CreateTabBy that also says whether the tab was made now: a create repeated with the same client id returns the existing tab and opens nothing.
 func (m *Manager) CreateTabOnce(ctx context.Context, workspace string, req TabCreate, createdBy string) (Tab, bool, error) {
 	tab, made, err := m.store.CreateTabOnce(workspace, req, createdBy)
-	if err != nil || !made || tab.Where == WhereLocal {
+	if err != nil || !made || tab.Where == WhereLocal || !isWebTab(tab) {
 		return tab, made, err
 	}
 	opened, err := m.openNew(ctx, tab.ID)
@@ -547,14 +547,31 @@ func (m *Manager) Wake(ctx context.Context, id string) (Tab, error) {
 	return m.wakeTab(ctx, id)
 }
 
+// notWeb is tab_not_web: the route needs a page and the tab is a file, terminal or session tab.
+func notWeb(d Tab) error {
+	return Error{409, CodeTabNotWeb, "tab " + d.ID + " is a " + d.Kind + " tab, not a web tab"}
+}
+
+// refusePage is the refusal of a page route for a tab with no page on the box: a file, terminal or
+// session tab (tab_not_web) or a local pointer (tab_not_on_box).
+func refusePage(d Tab) error {
+	switch {
+	case !isWebTab(d):
+		return notWeb(d)
+	case d.Where == WhereLocal:
+		return notOnBox(d.ID)
+	}
+	return nil
+}
+
 func notOnBox(id string) error {
 	return Error{409, CodeTabNotOnBox, "tab " + id + " is a local tab: its page runs on a device, not on the box"}
 }
 
 // refuseLocal is tab_not_on_box for a local tab; a missing tab is left for the call to report.
 func (m *Manager) refuseLocal(id string) error {
-	if d, err := m.store.Tab(id); err == nil && d.Where == WhereLocal {
-		return notOnBox(id)
+	if d, err := m.store.Tab(id); err == nil {
+		return refusePage(d.Tab)
 	}
 	return nil
 }
@@ -580,8 +597,8 @@ func (m *Manager) wake(ctx context.Context, id string) (_ Tab, err error) {
 	if err != nil {
 		return Tab{}, err
 	}
-	if detail.Where == WhereLocal {
-		return Tab{}, notOnBox(id)
+	if err := refusePage(detail.Tab); err != nil {
+		return Tab{}, err
 	}
 	tab := detail.Tab
 	switch tab.State {
@@ -790,8 +807,8 @@ func (m *Manager) requireLive(id string) (*Hub, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	if d.Where == WhereLocal {
-		return nil, "", notOnBox(id)
+	if err := refusePage(d.Tab); err != nil {
+		return nil, "", err
 	}
 	h, target, ok := m.Target(id)
 	if !ok {
@@ -1050,8 +1067,8 @@ func (m *Manager) Snapshot(id string) ([]byte, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	if d.Where == WhereLocal {
-		return nil, 0, notOnBox(id)
+	if err := refusePage(d.Tab); err != nil {
+		return nil, 0, err
 	}
 	if d.SnapshotVersion == 0 {
 		return nil, 0, missing("snapshot of tab", id)

@@ -83,7 +83,7 @@ func (k *Kit) Room() (bool, error) { return true, nil }
 
 // call sends a JSON request to url and decodes a 2xx answer into out (when non-nil). Any
 // other answer is an error carrying the service's message.
-func (k *Kit) call(method, url string, body, out any) error {
+func (k *Kit) call(method, url string, body, out any, opts ...func(*http.Request)) error {
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -97,6 +97,9 @@ func (k *Kit) call(method, url string, body, out any) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	for _, opt := range opts {
+		opt(req)
+	}
 	resp, err := k.http.Do(req)
 	if err != nil {
 		return err
@@ -183,6 +186,11 @@ func (k *Kit) State(t *helpers.Task) string {
 }
 
 // touch records path among t's touched files, newest last.
+// by attributes a Nas file write to the helper task that makes it (X-Dadi-By).
+func by(t *helpers.Task) func(*http.Request) {
+	return func(req *http.Request) { req.Header.Set("X-Dadi-By", "helper:"+t.ID) }
+}
+
 func touch(t *helpers.Task, path string) {
 	var files []string
 	for _, f := range strings.Split(t.Notes()["touched"], ", ") {
@@ -309,7 +317,7 @@ func (k *Kit) Call(t *helpers.Task, name string, input json.RawMessage) (string,
 	case "search":
 		return k.search(t, in.Pattern, in.Path, in.Glob)
 	case "edit":
-		if err := k.call(http.MethodPost, k.nas+"/fs/edit", map[string]string{"path": in.Path, "old_string": in.Old, "new_string": in.New}, nil); err != nil {
+		if err := k.call(http.MethodPost, k.nas+"/fs/edit", map[string]string{"path": in.Path, "old_string": in.Old, "new_string": in.New}, nil, by(t)); err != nil {
 			return "", err
 		}
 		touch(t, in.Path)
@@ -318,7 +326,7 @@ func (k *Kit) Call(t *helpers.Task, name string, input json.RawMessage) (string,
 		var out struct {
 			Bytes int `json:"bytes"`
 		}
-		if err := k.call(http.MethodPost, k.nas+"/fs/write", map[string]string{"path": in.Path, "content": in.Content}, &out); err != nil {
+		if err := k.call(http.MethodPost, k.nas+"/fs/write", map[string]string{"path": in.Path, "content": in.Content}, &out, by(t)); err != nil {
 			return "", err
 		}
 		touch(t, in.Path)
@@ -669,7 +677,7 @@ func (k *Kit) secret(t *helpers.Task, specs []secretSpec, command string) (strin
 		}
 		values = append(values, value)
 		file := filepath.Join("/tmp", "dadi-secret-"+t.ID+"-"+strconv.FormatInt(time.Now().UnixNano(), 10))
-		if err := k.call(http.MethodPost, k.nas+"/fs/write", map[string]string{"path": file, "content": value}, nil); err != nil {
+		if err := k.call(http.MethodPost, k.nas+"/fs/write", map[string]string{"path": file, "content": value}, nil, by(t)); err != nil {
 			return "", fmt.Errorf("%w (staged secrets that may remain: %s; remove them)", err, strings.Join(staged, ", "))
 		}
 		staged = append(staged, file)

@@ -189,6 +189,133 @@
     "since": "2026-12-16T13:19:40Z",
     "instruction": "Open the application status page and read the stage."
    }
+  },
+  {
+   "workspace_id": "w-11111111",
+   "pinned": false,
+   "where": "box",
+   "state": "frozen",
+   "loading": false,
+   "url": "https://school.example/syllabus",
+   "title": "Syllabus",
+   "snapshot_version": 0,
+   "can_back": false,
+   "can_forward": false,
+   "created_by": "user",
+   "created_at": "2026-12-16T12:00:00Z",
+   "last_used_at": "2026-12-16T13:00:00Z",
+   "id": "t-a0000010",
+   "kind": "web",
+   "folder_id": "f-b0000001",
+   "order": 0,
+   "domain": "school.example",
+   "expires_at": "2026-12-18T01:00:00Z"
+  },
+  {
+   "workspace_id": "w-11111111",
+   "pinned": false,
+   "where": "box",
+   "state": "frozen",
+   "loading": false,
+   "url": "",
+   "title": "notes.md",
+   "snapshot_version": 0,
+   "can_back": false,
+   "can_forward": false,
+   "created_by": "user",
+   "created_at": "2026-12-16T12:00:00Z",
+   "last_used_at": "2026-12-16T13:00:00Z",
+   "id": "t-a0000011",
+   "kind": "file",
+   "folder_id": "f-b0000001",
+   "order": 1,
+   "path": "box://Projects/course/notes.md",
+   "view_state": {
+    "scroll": {
+     "x": 0,
+     "y": 120
+    },
+    "cursor": {
+     "line": 4,
+     "col": 2
+    },
+    "mode": "edit"
+   }
+  },
+  {
+   "workspace_id": "w-11111111",
+   "pinned": false,
+   "where": "box",
+   "state": "frozen",
+   "loading": false,
+   "url": "",
+   "title": "build",
+   "snapshot_version": 0,
+   "can_back": false,
+   "can_forward": false,
+   "created_by": "user",
+   "created_at": "2026-12-16T12:00:00Z",
+   "last_used_at": "2026-12-16T13:00:00Z",
+   "id": "t-a0000012",
+   "kind": "terminal",
+   "folder_id": "f-b0000001",
+   "order": 2,
+   "terminal_id": "term-1"
+  },
+  {
+   "workspace_id": "w-11111111",
+   "pinned": false,
+   "where": "box",
+   "state": "frozen",
+   "loading": false,
+   "url": "",
+   "title": "Research helper",
+   "snapshot_version": 0,
+   "can_back": false,
+   "can_forward": false,
+   "created_by": "user",
+   "created_at": "2026-12-16T12:00:00Z",
+   "last_used_at": "2026-12-16T13:00:00Z",
+   "id": "t-a0000013",
+   "kind": "session",
+   "folder_id": "f-b0000001",
+   "order": 3,
+   "task_kind": "browser",
+   "task_id": "task-42"
+  },
+  {
+   "workspace_id": "w-11111111",
+   "pinned": false,
+   "where": "box",
+   "state": "frozen",
+   "loading": false,
+   "url": "",
+   "title": "",
+   "snapshot_version": 0,
+   "can_back": false,
+   "can_forward": false,
+   "created_by": "user",
+   "created_at": "2026-12-16T12:00:00Z",
+   "last_used_at": "2026-12-16T13:00:00Z",
+   "id": "t-a0000014",
+   "kind": "file",
+   "order": 2,
+   "path": "/home/dadi/Documents/todo.txt"
+  }
+ ],
+ "folders": [
+  {
+   "id": "f-b0000001",
+   "workspace_id": "w-11111111",
+   "name": "Course project",
+   "order": 0,
+   "path": "box://Projects/course"
+  },
+  {
+   "id": "f-b0000002",
+   "workspace_id": "w-11111111",
+   "name": "Scratch",
+   "order": 1
   }
  ]
 }

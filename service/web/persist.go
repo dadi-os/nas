@@ -12,16 +12,18 @@ import (
 )
 
 // schemaVersion is the version of the tree file.
-const schemaVersion = 3
+const schemaVersion = 4
 
 // legacySchemaVersion is the tree file that still had workspace groups; agentTabSchemaVersion is
-// the one whose tabs carried helper attachments and last_active_at.
+// the one whose tabs carried helper attachments and last_active_at; webOnlySchemaVersion is the
+// one before folders and tab kinds.
 const (
 	legacySchemaVersion   = 1
 	agentTabSchemaVersion = 2
+	webOnlySchemaVersion  = 3
 )
 
-var idPattern = regexp.MustCompile(`^[wt]-[0-9a-f]{8}$`)
+var idPattern = regexp.MustCompile(`^[wtf]-[0-9a-f]{8}$`)
 
 // treeFile is $DADI_STATE_DIR/web/tree.json.
 type treeFile struct {
@@ -45,7 +47,7 @@ type groupsDropped struct {
 func readTree(path string) (Tree, *groupsDropped, bool, error) {
 	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return Tree{Workspaces: []Workspace{}, Tabs: []Tab{}}, nil, false, nil
+		return Tree{Workspaces: []Workspace{}, Folders: []Folder{}, Tabs: []Tab{}}, nil, false, nil
 	}
 	if err != nil {
 		return Tree{}, nil, false, fmt.Errorf("read %s: %w", path, err)
@@ -66,6 +68,15 @@ func readTree(path string) (Tree, *groupsDropped, bool, error) {
 			return Tree{}, nil, false, fmt.Errorf("parse %s: %w", path, err)
 		}
 		tree = f.Tree
+	case webOnlySchemaVersion:
+		// BRIDGE: schema 3 had no folders and no tab kinds; both are additive, so the file decodes
+		// as it is and Open keeps tree.schema3.json beside it before writing schema 4. Remove once
+		// every box has run the schema 4 Nas.
+		var f treeFile
+		if err := decodeStrict(raw, &f); err != nil {
+			return Tree{}, nil, false, fmt.Errorf("parse %s: %w", path, err)
+		}
+		tree, dropped = f.Tree, &groupsDropped{From: webOnlySchemaVersion}
 	case agentTabSchemaVersion:
 		var f treeFile
 		if err := decodeStrict(upgradeAgentTabs(raw), &f); err != nil {
@@ -78,6 +89,9 @@ func readTree(path string) (Tree, *groupsDropped, bool, error) {
 		}
 	default:
 		return Tree{}, nil, false, fmt.Errorf("%s has schema %d, want %d", path, head.Schema, schemaVersion)
+	}
+	if tree.Folders == nil {
+		tree.Folders = []Folder{}
 	}
 	if err := validateTree(tree); err != nil {
 		return Tree{}, nil, false, fmt.Errorf("%s: %w", path, err)
@@ -275,6 +289,9 @@ func flattenLegacy(raw []byte) (Tree, *groupsDropped, error) {
 // file or the new one.
 func writeTree(path string, t Tree) error {
 	t.Tabs = append([]Tab(nil), t.Tabs...)
+	if t.Folders == nil {
+		t.Folders = []Folder{}
+	}
 	for i := range t.Tabs {
 		t.Tabs[i].Driving = nil
 	}
@@ -377,12 +394,40 @@ func validateTree(t Tree) error {
 		workspaces[w.ID] = true
 		workspaceOwned[w.ID] = w.Owner != nil
 	}
+	folderWorkspace := map[string]string{}
+	for _, f := range t.Folders {
+		if err := claim("folder", "f", f.ID); err != nil {
+			return err
+		}
+		if !workspaces[f.WorkspaceID] {
+			return fmt.Errorf("folder %s is in unknown workspace %q", f.ID, f.WorkspaceID)
+		}
+		if workspaceOwned[f.WorkspaceID] {
+			return fmt.Errorf("folder %s is in an agent workspace", f.ID)
+		}
+		if err := validateName(f.Name); err != nil {
+			return fmt.Errorf("folder %s: %w", f.ID, err)
+		}
+		if err := validateBoxPath(f.Path); err != nil {
+			return fmt.Errorf("folder %s: %w", f.ID, err)
+		}
+		if err := place("folders:"+f.WorkspaceID, f.Order); err != nil {
+			return err
+		}
+		folderWorkspace[f.ID] = f.WorkspaceID
+	}
 	for _, tab := range t.Tabs {
 		if err := claim("tab", "t", tab.ID); err != nil {
 			return err
 		}
 		if !workspaces[tab.WorkspaceID] {
 			return fmt.Errorf("tab %s is in unknown workspace %q", tab.ID, tab.WorkspaceID)
+		}
+		if tab.FolderID != "" && folderWorkspace[tab.FolderID] != tab.WorkspaceID {
+			return fmt.Errorf("tab %s is in folder %q, which is not a folder of its workspace", tab.ID, tab.FolderID)
+		}
+		if err := validateKind(tab, workspaceOwned[tab.WorkspaceID]); err != nil {
+			return err
 		}
 		switch tab.State {
 		case TabLive, TabFrozen, TabWaking, TabCrashed:
@@ -415,9 +460,56 @@ func validateTree(t Tree) error {
 		if tab.CreatedBy == "" {
 			return fmt.Errorf("tab %s has no created_by", tab.ID)
 		}
-		if err := place(fmt.Sprintf("tabs:%s:%t", tab.WorkspaceID, tab.Pinned), tab.Order); err != nil {
+		if err := place(fmt.Sprintf("tabs:%s:%s:%t", tab.WorkspaceID, tab.FolderID, tab.Pinned), tab.Order); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// validateKind checks the fields a tab's kind owns: a web tab has none of the other kinds', and a
+// file, terminal or session tab is box-owned, has no page and carries exactly its own fields.
+func validateKind(tab Tab, agentWorkspace bool) error {
+	other := tab.Path != "" || tab.ViewState != nil || tab.TerminalID != "" || tab.TaskKind != "" || tab.TaskID != ""
+	switch tab.Kind {
+	case "", KindWeb:
+		if other {
+			return fmt.Errorf("web tab %s has fields of another kind", tab.ID)
+		}
+		return nil
+	case KindFile, KindTerminal, KindSession:
+	default:
+		return fmt.Errorf("tab %s has kind %q", tab.ID, tab.Kind)
+	}
+	if agentWorkspace || isAgentTab(tab) {
+		return fmt.Errorf("tab %s is a %s tab but belongs to an agent", tab.ID, tab.Kind)
+	}
+	if tab.Where != "" && tab.Where != WhereBox {
+		return fmt.Errorf("%s tab %s has where %q", tab.Kind, tab.ID, tab.Where)
+	}
+	if tab.URL != "" || tab.PinnedURL != "" {
+		return fmt.Errorf("%s tab %s has a url", tab.Kind, tab.ID)
+	}
+	own := map[string]bool{
+		KindFile:     tab.Path != "" && tab.TerminalID == "" && tab.TaskKind == "" && tab.TaskID == "",
+		KindTerminal: tab.TerminalID != "" && tab.Path == "" && tab.ViewState == nil && tab.TaskKind == "" && tab.TaskID == "",
+		KindSession:  tab.TaskKind != "" && tab.TaskID != "" && tab.Path == "" && tab.ViewState == nil && tab.TerminalID == "",
+	}
+	if !own[tab.Kind] {
+		return fmt.Errorf("%s tab %s has missing or foreign kind fields", tab.Kind, tab.ID)
+	}
+	if tab.Kind == KindFile {
+		if err := validateBoxPath(tab.Path); err != nil {
+			return fmt.Errorf("file tab %s: %w", tab.ID, err)
+		}
+		if tab.ViewState != nil {
+			if err := validateViewState(tab.ViewState); err != nil {
+				return fmt.Errorf("file tab %s: %w", tab.ID, err)
+			}
+		}
+	}
+	if tab.Kind == KindSession && tab.FolderID == "" {
+		return fmt.Errorf("session tab %s has no folder", tab.ID)
 	}
 	return nil
 }

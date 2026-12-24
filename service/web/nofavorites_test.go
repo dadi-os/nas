@@ -30,7 +30,7 @@ func TestATreeWithFavoritesLoadsKeepsItsBackupAndDropsThem(t *testing.T) {
 		t.Fatalf("the tree with favorites is kept untouched for a rollback: %v", err)
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, "tree.json"))
-	if err != nil || strings.Contains(string(raw), "favorite") || !strings.Contains(string(raw), `"schema": 3`) {
+	if err != nil || strings.Contains(string(raw), "favorite") || !strings.Contains(string(raw), `"schema": 4`) {
 		t.Fatalf("tree.json is rewritten without the favorites keys, still schema 3 so an older Nas reads it: %v %s", err, raw)
 	}
 }

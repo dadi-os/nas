@@ -167,6 +167,9 @@ func Open(o Options) (*Store, error) {
 	}
 	for i := range tree.Tabs {
 		tab := &tree.Tabs[i]
+		if tab.Kind == "" {
+			tab.Kind = KindWeb
+		}
 		if tab.State == TabLive || tab.State == TabWaking {
 			tab.State, tab.Loading = TabFrozen, false
 		}
@@ -238,12 +241,26 @@ func (t *Tree) hasID(id string) bool {
 			return true
 		}
 	}
+	for _, f := range t.Folders {
+		if f.ID == id {
+			return true
+		}
+	}
 	for _, tab := range t.Tabs {
 		if tab.ID == id {
 			return true
 		}
 	}
 	return false
+}
+
+func (t *Tree) folder(id string) *Folder {
+	for i := range t.Folders {
+		if t.Folders[i].ID == id {
+			return &t.Folders[i]
+		}
+	}
+	return nil
 }
 
 func (t *Tree) workspace(id string) *Workspace {
@@ -267,6 +284,7 @@ func (t *Tree) tab(id string) *Tab {
 func (t Tree) clone() Tree {
 	c := Tree{Rev: t.Rev,
 		Workspaces: append([]Workspace{}, t.Workspaces...),
+		Folders:    append([]Folder{}, t.Folders...),
 		Tabs:       append([]Tab{}, t.Tabs...)}
 	return c
 }
@@ -285,10 +303,23 @@ func (t *Tree) siblingWorkspaces(agents bool, skip string) []*Workspace {
 	return out
 }
 
-func (t *Tree) siblingTabs(workspace string, pinned bool, skip string) []*Tab {
+// siblingFolders is the folders of workspace in order.
+func (t *Tree) siblingFolders(workspace, skip string) []*Folder {
+	var out []*Folder
+	for i := range t.Folders {
+		if f := &t.Folders[i]; f.ID != skip && f.WorkspaceID == workspace {
+			out = append(out, f)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Order < out[j].Order })
+	return out
+}
+
+// siblingTabs is the tabs of one workspace, folder ("" is the root) and pinned flag in order.
+func (t *Tree) siblingTabs(workspace, folder string, pinned bool, skip string) []*Tab {
 	var out []*Tab
 	for i := range t.Tabs {
-		if tab := &t.Tabs[i]; tab.ID != skip && tab.WorkspaceID == workspace && tab.Pinned == pinned {
+		if tab := &t.Tabs[i]; tab.ID != skip && tab.WorkspaceID == workspace && tab.FolderID == folder && tab.Pinned == pinned {
 			out = append(out, tab)
 		}
 	}
@@ -317,6 +348,7 @@ func insertAt[T any](siblings []*T, item *T, index int, setOrder func(*T, int)) 
 
 func setWorkspaceOrder(w *Workspace, n int) { w.Order = n }
 func setTabOrder(t *Tab, n int)             { t.Order = n }
+func setFolderOrder(f *Folder, n int)       { f.Order = n }
 
 // normalize renumbers every sibling set 0..n-1 in its current order.
 func normalize(t *Tree) {
@@ -326,9 +358,20 @@ func normalize(t *Tree) {
 		}
 	}
 	for _, w := range t.Workspaces {
-		for _, pinned := range []bool{true, false} {
-			for i, s := range t.siblingTabs(w.ID, pinned, "") {
-				s.Order = i
+		for i, f := range t.siblingFolders(w.ID, "") {
+			f.Order = i
+		}
+		folders := []string{""}
+		for _, f := range t.Folders {
+			if f.WorkspaceID == w.ID {
+				folders = append(folders, f.ID)
+			}
+		}
+		for _, folder := range folders {
+			for _, pinned := range []bool{true, false} {
+				for i, s := range t.siblingTabs(w.ID, folder, pinned, "") {
+					s.Order = i
+				}
 			}
 		}
 	}
@@ -348,10 +391,24 @@ func (s *Store) view(t Tree) Tree {
 	for i, w := range out.Workspaces {
 		wsPos[w.ID] = i
 	}
+	sort.SliceStable(out.Folders, func(i, j int) bool {
+		a, b := out.Folders[i], out.Folders[j]
+		if a.WorkspaceID != b.WorkspaceID {
+			return wsPos[a.WorkspaceID] < wsPos[b.WorkspaceID]
+		}
+		return a.Order < b.Order
+	})
+	folderPos := map[string]int{}
+	for i, f := range out.Folders {
+		folderPos[f.ID] = i + 1
+	}
 	sort.SliceStable(out.Tabs, func(i, j int) bool {
 		a, b := out.Tabs[i], out.Tabs[j]
 		if a.WorkspaceID != b.WorkspaceID {
 			return wsPos[a.WorkspaceID] < wsPos[b.WorkspaceID]
+		}
+		if a.FolderID != b.FolderID {
+			return folderPos[a.FolderID] < folderPos[b.FolderID]
 		}
 		if a.Pinned != b.Pinned {
 			return a.Pinned
@@ -363,6 +420,9 @@ func (s *Store) view(t Tree) Tree {
 	}
 	return out
 }
+
+// isWebTab reports whether t is a web tab; a stored tab always has a kind, a decoded fixture may not.
+func isWebTab(t Tab) bool { return t.Kind == "" || t.Kind == KindWeb }
 
 // isAgentTab reports whether an agent made the tab: it lives AgentTabLifetime and is never
 // frozen or pinned.
@@ -387,7 +447,7 @@ func lifetimeOf(t Tab) time.Duration {
 // exposeTab fills the fields a client reads that are computed: expires_at and domain.
 func exposeTab(t Tab) Tab {
 	t.ExpiresAt = nil
-	if !t.Pinned {
+	if !t.Pinned && isWebTab(t) {
 		at := expiryBase(t).Add(lifetimeOf(t))
 		t.ExpiresAt = &at
 	}
@@ -678,6 +738,13 @@ func (s *Store) dropWorkspace(t *Tree, id string) {
 		}
 	}
 	t.Workspaces = workspaces
+	folders := t.Folders[:0]
+	for _, f := range t.Folders {
+		if f.WorkspaceID != id {
+			folders = append(folders, f)
+		}
+	}
+	t.Folders = folders
 	tabs := t.Tabs[:0]
 	for _, tab := range t.Tabs {
 		if tab.WorkspaceID == id {
@@ -773,7 +840,7 @@ func localInAgentWorkspace(what string) error {
 
 // newTab builds a tab, last in its pinned partition of workspace.
 func (s *Store) newTab(t *Tree, workspace, rawURL string, pinned bool, now time.Time) Tab {
-	return Tab{ID: newID("t", t.hasID), WorkspaceID: workspace, Order: len(t.siblingTabs(workspace, pinned, "")),
+	return Tab{ID: newID("t", t.hasID), WorkspaceID: workspace, Kind: KindWeb, Order: len(t.siblingTabs(workspace, "", pinned, "")),
 		Pinned: pinned, PinnedURL: pinnedURLOf(pinned, rawURL), Where: WhereBox, State: TabFrozen, URL: rawURL, CreatedBy: "user", CreatedAt: now, LastUsedAt: now}
 }
 
@@ -880,7 +947,7 @@ func (s *Store) Workspace(id string) (Workspace, bool) {
 // place puts tab in its pinned partition: last when after is nil, first when it is "", else
 // after the named sibling.
 func placeTab(t *Tree, tab *Tab, after *string) error {
-	sibs := t.siblingTabs(tab.WorkspaceID, tab.Pinned, tab.ID)
+	sibs := t.siblingTabs(tab.WorkspaceID, tab.FolderID, tab.Pinned, tab.ID)
 	index := len(sibs)
 	if after != nil {
 		index = 0
@@ -928,13 +995,39 @@ func (s *Store) CreateTabOnce(workspace string, req TabCreate, createdBy string)
 	if req.ID != "" && !clientTabID.MatchString(req.ID) {
 		return Tab{}, false, invalid("id must be t- and 8 lowercase hex digits")
 	}
-	if _, err := cleanURL(req.URL); err != nil {
-		return Tab{}, false, err
+	kind := req.Kind
+	if kind == "" {
+		kind = KindWeb
+	}
+	var title string
+	if kind != KindWeb {
+		if req.Where != "" && req.Where != WhereBox {
+			return Tab{}, false, invalid("a %s tab is box-owned; where must be box or absent", kind)
+		}
+		if req.URL != "" || req.Scroll != nil || req.History != nil || req.HistoryIndex != nil {
+			return Tab{}, false, invalid("url, scroll and history are for web tabs")
+		}
+		var err error
+		if title, err = cleanTitle(req.Title); err != nil {
+			return Tab{}, false, err
+		}
+		candidate := Tab{ID: "(new)", Kind: kind, FolderID: req.FolderID, Path: req.Path, ViewState: req.ViewState,
+			TerminalID: req.TerminalID, TaskKind: req.TaskKind, TaskID: req.TaskID}
+		if err := validateKind(candidate, false); err != nil {
+			return Tab{}, false, invalid("%v", err)
+		}
+	} else {
+		if req.Path != "" || req.ViewState != nil || req.TerminalID != "" || req.TaskKind != "" || req.TaskID != "" {
+			return Tab{}, false, invalid("path, view_state, terminal_id, task_kind and task_id are for file, terminal and session tabs")
+		}
+		if _, err := cleanURL(req.URL); err != nil {
+			return Tab{}, false, err
+		}
 	}
 	var page localPage
 	switch req.Where {
 	case "", WhereBox:
-		if req.Title != "" || req.Scroll != nil || req.History != nil || req.HistoryIndex != nil {
+		if kind == KindWeb && (req.Title != "" || req.Scroll != nil || req.History != nil || req.HistoryIndex != nil) {
 			return Tab{}, false, invalid("title, scroll and history are for local tabs")
 		}
 	case WhereLocal:
@@ -969,6 +1062,19 @@ func (s *Store) CreateTabOnce(workspace string, req TabCreate, createdBy string)
 			tab.ID = req.ID
 		}
 		tab.CreatedBy = createdBy
+		if kind != KindWeb {
+			if w.Owner != nil || createdBy != "user" {
+				return Error{403, CodeSystemOwned, "workspace " + workspace + " belongs to an agent; it holds only web tabs"}
+			}
+			tab.Kind, tab.Title = kind, title
+			tab.Path, tab.ViewState, tab.TerminalID, tab.TaskKind, tab.TaskID = req.Path, req.ViewState, req.TerminalID, req.TaskKind, req.TaskID
+		}
+		if req.FolderID != "" {
+			if f := t.folder(req.FolderID); f == nil || f.WorkspaceID != workspace {
+				return invalid("folder %s is not a folder of workspace %s", req.FolderID, workspace)
+			}
+			tab.FolderID = req.FolderID
+		}
 		if req.Where == WhereLocal {
 			if w.Owner != nil || createdBy != "user" {
 				return localInAgentWorkspace("workspace " + workspace)
@@ -1005,7 +1111,7 @@ func (s *Store) Tab(id string) (TabDetail, error) {
 // PatchTab pins, unpins, reorders or moves a tab. Moving to another workspace reopens the tab
 // there: a new id, signed out, frozen until opened.
 func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
-	if req.Pinned == nil && req.After == nil && req.WorkspaceID == nil && req.PinnedURL == nil {
+	if req.Pinned == nil && req.After == nil && req.WorkspaceID == nil && req.PinnedURL == nil && req.FolderID == nil {
 		return TabPatched{}, invalid("nothing to change")
 	}
 	if req.PinnedURL != nil {
@@ -1043,6 +1149,28 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 			bookmark = *req.PinnedURL
 		}
 		movedLocal := false
+		destination := tab.WorkspaceID
+		if req.WorkspaceID != nil {
+			destination = *req.WorkspaceID
+		}
+		folder := tab.FolderID
+		if destination != tab.WorkspaceID {
+			folder = ""
+		}
+		if req.FolderID != nil {
+			folder = *req.FolderID
+		}
+		if folder != "" {
+			if f := t.folder(folder); f == nil || f.WorkspaceID != destination {
+				return invalid("folder %s is not a folder of workspace %s", folder, destination)
+			}
+		}
+		if tab.Kind == KindSession && folder == "" {
+			return invalid("a session tab always sits in a folder")
+		}
+		if destination != tab.WorkspaceID && !isWebTab(*tab) {
+			return invalid("a %s tab does not change workspace", tab.Kind)
+		}
 		if req.WorkspaceID != nil && *req.WorkspaceID != tab.WorkspaceID {
 			dest := t.workspace(*req.WorkspaceID)
 			if dest == nil {
@@ -1060,7 +1188,7 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 		}
 		if req.WorkspaceID != nil && *req.WorkspaceID != tab.WorkspaceID {
 			reopenedID := newID("t", t.hasID)
-			reopened := Tab{ID: reopenedID, WorkspaceID: *req.WorkspaceID, Pinned: pinned, PinnedURL: bookmark, Where: WhereBox,
+			reopened := Tab{ID: reopenedID, WorkspaceID: *req.WorkspaceID, Kind: KindWeb, FolderID: folder, Pinned: pinned, PinnedURL: bookmark, Where: WhereBox,
 				State: TabFrozen, URL: tab.URL, Title: tab.Title, FaviconURL: movedFavicon(tab.FaviconURL, reopenedID), CreatedBy: tab.CreatedBy,
 				CreatedAt: now, LastUsedAt: now}
 			kept := t.Tabs[:0]
@@ -1078,12 +1206,13 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 			moved = true
 			return nil
 		}
-		if pinned == tab.Pinned && bookmark == tab.PinnedURL && req.After == nil && !movedLocal {
+		if pinned == tab.Pinned && bookmark == tab.PinnedURL && req.After == nil && !movedLocal && folder == tab.FolderID {
 			out = TabPatched{Tab: *tab}
 			return errNoChange
 		}
 		tab.PinnedURL = bookmark
-		if pinned != tab.Pinned || req.After != nil || movedLocal {
+		if pinned != tab.Pinned || req.After != nil || movedLocal || folder != tab.FolderID {
+			tab.FolderID = folder
 			after := req.After
 			if pinned != tab.Pinned {
 				tab.Pinned = pinned
@@ -1171,7 +1300,7 @@ func (s *Store) AdoptTab(workspace string, seed TabSeed, after string) (Tab, err
 		t.Tabs = append(t.Tabs, tab)
 		added := &t.Tabs[len(t.Tabs)-1]
 		var anchor *string
-		for _, sib := range t.siblingTabs(workspace, false, tab.ID) {
+		for _, sib := range t.siblingTabs(workspace, "", false, tab.ID) {
 			if sib.ID == after {
 				anchor = &after
 			}
@@ -1335,7 +1464,7 @@ func (s *Store) Sweep() ([]string, error) {
 func (s *Store) sweepExpired(now time.Time, locals bool) ([]string, error) {
 	var gone []string
 	for _, tab := range s.tree.Tabs {
-		if tab.Where == WhereLocal && !locals {
+		if tab.Where == WhereLocal && !locals || !isWebTab(tab) {
 			continue
 		}
 		if !tab.Pinned && !jobDriven(s.tree.Tabs, tab) && now.Sub(expiryBase(tab)) > lifetimeOf(tab) {
@@ -1597,4 +1726,202 @@ func (s *Store) reportUnclaimed() {
 	if len(ids) > 0 {
 		slog.Warn("workspaces that were in a group have no agent owner", "code", LogAgentOwnerUnmatched, "count", len(ids), "workspaces", ids)
 	}
+}
+
+// clientFolderID is the shape of a folder id a caller may make.
+var clientFolderID = regexp.MustCompile(`^f-[0-9a-f]{8}$`)
+
+// maxPathBytes bounds a folder's or file tab's path.
+const maxPathBytes = 4096
+
+// validateBoxPath accepts "" (none), a box:// address or an absolute path, spelled canonically: no
+// empty, "." or ".." segments and no trailing slash. Nas does not resolve it here; the file API
+// decides what the path may reach.
+func validateBoxPath(p string) error {
+	if p == "" {
+		return nil
+	}
+	if len(p) > maxPathBytes || strings.ContainsRune(p, 0) {
+		return invalid("path is longer than %d bytes or holds a NUL", maxPathBytes)
+	}
+	rest := p
+	if r, ok := strings.CutPrefix(p, "box://"); ok {
+		rest = "/" + r
+	}
+	if !strings.HasPrefix(rest, "/") {
+		return invalid("path must be a box:// address or an absolute path")
+	}
+	if rest == "/" {
+		return nil
+	}
+	for _, seg := range strings.Split(rest[1:], "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return invalid("path %q is not canonical", p)
+		}
+	}
+	return nil
+}
+
+// validateViewState checks a file tab's saved view.
+func validateViewState(v *FileViewState) error {
+	if v == nil {
+		return nil
+	}
+	switch v.Mode {
+	case "", ModeView, ModeEdit, ModeDiff:
+	default:
+		return invalid("view_state mode must be view, edit or diff")
+	}
+	if v.Cursor != nil && (v.Cursor.Line < 1 || v.Cursor.Col < 1) {
+		return invalid("view_state cursor is 1-based")
+	}
+	return cleanScroll(v.Scroll)
+}
+
+// CreateFolder adds a folder, last in its workspace unless after says otherwise. A request that
+// carries the id of a folder already in the same workspace makes nothing and returns that folder
+// (false); the id of a folder in another workspace is 409 folder_id_conflict.
+func (s *Store) CreateFolder(workspace string, req FolderCreate) (Folder, bool, error) {
+	if req.ID != "" && !clientFolderID.MatchString(req.ID) {
+		return Folder{}, false, invalid("id must be f- and 8 lowercase hex digits")
+	}
+	name, err := cleanName(req.Name)
+	if err != nil {
+		return Folder{}, false, err
+	}
+	if err := validateBoxPath(req.Path); err != nil {
+		return Folder{}, false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing := s.tree.folder(req.ID); req.ID != "" && existing != nil {
+		if existing.WorkspaceID != workspace {
+			return Folder{}, false, Error{409, CodeFolderIDConflict, "folder " + req.ID + " exists in another workspace"}
+		}
+		return *existing, false, nil
+	}
+	var id string
+	err = s.commit(func(t *Tree) error {
+		w := t.workspace(workspace)
+		if w == nil {
+			return missing("workspace", workspace)
+		}
+		if w.Owner != nil {
+			return systemOwned("workspace " + workspace)
+		}
+		if err := s.refuseDeleting(workspace); err != nil {
+			return err
+		}
+		f := Folder{ID: req.ID, WorkspaceID: workspace, Name: name, Path: req.Path}
+		if f.ID == "" {
+			f.ID = newID("f", t.hasID)
+		}
+		sibs := t.siblingFolders(workspace, "")
+		index := len(sibs)
+		if req.After != nil {
+			index = 0
+			if *req.After != "" {
+				index = -1
+				for i, sib := range sibs {
+					if sib.ID == *req.After {
+						index = i + 1
+					}
+				}
+				if index < 0 {
+					return invalid("after %s is not a folder of the same workspace", *req.After)
+				}
+			}
+		}
+		t.Folders = append(t.Folders, f)
+		sibs = t.siblingFolders(workspace, f.ID)
+		insertAt(sibs, t.folder(f.ID), index, setFolderOrder)
+		id = f.ID
+		return nil
+	})
+	if err != nil {
+		return Folder{}, false, err
+	}
+	return *s.tree.folder(id), true, nil
+}
+
+// UpdateFolder renames, reorders or rebinds a folder. A request that changes nothing commits
+// nothing and does not bump rev.
+func (s *Store) UpdateFolder(id string, req FolderPatch) (Folder, error) {
+	if req.Name == nil && req.Order == nil && req.Path == nil {
+		return Folder{}, invalid("nothing to change")
+	}
+	var name string
+	var err error
+	if req.Name != nil {
+		if name, err = cleanName(*req.Name); err != nil {
+			return Folder{}, err
+		}
+	}
+	if req.Path != nil {
+		if err := validateBoxPath(*req.Path); err != nil {
+			return Folder{}, err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err = s.commit(func(t *Tree) error {
+		f := t.folder(id)
+		if f == nil {
+			return missing("folder", id)
+		}
+		if err := s.refuseDeleting(f.WorkspaceID); err != nil {
+			return err
+		}
+		before := slices.Clone(t.Folders)
+		if req.Name != nil {
+			f.Name = name
+		}
+		if req.Path != nil {
+			f.Path = *req.Path
+		}
+		if req.Order != nil {
+			sibs := t.siblingFolders(f.WorkspaceID, id)
+			if *req.Order < 0 || *req.Order > len(sibs) {
+				return invalid("order must be between 0 and %d", len(sibs))
+			}
+			insertAt(sibs, f, *req.Order, setFolderOrder)
+		}
+		if slices.Equal(before, t.Folders) {
+			return errNoChange
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, errNoChange) {
+		return Folder{}, err
+	}
+	return *s.tree.folder(id), nil
+}
+
+// DeleteFolder removes an empty folder. A folder that still holds tabs is 409 folder_not_empty:
+// move or close its tabs first.
+func (s *Store) DeleteFolder(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.commit(func(t *Tree) error {
+		f := t.folder(id)
+		if f == nil {
+			return missing("folder", id)
+		}
+		if err := s.refuseDeleting(f.WorkspaceID); err != nil {
+			return err
+		}
+		for _, tab := range t.Tabs {
+			if tab.FolderID == id {
+				return Error{409, CodeFolderNotEmpty, "folder " + id + " still holds tabs; move or close them first"}
+			}
+		}
+		kept := t.Folders[:0]
+		for _, other := range t.Folders {
+			if other.ID != id {
+				kept = append(kept, other)
+			}
+		}
+		t.Folders = kept
+		return nil
+	})
 }

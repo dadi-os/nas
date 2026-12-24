@@ -125,6 +125,7 @@ func main() {
 		handleLogServices(w, r, lokiURL, state.runtime)
 	})
 	changes := newChangeBus()
+	files.bus = changes
 	terminalKit, err := terminal.New(selfURL(listen), chaaviURL, host.homeDir)
 	if err != nil {
 		slog.Error(err.Error(), "code", CodeInternal)

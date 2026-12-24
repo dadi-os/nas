@@ -8,12 +8,16 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
+	"sync"
+	"syscall"
 
 	"github.com/bmatcuk/doublestar/v4"
 )
@@ -23,12 +27,18 @@ var (
 	errNotFound    = errors.New("not found")
 	errInvalidPath = errors.New("invalid path")
 	errBinaryFile  = errors.New("binary file")
+	// errFileConflict is an if_match that no longer names the file on disk.
+	errFileConflict = errors.New("file changed")
 )
 
 type fsHost struct {
 	host *hostRuntime
 	// uploadMax is the largest file POST /fs/upload accepts, in bytes.
 	uploadMax int64
+	// bus receives an fs_changed event per changed path; nil publishes nothing.
+	bus *changeBus
+	// writeMu makes the if_match check and the rename of one write a single step.
+	writeMu sync.Mutex
 }
 
 // newFSHost returns the filesystem API backed by host.
@@ -45,6 +55,8 @@ func writePathError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, r, http.StatusForbidden, CodeForbidden, err.Error())
 	case errors.Is(err, errNotFound), errors.Is(err, fs.ErrNotExist):
 		writeError(w, r, http.StatusNotFound, CodeNotFound, "not_found")
+	case errors.Is(err, errFileConflict):
+		writeError(w, r, http.StatusConflict, CodeFileConflict, err.Error())
 	case errors.Is(err, errBinaryFile):
 		writeError(w, r, http.StatusUnsupportedMediaType, CodeBinaryFile, "binary file")
 	case errors.Is(err, errInvalidPath):
@@ -165,6 +177,8 @@ type readRequest struct {
 }
 
 type readResponse struct {
+	// Etag is the file's validator when it was opened: send it back as if_match.
+	Etag       string `json:"etag"`
 	Content    string `json:"content"`
 	TotalLines int    `json:"total_lines"`
 	Truncated  bool   `json:"truncated"`
@@ -191,6 +205,11 @@ func (f *fsHost) handleRead(w http.ResponseWriter, r *http.Request) {
 	}
 	if bin {
 		writePathError(w, r, errBinaryFile)
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		writePathError(w, r, err)
 		return
 	}
 	offset := 1
@@ -268,6 +287,7 @@ func (f *fsHost) handleRead(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, readResponse{
+		Etag:       fsEtag(info),
 		Content:    b.String(),
 		TotalLines: total,
 		Truncated:  truncated,
@@ -326,14 +346,19 @@ type writeRequest struct {
 	// Data is the file's bytes (base64 in JSON), for a file that is not text. Send content
 	// or data, not both.
 	Data []byte `json:"data"`
+	// IfMatch is the etag the caller last saw. When it no longer names the file on disk (changed,
+	// replaced or gone) the write is refused with file_conflict. Absent writes unconditionally.
+	IfMatch string `json:"if_match"`
 }
 
 type writeResponse struct {
-	Bytes int `json:"bytes"`
+	Bytes int    `json:"bytes"`
+	Etag  string `json:"etag"`
 }
 
 // handleWrite is POST /fs/write: creates or replaces a file from content (text) or data
-// (bytes), creating missing parents. Write-protected paths are forbidden.
+// (bytes), creating missing parents. Write-protected paths are forbidden. The replacement is
+// atomic (see writeFileAtomic) and, with if_match, conditional on the file being unchanged.
 func (f *fsHost) handleWrite(w http.ResponseWriter, r *http.Request) {
 	var req writeRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -353,21 +378,34 @@ func (f *fsHost) handleWrite(w http.ResponseWriter, r *http.Request) {
 		writePathError(w, r, err)
 		return
 	}
+	by, ok := fsCaller(w, r)
+	if !ok {
+		return
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		writePathError(w, r, err)
 		return
 	}
-	if err := os.WriteFile(path, body, 0o644); err != nil {
+	etag, err := f.replaceFile(path, req.IfMatch, func([]byte) ([]byte, error) { return body, nil })
+	if err != nil {
 		writePathError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, writeResponse{Bytes: len(body)})
+	f.changed(path, by)
+	writeJSON(w, http.StatusOK, writeResponse{Bytes: len(body), Etag: etag})
 }
 
 type editRequest struct {
 	Path      string `json:"path"`
 	OldString string `json:"old_string"`
 	NewString string `json:"new_string"`
+	// IfMatch is as in writeRequest.
+	IfMatch string `json:"if_match"`
+}
+
+type editResponse struct {
+	Replaced bool   `json:"replaced"`
+	Etag     string `json:"etag"`
 }
 
 // handleEdit is POST /fs/edit: replaces old_string with new_string in a file. old_string
@@ -387,22 +425,28 @@ func (f *fsHost) handleEdit(w http.ResponseWriter, r *http.Request) {
 		writePathError(w, r, err)
 		return
 	}
-	body, err := os.ReadFile(path)
+	by, ok := fsCaller(w, r)
+	if !ok {
+		return
+	}
+	var matches int
+	etag, err := f.replaceFile(path, req.IfMatch, func(body []byte) ([]byte, error) {
+		matches = strings.Count(string(body), req.OldString)
+		if matches != 1 {
+			return nil, errEditMatches
+		}
+		return []byte(strings.Replace(string(body), req.OldString, req.NewString, 1)), nil
+	})
+	if errors.Is(err, errEditMatches) {
+		writeError(w, r, http.StatusConflict, CodeConflict, fmt.Sprintf("expected exactly 1 match, got %d", matches))
+		return
+	}
 	if err != nil {
 		writePathError(w, r, err)
 		return
 	}
-	count := strings.Count(string(body), req.OldString)
-	if count != 1 {
-		writeError(w, r, http.StatusConflict, CodeConflict, fmt.Sprintf("expected exactly 1 match, got %d", count))
-		return
-	}
-	updated := strings.Replace(string(body), req.OldString, req.NewString, 1)
-	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
-		writePathError(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"replaced": true})
+	f.changed(path, by)
+	writeJSON(w, http.StatusOK, editResponse{Replaced: true, Etag: etag})
 }
 
 type globRequest struct {
@@ -620,6 +664,127 @@ func (f *fsHost) handleGrep(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, grepResponse{Matches: matches, Truncated: truncated})
+}
+
+// headerBy names who a write is for: "user" or "helper:<task_id>". Absent is recorded as
+// "unknown", which is what an agent or script that does not say sends.
+const headerBy = "X-Dadi-By"
+
+var byPattern = regexp.MustCompile(`^(user|helper:[A-Za-z0-9._-]{1,128})$`)
+
+// fsCaller returns the attribution of a mutating request, or answers 400 and reports false.
+func fsCaller(w http.ResponseWriter, r *http.Request) (string, bool) {
+	by := r.Header.Get(headerBy)
+	if by == "" {
+		return "unknown", true
+	}
+	if !byPattern.MatchString(by) {
+		writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, headerBy+" must be user or helper:<task_id>")
+		return "", false
+	}
+	return by, true
+}
+
+// changed publishes an fs_changed event for path, which a mutation has just written, created,
+// moved or removed. Only paths in the dadi home are announced. A path that is gone has mtime 0.
+func (f *fsHost) changed(path, by string) {
+	if f.bus == nil || !pathUnderPrefix(path, f.host.homeDir) {
+		return
+	}
+	var mtime int64
+	if info, err := os.Lstat(path); err == nil {
+		mtime = info.ModTime().UnixNano()
+	}
+	f.bus.publishFS(path, mtime, by)
+}
+
+// errEditMatches is an edit whose old_string did not occur exactly once.
+var errEditMatches = errors.New("edit does not match once")
+
+// fsEtag is a file's validator: its modification time in nanoseconds and its size, so a change
+// that keeps the timestamp but not the length is still seen. Clients treat it as opaque.
+func fsEtag(info fs.FileInfo) string {
+	return fmt.Sprintf("%d-%d", info.ModTime().UnixNano(), info.Size())
+}
+
+// replaceFile reads path (when it exists), checks ifMatch against it, applies edit to its bytes
+// and replaces the file atomically with the result, under one lock so the check and the rename
+// are a single step. It returns the new etag.
+func (f *fsHost) replaceFile(path, ifMatch string, edit func(old []byte) ([]byte, error)) (string, error) {
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	info, err := os.Stat(path)
+	var old []byte
+	switch {
+	case err == nil:
+		if ifMatch != "" && fsEtag(info) != ifMatch {
+			return "", fmt.Errorf("%w: it is now %s, not %s", errFileConflict, fsEtag(info), ifMatch)
+		}
+		if old, err = os.ReadFile(path); err != nil {
+			return "", err
+		}
+	case errors.Is(err, fs.ErrNotExist):
+		if ifMatch != "" {
+			return "", fmt.Errorf("%w: it no longer exists", errFileConflict)
+		}
+		info = nil
+	default:
+		return "", err
+	}
+	body, err := edit(old)
+	if err != nil {
+		return "", err
+	}
+	if err := writeFileAtomic(path, body, info); err != nil {
+		return "", err
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	return fsEtag(after), nil
+}
+
+// writeFileAtomic replaces path with body through a temporary file in the same folder: written,
+// synced and renamed over the target, so a crash or failure leaves the old content (or no file)
+// and never a half-written one. The mode and owner of the file it replaces (prior, nil for a new
+// file, which gets 0644) carry over; an owner that cannot be kept is logged.
+func writeFileAtomic(path string, body []byte, prior fs.FileInfo) error {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".dadi-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	mode := fs.FileMode(0o644)
+	if prior != nil {
+		mode = prior.Mode().Perm()
+	}
+	if _, err := tmp.Write(body); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return err
+	}
+	if prior != nil {
+		if st, ok := prior.Sys().(*syscall.Stat_t); ok {
+			if err := tmp.Chown(int(st.Uid), int(st.Gid)); err != nil {
+				slog.Warn("write keeps a different owner than the file it replaced", "code", CodeInternal, "path", path, "err", err)
+			}
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 // register mounts the /fs routes on mux, each run with dadi's filesystem identity.

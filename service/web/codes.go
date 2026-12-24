@@ -33,6 +33,13 @@ const (
 	CodeTabNotLocal = "tab_not_local"
 	// CodeTabIDConflict is 409: a tab id the caller made is already the id of a tab in another workspace.
 	CodeTabIDConflict = "tab_id_conflict"
+	// CodeTabNotWeb is 409: the route needs a web tab (page, stream, input, navigate, snapshot,
+	// freeze, wake, prompts, rtc) and the tab is a file, terminal or session tab.
+	CodeTabNotWeb = "tab_not_web"
+	// CodeFolderIDConflict is 409: a folder id the caller made is already the id of a folder in another workspace.
+	CodeFolderIDConflict = "folder_id_conflict"
+	// CodeFolderNotEmpty is 409: the folder still holds tabs; move or close them first.
+	CodeFolderNotEmpty = "folder_not_empty"
 	// CodeSyncNotFound is 404: the workspace has no sync blob.
 	CodeSyncNotFound = "sync_not_found"
 	// CodeSyncConflict is 412: the blob moved on (or exists, or does not); ETag holds the current

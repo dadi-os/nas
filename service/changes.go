@@ -52,6 +52,29 @@ func (b *changeBus) publishReport(report helpers.Report) {
 	b.publish()
 }
 
+// FSChangedEvent is the event for one changed path in the dadi home: a file written, edited,
+// uploaded, moved (once for each end), trashed or a folder made. Mtime is the path's modification
+// time in nanoseconds, 0 when the path is gone; By is user, helper:<task_id> or unknown. Events
+// are not replayed and may be dropped for a slow subscriber: a client refetches what it has open
+// (compare etags) when it reconnects.
+type FSChangedEvent struct {
+	Type  string    `json:"type"`
+	Path  string    `json:"path"`
+	Mtime int64     `json:"mtime"`
+	By    string    `json:"by"`
+	At    time.Time `json:"at"`
+}
+
+// publishFS sends an fs_changed event to every subscriber without blocking.
+func (b *changeBus) publishFS(path string, mtime int64, by string) {
+	raw, err := json.Marshal(FSChangedEvent{Type: "fs_changed", Path: path, Mtime: mtime, By: by, At: time.Now().UTC()})
+	if err != nil {
+		slog.Error("encode fs_changed failed", "code", CodeInternal, "err", err)
+		return
+	}
+	b.fanout(raw, "fs_changed", "path", path)
+}
+
 // fanout sends a raw event to every subscriber, dropping and logging it for one that is
 // too slow.
 func (b *changeBus) fanout(raw []byte, kind string, attrs ...any) {

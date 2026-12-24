@@ -18,6 +18,24 @@ const (
 	TabCrashed TabState = "crashed"
 )
 
+// Values of Tab.Kind. A web tab is a page (the browser model, with Where); the other kinds belong
+// to the workspace shell. file is a pointer to a box file, terminal a pointer to a Nas terminal and
+// session a pointer to a helper task. They are box-owned by construction, hold no live state and
+// never use WhereLocal.
+const (
+	KindWeb      = "web"
+	KindFile     = "file"
+	KindTerminal = "terminal"
+	KindSession  = "session"
+)
+
+// Values of FileViewState.Mode.
+const (
+	ModeView = "view"
+	ModeEdit = "edit"
+	ModeDiff = "diff"
+)
+
 // Values of Tab.Where. A box tab's page runs in a Chromium on the box. A local tab is a pointer:
 // the box stores its address, title, icon, scroll and a short history, and the page runs on one of
 // Ankur's devices; Nas has no idea which device, or whether any has it open.
@@ -94,11 +112,41 @@ type Driving struct {
 	Instruction string    `json:"instruction"`
 }
 
+// Cursor is a 1-based line and column in a file.
+type Cursor struct {
+	Line int `json:"line"`
+	Col  int `json:"col"`
+}
+
+// FileViewState is where a file tab was left: what a client restores when it opens the tab again.
+// Scroll is in the client's own units, Mode is one of ModeView, ModeEdit and ModeDiff.
+type FileViewState struct {
+	Scroll *Scroll `json:"scroll,omitempty"`
+	Cursor *Cursor `json:"cursor,omitempty"`
+	Mode   string  `json:"mode,omitempty"`
+}
+
+// Folder groups the tabs of one workspace. Folders are flat: one level, no nesting. Path, when set,
+// binds the folder to a box location (box://... or an absolute path) that clients derive a file
+// tree and default working directories from.
+type Folder struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspace_id"`
+	Name        string `json:"name"`
+	// Order is the zero-based position among the folders of the workspace.
+	Order int    `json:"order"`
+	Path  string `json:"path,omitempty"`
+}
+
 // Tab is a page in a workspace. Pinned tabs sort above unpinned ones and never expire.
 type Tab struct {
 	ID          string `json:"id"`
 	WorkspaceID string `json:"workspace_id"`
-	// Order is the zero-based position among the tabs of the same workspace and pinned flag.
+	// Kind is one of the Kind values; stored tabs always carry it, an absent kind reads as web.
+	Kind string `json:"kind,omitempty"`
+	// FolderID is the folder the tab sits in; absent at the workspace root.
+	FolderID string `json:"folder_id,omitempty"`
+	// Order is the zero-based position among the tabs of the same workspace, folder and pinned flag.
 	Order  int  `json:"order"`
 	Pinned bool `json:"pinned"`
 	// PinnedURL is the bookmark address of a pinned tab, meaningful only while Pinned: where the
@@ -149,15 +197,24 @@ type Tab struct {
 	Scroll       *Scroll        `json:"scroll,omitempty"`
 	History      []HistoryEntry `json:"history,omitempty"`
 	HistoryIndex *int           `json:"history_index,omitempty"`
+	// Path and ViewState belong to a file tab, TerminalID to a terminal tab, TaskKind and TaskID
+	// to a session tab. Such a tab has an empty URL and no page state.
+	Path       string         `json:"path,omitempty"`
+	ViewState  *FileViewState `json:"view_state,omitempty"`
+	TerminalID string         `json:"terminal_id,omitempty"`
+	TaskKind   string         `json:"task_kind,omitempty"`
+	TaskID     string         `json:"task_id,omitempty"`
 }
 
 // Tree is GET /web/tree. User workspaces come first by Order, then agent workspaces by Order;
-// tabs are sorted by workspace, pinned first, then Order.
+// folders are sorted by workspace then Order; tabs are sorted by workspace, folder (the root
+// first, then folders by Order), pinned first, then Order.
 type Tree struct {
 	// Rev increases by one on every committed structural change and never decreases, also
 	// across restarts.
 	Rev        int64       `json:"rev"`
 	Workspaces []Workspace `json:"workspaces"`
+	Folders    []Folder    `json:"folders"`
 	Tabs       []Tab       `json:"tabs"`
 }
 
@@ -231,11 +288,16 @@ type PromptAnswer struct {
 //
 // Where is WhereBox when absent. A local tab is only a record: nothing opens on the box. Title,
 // Scroll, History and HistoryIndex may seed it (an import does); they are invalid on a box tab.
+//
+// Kind is KindWeb when absent. A file, terminal or session tab is box-owned: Where must be absent
+// or box, URL is empty, and its kind's fields are required (Path for a file; TerminalID for a
+// terminal; TaskKind and TaskID, and a FolderID, for a session). FolderID puts the tab in a folder
+// of the same workspace. Creating a terminal or session tab here only records it.
 type TabCreate struct {
 	// ID is an id the caller made for the tab: "t-" and 8 lowercase hex digits. The same id again for the same workspace returns the tab
 	// that exists (200), so a retried create makes one tab; in another workspace it is 409 tab_id_conflict. Left out, the box mints one.
 	ID           string         `json:"id,omitempty"`
-	URL          string         `json:"url"`
+	URL          string         `json:"url,omitempty"`
 	Pinned       bool           `json:"pinned,omitempty"`
 	After        *string        `json:"after,omitempty"`
 	Where        string         `json:"where,omitempty"`
@@ -243,6 +305,32 @@ type TabCreate struct {
 	Scroll       *Scroll        `json:"scroll,omitempty"`
 	History      []HistoryEntry `json:"history,omitempty"`
 	HistoryIndex *int           `json:"history_index,omitempty"`
+	Kind         string         `json:"kind,omitempty"`
+	FolderID     string         `json:"folder_id,omitempty"`
+	Path         string         `json:"path,omitempty"`
+	ViewState    *FileViewState `json:"view_state,omitempty"`
+	TerminalID   string         `json:"terminal_id,omitempty"`
+	TaskKind     string         `json:"task_kind,omitempty"`
+	TaskID       string         `json:"task_id,omitempty"`
+}
+
+// FolderCreate is the body of POST /web/workspaces/{id}/folders. ID is an id the caller made ("f-"
+// and 8 lowercase hex digits); the same id again for the same workspace returns the folder that
+// exists (200), in another workspace it is 409 folder_id_conflict. After is the id of the folder to
+// follow: "" puts it first and absent puts it last.
+type FolderCreate struct {
+	ID    string  `json:"id,omitempty"`
+	Name  string  `json:"name"`
+	Path  string  `json:"path,omitempty"`
+	After *string `json:"after,omitempty"`
+}
+
+// FolderPatch is the body of PATCH /web/folders/{id}; absent fields are unchanged. Order is the new
+// zero-based position among the workspace's folders; an empty Path unbinds the folder.
+type FolderPatch struct {
+	Name  *string `json:"name,omitempty"`
+	Order *int    `json:"order,omitempty"`
+	Path  *string `json:"path,omitempty"`
 }
 
 // LocalPatch is the body of PATCH /web/tabs/{id}/local: what a device reports about the page it
@@ -281,6 +369,11 @@ type TabPatch struct {
 	After       *string `json:"after,omitempty"`
 	WorkspaceID *string `json:"workspace_id,omitempty"`
 	PinnedURL   *string `json:"pinned_url,omitempty"`
+	// FolderID moves the tab into a folder of its workspace (of the destination workspace when
+	// WorkspaceID is also given); "" moves it to the workspace root, which a session tab refuses.
+	// After then positions it among the destination's tabs. A file, terminal or session tab never
+	// changes workspace.
+	FolderID *string `json:"folder_id,omitempty"`
 }
 
 // TabPatched is the response of PATCH /web/tabs/{id}. Reopened is true when the tab moved to

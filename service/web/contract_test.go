@@ -89,6 +89,10 @@ func TestFixturesRoundTrip(t *testing.T) {
 		{"workspace_create_local.json", &WorkspaceCreate{}},
 		{"sync_version.json", &SyncVersion{}},
 		{"event_workspace_sync_changed.json", &WorkspaceSyncChangedEvent{}},
+		{"folder_create.json", &FolderCreate{}},
+		{"folder_patch.json", &FolderPatch{}},
+		{"tab_create_file.json", &TabCreate{}},
+		{"tab_patch_folder.json", &TabPatch{}},
 	}
 	for _, c := range cases {
 		t.Run(c.file, func(t *testing.T) { assertRoundTrip(t, c.file, c.into) })
@@ -217,7 +221,7 @@ func TestErrorFixtures(t *testing.T) {
 	strictDecode(t, fixture(t, "errors.json"), &all)
 	for _, code := range []string{CodeInvalidRequest, CodeNotFound, CodeConflict, CodeBusy, CodeInternal,
 		CodeFrozen, CodePromptClosed, CodeProfileUnavailable, CodeEncoderUnavailable, CodeRTCFailed, CodeStreamLimit, CodeFaviconNotFound, CodeSystemOwned,
-		CodeTabNotOnBox, CodeTabNotLocal, CodeTabIDConflict, CodeSyncNotFound, CodeSyncConflict, CodeSyncPrecondition, CodeSyncTooLarge, CodeSyncContentType, CodeFaviconTooLarge} {
+		CodeTabNotOnBox, CodeTabNotLocal, CodeTabIDConflict, CodeTabNotWeb, CodeFolderIDConflict, CodeFolderNotEmpty, CodeSyncNotFound, CodeSyncConflict, CodeSyncPrecondition, CodeSyncTooLarge, CodeSyncContentType, CodeFaviconTooLarge} {
 		e, ok := all[code]
 		if !ok {
 			t.Errorf("no error fixture for %s", code)

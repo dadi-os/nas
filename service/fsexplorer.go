@@ -30,6 +30,8 @@ type fsEntry struct {
 	Size      int64  `json:"size"`
 	Modified  string `json:"modified"`
 	MediaType string `json:"media_type"`
+	// Etag is a file's validator, to send back as if_match on /fs/write and /fs/edit. Files only.
+	Etag string `json:"etag,omitempty"`
 }
 
 type fsListResponse struct {
@@ -119,6 +121,7 @@ func newFSEntry(path string, info fs.FileInfo) fsEntry {
 		e.Kind = "folder"
 	default:
 		e.MediaType = mime.TypeByExtension(filepath.Ext(info.Name()))
+		e.Etag = fsEtag(info)
 	}
 	return e
 }
@@ -231,6 +234,10 @@ func (f *fsHost) handleRaw(w http.ResponseWriter, r *http.Request) {
 // and an existing name is never overwritten: the file lands as "name (2).ext", "name (3).ext".
 // A file over the host's upload limit is refused with payload_too_large and removed.
 func (f *fsHost) handleUpload(w http.ResponseWriter, r *http.Request) {
+	by, ok := fsCaller(w, r)
+	if !ok {
+		return
+	}
 	reader, err := r.MultipartReader()
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, "multipart body required")
@@ -304,6 +311,7 @@ func (f *fsHost) handleUpload(w http.ResponseWriter, r *http.Request) {
 		written, copyErr := io.Copy(out, io.LimitReader(part, f.uploadMax+1))
 		closeErr := out.Close()
 		if copyErr == nil && closeErr == nil && written <= f.uploadMax {
+			f.changed(final, by)
 			writeJSON(w, http.StatusOK, fsUploadResponse{Path: final, Name: filepath.Base(final), Size: written})
 			return
 		}
@@ -323,6 +331,10 @@ func (f *fsHost) handleUpload(w http.ResponseWriter, r *http.Request) {
 // handleMkdir is POST /fs/mkdir: creates a folder and any missing parents in the dadi home.
 // An existing folder is fine; a path that exists as a file is a conflict.
 func (f *fsHost) handleMkdir(w http.ResponseWriter, r *http.Request) {
+	by, ok := fsCaller(w, r)
+	if !ok {
+		return
+	}
 	var req fsPathRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, "invalid json body")
@@ -341,6 +353,7 @@ func (f *fsHost) handleMkdir(w http.ResponseWriter, r *http.Request) {
 		writePathError(w, r, err)
 		return
 	}
+	f.changed(path, by)
 	writeJSON(w, http.StatusOK, fsPathResponse{Path: path})
 }
 
@@ -348,6 +361,10 @@ func (f *fsHost) handleMkdir(w http.ResponseWriter, r *http.Request) {
 // overwrites (conflict when to exists), never moves the home, and never moves a folder into
 // itself. The parent of to must exist.
 func (f *fsHost) handleMove(w http.ResponseWriter, r *http.Request) {
+	by, ok := fsCaller(w, r)
+	if !ok {
+		return
+	}
 	var req fsMoveRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, "invalid json body")
@@ -387,12 +404,18 @@ func (f *fsHost) handleMove(w http.ResponseWriter, r *http.Request) {
 		writePathError(w, r, err)
 		return
 	}
+	f.changed(from, by)
+	f.changed(to, by)
 	writeJSON(w, http.StatusOK, fsPathResponse{Path: to})
 }
 
 // handleTrash is POST /fs/trash: moves a file or folder in the dadi home to
 // ~/.trash/<yyyy-mm-dd>/<name>, adding " (2)" style suffixes on a clash. Nothing is deleted.
 func (f *fsHost) handleTrash(w http.ResponseWriter, r *http.Request) {
+	by, ok := fsCaller(w, r)
+	if !ok {
+		return
+	}
 	var req fsPathRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, "invalid json body")
@@ -438,5 +461,7 @@ func (f *fsHost) handleTrash(w http.ResponseWriter, r *http.Request) {
 		writePathError(w, r, err)
 		return
 	}
+	f.changed(path, by)
+	f.changed(dest, by)
 	writeJSON(w, http.StatusOK, fsPathResponse{Path: dest})
 }

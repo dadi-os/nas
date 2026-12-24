@@ -286,7 +286,7 @@ func TestLocalFaviconUpload(t *testing.T) {
 
 func TestMigrationKeepsAnExistingTreeAndLocalTabsSurviveARestart(t *testing.T) {
 	dir := t.TempDir()
-	old := `{"schema":3,"rev":7,"workspaces":[{"id":"w-00000001","name":"Home","order":0,"created_at":"2026-12-16T12:00:00Z"}],` +
+	old := `{"schema":4,"rev":7,"workspaces":[{"id":"w-00000001","name":"Home","order":0,"created_at":"2026-12-16T12:00:00Z"}],` +
 		`"tabs":[{"id":"t-00000001","workspace_id":"w-00000001","order":0,"pinned":false,"where":"box","state":"live","loading":true,"url":"https://a.example/","title":"A","snapshot_version":0,"can_back":false,"can_forward":false,"created_by":"user","created_at":"2026-12-16T12:00:00Z","last_used_at":"2026-12-16T12:00:00Z"}]}`
 	if err := os.WriteFile(filepath.Join(dir, "tree.json"), []byte(old), 0o600); err != nil {
 		t.Fatal(err)
@@ -313,8 +313,8 @@ func TestMigrationKeepsAnExistingTreeAndLocalTabsSurviveARestart(t *testing.T) {
 		t.Fatalf("%+v %v", got, err)
 	}
 	raw, _ := os.ReadFile(filepath.Join(dir, "tree.json"))
-	if !strings.Contains(string(raw), `"schema": 3`) {
-		t.Fatal("the schema version must stay 3")
+	if !strings.Contains(string(raw), `"schema": 4`) {
+		t.Fatal("the schema version must stay 4")
 	}
 }
 

@@ -530,7 +530,7 @@ func TestDamagedTreeFileIsRejected(t *testing.T) {
 		`"workspaces":[{"id":"w-00000001","name":"W","order":0,"created_at":"2026-12-16T12:00:00Z"}],"favorites":[],"tabs":[]}`
 	cases := map[string]string{
 		"not json":            `{"schema":2,"rev":`,
-		"wrong schema":        `{"schema":4,"rev":0,"workspaces":[],"tabs":[]}`,
+		"wrong schema":        `{"schema":5,"rev":0,"workspaces":[],"tabs":[]}`,
 		"unknown field":       `{"schema":2,"rev":0,"workspaces":[],"tabs":[],"extra":1}`,
 		"groups in schema 2":  `{"schema":2,"rev":0,"groups":[],"workspaces":[],"tabs":[]}`,
 		"dangling workspace":  `{"schema":2,"rev":0,"workspaces":[],"tabs":[{"id":"t-00000001","workspace_id":"w-00000009","state":"frozen","created_by":"user"}]}`,
@@ -668,7 +668,7 @@ func TestLegacyTreeWithGroupsIsFlattenedOnce(t *testing.T) {
 		t.Fatalf("the schema 1 file is kept untouched for a rollback: %v", err)
 	}
 	raw, _ := os.ReadFile(filepath.Join(dir, "tree.json"))
-	if !strings.Contains(string(raw), `"schema": 3`) || strings.Contains(string(raw), "group") {
+	if !strings.Contains(string(raw), `"schema": 4`) || strings.Contains(string(raw), "group") {
 		t.Fatalf("the file is rewritten as schema 3 right away: %s", raw)
 	}
 	adopted, already, missing, err := s.AdoptAgentOwners(map[string]string{"finance": "w-00000001", "ghost": "w-00000099"})
@@ -764,7 +764,7 @@ func TestASchema2TreeIsUpgradedKeepingItsBackup(t *testing.T) {
 	if kept, _ := os.ReadFile(filepath.Join(dir, legacyBackupName(agentTabSchemaVersion))); string(kept) != old {
 		t.Fatalf("the schema 2 file must be kept: %q", kept)
 	}
-	if raw, _ := os.ReadFile(filepath.Join(dir, "tree.json")); !strings.Contains(string(raw), `"schema": 3`) || strings.Contains(string(raw), "attached") {
+	if raw, _ := os.ReadFile(filepath.Join(dir, "tree.json")); !strings.Contains(string(raw), `"schema": 4`) || strings.Contains(string(raw), "attached") {
 		t.Fatalf("tree.json was not rewritten: %s", raw)
 	}
 }

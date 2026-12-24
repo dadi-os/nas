@@ -103,6 +103,27 @@ func Register(mux *http.ServeMux, m *Manager,
 			reply(w, r, status, tab, err)
 		}
 	})
+	mux.HandleFunc("POST /web/workspaces/{id}/folders", func(w http.ResponseWriter, r *http.Request) {
+		var req FolderCreate
+		if decode(w, r, &req) {
+			folder, made, err := s.CreateFolder(r.PathValue("id"), req)
+			status := http.StatusCreated
+			if !made {
+				status = http.StatusOK
+			}
+			reply(w, r, status, folder, err)
+		}
+	})
+	mux.HandleFunc("PATCH /web/folders/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var req FolderPatch
+		if decode(w, r, &req) {
+			folder, err := s.UpdateFolder(r.PathValue("id"), req)
+			reply(w, r, http.StatusOK, folder, err)
+		}
+	})
+	mux.HandleFunc("DELETE /web/folders/{id}", func(w http.ResponseWriter, r *http.Request) {
+		done(w, r, s.DeleteFolder(r.PathValue("id")))
+	})
 	mux.HandleFunc("GET /web/agent-workspaces", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, AgentWorkspaceList{AgentWorkspaces: s.AgentWorkspaces()})
 	})
