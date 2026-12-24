@@ -228,8 +228,9 @@ func TestRealStreamAndInput(t *testing.T) {
 	recMu.Lock()
 	h264 := append([]byte{}, recorded.Bytes()...)
 	recMu.Unlock()
-	if !bytes.HasPrefix(h264, []byte{0, 0, 0, 1, 0x09}) && !bytes.HasPrefix(h264, []byte{0, 0, 1, 0x09}) {
-		t.Fatalf("stream does not begin with an access unit delimiter: % x", h264[:min(16, len(h264))])
+	// Each picture ends with its delimiter, so a viewer sees it whole the moment it arrives: the stream starts with the first picture's parameter sets, and ends on a delimiter.
+	if !bytes.HasPrefix(h264, []byte{0, 0, 0, 1, 0x67}) && !bytes.HasPrefix(h264, []byte{0, 0, 1, 0x67}) {
+		t.Fatalf("stream does not begin with the first picture's parameter sets: % x", h264[:min(16, len(h264))])
 	}
 	dec := exec.Command("ffmpeg", "-nostdin", "-loglevel", "error", "-f", "h264", "-i", "-", "-vf", "scale=8:8", "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
 	dec.Stdin = bytes.NewReader(h264)
