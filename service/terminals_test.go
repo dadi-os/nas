@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -798,4 +799,87 @@ func TestInterruptKillsTheProcessGroupOfACommandThatIgnoresCtrlC(t *testing.T) {
 	if busy, _ := th.isPaneBusy(id); busy {
 		t.Fatal("the command survived the kill")
 	}
+}
+
+func TestShellHistorySurvivesAKilledShellAndIsPerTab(t *testing.T) {
+	bash := modernBash(t)
+	t.Setenv("SHELL", bash)
+	th, _ := testTerminalEnv(t)
+	dir := t.TempDir()
+	first, err := th.create("", dir, "t-aaaaaaaa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := th.tmuxCmd("send-keys", "-t", first.ID, "-l", "echo kept-marker").Run(); err != nil {
+		t.Fatal(err)
+	}
+	if err := th.tmuxCmd("send-keys", "-t", first.ID, "Enter").Run(); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(th.historyDir(), "t-aaaaaaaa")
+	pollUntil(t, func() bool {
+		b, _ := os.ReadFile(file)
+		return strings.Contains(string(b), "echo kept-marker")
+	})
+	if err := th.kill(first.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	second, err := th.create("", dir, "t-aaaaaaaa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := th.create("", dir, "t-bbbbbbbb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]bool{second.ID: true, other.ID: false} {
+		if err := th.tmuxCmd("send-keys", "-t", id, "-l", "history; echo end-$((6*7))").Run(); err != nil {
+			t.Fatal(err)
+		}
+		if err := th.tmuxCmd("send-keys", "-t", id, "Enter").Run(); err != nil {
+			t.Fatal(err)
+		}
+		pollUntil(t, func() bool {
+			out, _ := th.tmuxOutput("capture-pane", "-p", "-t", id)
+			return strings.Contains(out, "end-42")
+		})
+		out, _ := th.tmuxOutput("capture-pane", "-p", "-t", id)
+		if got := strings.Contains(out, "echo kept-marker"); got != want {
+			t.Fatalf("%s sees the tab's earlier command: %v, want %v\n%s", id, got, want, out)
+		}
+	}
+	if err := th.forgetHistory("t-aaaaaaaa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := th.forgetHistory("t-aaaaaaaa"); err != nil {
+		t.Fatalf("forgetting twice: %v", err)
+	}
+}
+
+func pollUntil(t *testing.T, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	t.Fatal("condition not reached in 10s")
+}
+
+// modernBash is a bash 4 or newer, the shell of the appliance; the bash 3.2 macOS ships does not
+// append history from PROMPT_COMMAND.
+func modernBash(t *testing.T) string {
+	t.Helper()
+	for _, c := range []string{"bash", "/opt/homebrew/bin/bash", "/usr/local/bin/bash"} {
+		path, err := exec.LookPath(c)
+		if err != nil {
+			continue
+		}
+		out, err := exec.Command(path, "-c", "echo ${BASH_VERSINFO[0]}").Output()
+		if v, convErr := strconv.Atoi(strings.TrimSpace(string(out))); err == nil && convErr == nil && v >= 4 {
+			return path
+		}
+	}
+	t.Skip("needs bash 4 or newer")
+	return ""
 }

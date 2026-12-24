@@ -69,16 +69,18 @@ func (c *fakeConn) typed() string {
 }
 
 type fakeTerminals struct {
-	mu       sync.Mutex
-	home     string
-	next     int
-	sessions map[string]TerminalState
-	cwds     []string
-	killed   []string
-	changed  []string
-	helpers  map[string]string
-	conns    map[string]*fakeConn
-	attaches int
+	mu        sync.Mutex
+	home      string
+	next      int
+	sessions  map[string]TerminalState
+	cwds      []string
+	killed    []string
+	changed   []string
+	histories []string
+	forgotten []string
+	helpers   map[string]string
+	conns     map[string]*fakeConn
+	attaches  int
 }
 
 func newFakeTerminals(home string) *fakeTerminals {
@@ -86,9 +88,10 @@ func newFakeTerminals(home string) *fakeTerminals {
 }
 
 func (f *fakeTerminals) Home() string { return f.home }
-func (f *fakeTerminals) Create(cwd string) (string, string, error) {
+func (f *fakeTerminals) Create(cwd, history string) (string, string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.histories = append(f.histories, history)
 	if cwd != "" && !isDir(cwd) {
 		return "", "", Error{400, CodeInvalidRequest, "cwd must be an existing directory"}
 	}
@@ -110,6 +113,12 @@ func (f *fakeTerminals) Kill(id string) error {
 	if c := f.conns[id]; c != nil {
 		_ = c.Close()
 	}
+	return nil
+}
+func (f *fakeTerminals) Forget(history string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.forgotten = append(f.forgotten, history)
 	return nil
 }
 func (f *fakeTerminals) List() (map[string]TerminalState, error) {

@@ -26,11 +26,14 @@ type TerminalState struct {
 type Terminals interface {
 	// Home is the working directory a session gets when none is asked for.
 	Home() string
-	// Create starts a session in cwd (Home when empty) and returns its id and directory. A cwd that
+	// Create starts a session in cwd (Home when empty) and returns its id and directory. Its shell
+	// keeps its command history in the file of tab history, which outlives the session. A cwd that
 	// is not an existing absolute directory is an Error.
-	Create(cwd string) (id, dir string, err error)
+	Create(cwd, history string) (id, dir string, err error)
 	// Kill ends the session with every process under it; a session already gone is not an error.
 	Kill(id string) error
+	// Forget deletes the command history of tab history; one never written is not an error.
+	Forget(history string) error
 	// List returns every t<n> session.
 	List() (map[string]TerminalState, error)
 	// Attach opens an interactive connection to session id at cols by rows, or ErrTerminalGone.
@@ -142,7 +145,10 @@ func (m *Manager) createTerminal(workspace string, req TabCreate, createdBy stri
 	if err != nil {
 		return Tab{}, false, err
 	}
-	id, dir, err := sh.terminals.Create(cwd)
+	if req.ID == "" {
+		req.ID = m.store.NewTabID()
+	}
+	id, dir, err := sh.terminals.Create(cwd, req.ID)
 	if err != nil {
 		return Tab{}, false, err
 	}
@@ -347,7 +353,7 @@ func (m *Manager) restartTerminal(d Tab) error {
 	if cwd == "" && d.Terminal != nil {
 		cwd = d.Terminal.Cwd
 	}
-	id, _, err := sh.terminals.Create(fileDir(cwd))
+	id, _, err := sh.terminals.Create(fileDir(cwd), d.ID)
 	if err != nil {
 		return err
 	}
@@ -370,6 +376,9 @@ func (m *Manager) closeShellTab(d Tab) error {
 	}
 	if err := sh.terminals.Kill(d.TerminalID); err != nil {
 		return internal("kill terminal %s: %v", d.TerminalID, err)
+	}
+	if err := sh.terminals.Forget(d.ID); err != nil {
+		return internal("forget history of tab %s: %v", d.ID, err)
 	}
 	return nil
 }

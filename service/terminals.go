@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -27,6 +28,7 @@ const (
 	defaultMaxBytes  = 32768
 	defaultCaptureN  = 200
 	historyLimit     = 50000
+	historyEntries   = 10000
 	execPollInterval = 200 * time.Millisecond
 )
 
@@ -185,7 +187,7 @@ func (t *terminalHost) handleCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	created, err := t.create(req.ID, req.Cwd)
+	created, err := t.create(req.ID, req.Cwd, "")
 	if err != nil {
 		writeAPIError(w, r, err)
 		return
@@ -193,9 +195,42 @@ func (t *terminalHost) handleCreate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, created)
 }
 
+// historyDir holds one command history file per terminal tab, named by the tab's id.
+func (t *terminalHost) historyDir() string {
+	return filepath.Join(t.host.stateDir, "web", "terminal-history")
+}
+
+// historyEnv returns the tmux -e arguments that make the shell keep its command history in the
+// file of tab history, writing each command as it runs so a killed shell loses nothing. The
+// shell's own startup files still run after it.
+func (t *terminalHost) historyEnv(history string) ([]string, error) {
+	dir := t.historyDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("mkdir %s: %w", dir, err)
+	}
+	if err := t.host.chownDadi(dir); err != nil {
+		return nil, fmt.Errorf("chown %s: %w", dir, err)
+	}
+	return []string{
+		"-e", "HISTFILE=" + filepath.Join(dir, history),
+		"-e", "HISTSIZE=" + strconv.Itoa(historyEntries),
+		"-e", "HISTFILESIZE=" + strconv.Itoa(historyEntries),
+		"-e", "PROMPT_COMMAND=history -a",
+	}, nil
+}
+
+// forgetHistory deletes the command history of tab history; one that was never written is fine.
+func (t *terminalHost) forgetHistory(history string) error {
+	if err := os.Remove(filepath.Join(t.historyDir(), history)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 // create starts a tmux session in cwd (the dadi home when empty) under id, or the lowest
-// free t<n> when id is empty. Bad input and a running id are apiErrors.
-func (t *terminalHost) create(id, cwd string) (createTerminalResponse, error) {
+// free t<n> when id is empty. A non-empty history is the id of the terminal tab whose command
+// history the shell keeps. Bad input and a running id are apiErrors.
+func (t *terminalHost) create(id, cwd, history string) (createTerminalResponse, error) {
 	t.createMu.Lock()
 	defer t.createMu.Unlock()
 
@@ -225,7 +260,15 @@ func (t *terminalHost) create(id, cwd string) (createTerminalResponse, error) {
 			return createTerminalResponse{}, err
 		}
 	}
-	if _, err := t.tmuxOutput("new-session", "-d", "-s", id, "-c", cwd); err != nil {
+	args := []string{"new-session", "-d", "-s", id, "-c", cwd}
+	if history != "" {
+		env, err := t.historyEnv(history)
+		if err != nil {
+			return createTerminalResponse{}, err
+		}
+		args = append(args, env...)
+	}
+	if _, err := t.tmuxOutput(args...); err != nil {
 		return createTerminalResponse{}, err
 	}
 	if _, err := t.tmuxOutput("set-option", "-t", id, "history-limit", strconv.Itoa(historyLimit)); err != nil {

@@ -212,3 +212,50 @@ func TestOpenedRestartsTheClockOfEveryPointerKind(t *testing.T) {
 		t.Fatalf("a box web tab is not opened by a device: %d", rec.Code)
 	}
 }
+
+func TestATerminalTabKeepsOneHistoryAcrossShellsUntilTheTabIsDeletedOrExpires(t *testing.T) {
+	s := newShellAPI(t)
+	ws := s.h.workspace(t, "w")
+	a := s.createTerminal(ws.ID, `{"kind":"terminal","cwd":"`+s.home+`"}`)
+	b := s.createTerminal(ws.ID, `{"kind":"terminal","pinned":true,"cwd":"`+s.home+`"}`)
+	if got := s.terms.histories; len(got) != 2 || got[0] != a.ID || got[1] != b.ID || a.ID == b.ID {
+		t.Fatalf("each shell keeps the history of its own tab: %v", got)
+	}
+	s.terms.mu.Lock()
+	delete(s.terms.sessions, b.TerminalID)
+	s.terms.mu.Unlock()
+	s.h.ReconcileShell()
+	if rec := s.call("POST", "/web/tabs/"+b.ID+"/opened", "", nil); rec.Code != 200 {
+		t.Fatalf("opened %d %s", rec.Code, rec.Body)
+	}
+	if got := s.terms.histories; len(got) != 3 || got[2] != b.ID || len(s.terms.forgotten) != 0 {
+		t.Fatalf("a restarted shell resumes its tab's history: %v forgot %v", got, s.terms.forgotten)
+	}
+	if rec := s.call("DELETE", "/web/tabs/"+b.ID, "", nil); rec.Code != 204 {
+		t.Fatalf("delete %d %s", rec.Code, rec.Body)
+	}
+	if got := s.terms.forgotten; len(got) != 1 || got[0] != b.ID {
+		t.Fatalf("deleting the tab resets its history: %v", got)
+	}
+	s.h.clock.advance(37 * time.Hour)
+	if err := s.h.Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.terms.forgotten; len(got) != 2 || got[1] != a.ID {
+		t.Fatalf("an expired terminal's history goes with it: %v", got)
+	}
+}
+
+func TestDeletingAWorkspaceEndsItsTerminalsAndTheirHistory(t *testing.T) {
+	s := newShellAPI(t)
+	ws := s.h.workspace(t, "w")
+	keep := s.h.workspace(t, "keep")
+	a := s.createTerminal(ws.ID, `{"kind":"terminal","cwd":"`+s.home+`"}`)
+	b := s.createTerminal(keep.ID, `{"kind":"terminal","cwd":"`+s.home+`"}`)
+	if rec := s.call("DELETE", "/web/workspaces/"+ws.ID, "", nil); rec.Code != 200 {
+		t.Fatalf("delete %d %s", rec.Code, rec.Body)
+	}
+	if len(s.terms.killed) != 1 || s.terms.killed[0] != a.TerminalID || len(s.terms.forgotten) != 1 || s.terms.forgotten[0] != a.ID {
+		t.Fatalf("killed %v forgot %v; %s lives on", s.terms.killed, s.terms.forgotten, b.ID)
+	}
+}

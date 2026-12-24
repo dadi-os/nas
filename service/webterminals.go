@@ -24,14 +24,16 @@ type shellTerminals struct {
 
 func (s shellTerminals) Home() string { return s.t.host.defaultCwd() }
 
-func (s shellTerminals) Create(cwd string) (string, string, error) {
-	created, err := s.t.create("", cwd)
+func (s shellTerminals) Create(cwd, history string) (string, string, error) {
+	created, err := s.t.create("", cwd, history)
 	var api apiError
 	if errors.As(err, &api) {
 		return "", "", web.Error{Status: api.status, Code: api.code, Message: api.message}
 	}
 	return created.ID, created.Cwd, err
 }
+
+func (s shellTerminals) Forget(history string) error { return s.t.forgetHistory(history) }
 
 func (s shellTerminals) Kill(id string) error { return s.t.kill(id, true) }
 

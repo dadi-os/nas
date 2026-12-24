@@ -55,7 +55,7 @@ func TestTmuxConnStreamsInputOutputResizeAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := shellTerminals{t: th, runner: runner}
-	id, _, err := st.Create("")
+	id, _, err := st.Create("", "")
 	if err != nil {
 		t.Fatal(err)
 	}

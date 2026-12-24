@@ -416,6 +416,11 @@ func (m *Manager) removeWorkspace(ws string, tabs []string) error {
 		return err
 	}
 	for _, id := range tabs {
+		if d, err := m.store.Tab(id); err == nil && d.Kind == KindTerminal && d.CreatedBy == "user" {
+			if err := m.closeShellTab(d.Tab); err != nil {
+				return err
+			}
+		}
 		m.snaps.remove(id)
 		m.dropPrompts(id, "")
 	}

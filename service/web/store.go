@@ -235,6 +235,13 @@ func newID(prefix string, taken func(string) bool) string {
 	}
 }
 
+// NewTabID returns an id no tab has.
+func (s *Store) NewTabID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return newID("t", s.tree.hasID)
+}
+
 func (t *Tree) hasID(id string) bool {
 	for _, w := range t.Workspaces {
 		if w.ID == id {
