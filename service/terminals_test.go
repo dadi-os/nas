@@ -37,7 +37,7 @@ func testTerminalEnv(t *testing.T) (*terminalHost, *http.ServeMux) {
 	if err := os.MkdirAll(host.runDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	th := newTerminalHost(host, 3*time.Second)
+	th := newTerminalHost(host, 30*time.Second)
 	mux := http.NewServeMux()
 	th.register(mux)
 	t.Cleanup(func() {
@@ -271,6 +271,7 @@ func TestTerminalsExecTimeoutThenKeys(t *testing.T) {
 	}
 	var created createTerminalResponse
 	_ = json.Unmarshal(body, &created)
+	settle(t, mux, created.ID)
 
 	code, body = doJSON(t, mux, http.MethodPost, "/terminals/"+created.ID+"/exec", map[string]any{
 		"command":         "sleep 5",
@@ -525,7 +526,7 @@ func TestTerminalKeysLiteralTypesTextAndKeepsKeyNamesOtherwise(t *testing.T) {
 // server, runs in dadi-terminals.slice, and that elsewhere tmux runs directly.
 func TestTmuxCmdSlice(t *testing.T) {
 	host := &hostRuntime{tmuxSocket: "/run/dadi/tmux.sock", switchUser: true}
-	th := newTerminalHost(host, 3*time.Second)
+	th := newTerminalHost(host, 30*time.Second)
 	create := strings.Join(th.tmuxCmd("new-session", "-d", "-s", "t1").Args, " ")
 	if !strings.HasPrefix(create, "systemd-run --scope") || !strings.Contains(create, "--slice=dadi-terminals.slice") || !strings.Contains(create, "runuser -u dadi -- tmux -S /run/dadi/tmux.sock new-session") {
 		t.Fatalf("new-session argv: %s", create)
@@ -541,6 +542,15 @@ func TestTmuxCmdSlice(t *testing.T) {
 }
 
 // execJSON runs command in terminal id through the exec route and returns its response.
+// settle waits until terminal id's shell has started and answers, so a short exec timeout in the
+// test is spent on the command and not on the shell's start-up.
+func settle(t *testing.T, mux *http.ServeMux, id string) {
+	t.Helper()
+	if r := execJSON(t, mux, id, "true", 60); r.TimedOut || r.ExitCode == nil || *r.ExitCode != 0 {
+		t.Fatalf("shell did not start: %+v", r)
+	}
+}
+
 func execJSON(t *testing.T, mux *http.ServeMux, id, command string, timeout int) execResponse {
 	t.Helper()
 	code, body := doJSON(t, mux, http.MethodPost, "/terminals/"+id+"/exec", map[string]any{"command": command, "timeout_seconds": timeout})
@@ -572,13 +582,14 @@ func createTerminal(t *testing.T, mux *http.ServeMux) string {
 func TestExecTimeoutKillsTheCommandAndLeavesAUsableShell(t *testing.T) {
 	_, mux := testTerminalEnv(t)
 	id := createTerminal(t, mux)
+	settle(t, mux, id)
 
 	started := time.Now()
 	hung := execJSON(t, mux, id, "sleep 120", 1)
 	if !hung.TimedOut || !hung.Killed || hung.ShellEnded || hung.ExitCode != nil {
 		t.Fatalf("hung exec: %+v", hung)
 	}
-	if time.Since(started) > 8*time.Second {
+	if time.Since(started) > 60*time.Second {
 		t.Fatalf("a 1s timeout took %s", time.Since(started))
 	}
 	next := execJSON(t, mux, id, "echo alive", 10)

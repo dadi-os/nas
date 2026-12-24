@@ -404,7 +404,8 @@ func TestARunLeftByARestartIsReportedDidNotFinishAndStaysListed(t *testing.T) {
 	kit.hold = make(chan struct{})
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "act", map[string]any{})}}}
 	dir := t.TempDir()
-	first, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), nil, kit, func(Report) {})
+	firstReports := make(chan Report, 4)
+	first, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), nil, kit, func(rep Report) { firstReports <- rep })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -429,6 +430,7 @@ func TestARunLeftByARestartIsReportedDidNotFinishAndStaysListed(t *testing.T) {
 		t.Fatal("the record is removed once reported")
 	}
 	close(kit.hold)
+	waitReport(t, firstReports)
 }
 
 func TestAFinishedRunLeavesNoRecordAndNotReadLinesAreNeverCut(t *testing.T) {
