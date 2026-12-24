@@ -26,6 +26,7 @@ COPY *.go ./
 COPY helpers ./helpers
 COPY web ./web
 COPY cmd ./cmd
+COPY testdata ./testdata
 CMD ["go", "test", "-p", "1", "./..."]
 
 FROM debian:bookworm-slim AS production
