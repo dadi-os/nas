@@ -137,7 +137,8 @@ func (s *Store) UpdateLocal(id string, p LocalPatch) (Tab, error) {
 	return exposeTab(*tab), nil
 }
 
-// MarkOpened records that a device opened (lit) a local tab: its 36 hours start afresh.
+// MarkOpened records that a device opened (lit) a local tab, or a client opened a file or terminal
+// tab: its 36 hours start afresh.
 func (s *Store) MarkOpened(id string) (Tab, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -145,7 +146,7 @@ func (s *Store) MarkOpened(id string) (Tab, error) {
 	if tab == nil {
 		return Tab{}, missing("tab", id)
 	}
-	if tab.Where != WhereLocal {
+	if !pointer(*tab) {
 		return Tab{}, notLocal(id)
 	}
 	s.applyUpdate(tab, TabUpdate{Opened: true})
@@ -264,7 +265,7 @@ func (s *Store) guardLocalClock(now time.Time) bool {
 		if gap > s.sweepGap {
 			shifted := 0
 			for i := range s.tree.Tabs {
-				if tab := &s.tree.Tabs[i]; tab.Where == WhereLocal && tab.LastOpenedAt != nil {
+				if tab := &s.tree.Tabs[i]; pointer(*tab) && tab.LastOpenedAt != nil {
 					at := tab.LastOpenedAt.Add(gap)
 					if at.After(now) {
 						at = now.UTC()

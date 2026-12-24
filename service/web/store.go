@@ -468,10 +468,29 @@ func isWebTab(t Tab) bool { return t.Kind == "" || t.Kind == KindWeb }
 // frozen or pinned.
 func isAgentTab(t Tab) bool { return strings.HasPrefix(t.CreatedBy, "agent:") }
 
-// expiryBase is the instant a tab's lifetime counts from: a local pointer from when a device last
-// opened it, any other tab from its last use.
+// bookmark is the field that holds a pinned tab's home for its kind.
+func (t *Tab) bookmark() *string {
+	switch t.Kind {
+	case KindFile:
+		return &t.PinnedPath
+	case KindTerminal:
+		return &t.PinnedCwd
+	}
+	return &t.PinnedURL
+}
+
+// expires reports whether t has a lifetime: an unpinned tab, other than an agent's file or
+// terminal tab, which lives as long as its helper's shell.
+func expires(t Tab) bool { return !t.Pinned && (isWebTab(t) || !isAgentTab(t)) }
+
+// pointer reports whether t is a pointer whose clock a device or client restarts: a local tab, or a
+// file or terminal tab. The box's own tabs count from their last use.
+func pointer(t Tab) bool { return t.Where == WhereLocal || !isWebTab(t) }
+
+// expiryBase is the instant a tab's lifetime counts from: a pointer from when it was last
+// opened, any other tab from its last use.
 func expiryBase(t Tab) time.Time {
-	if t.Where == WhereLocal && t.LastOpenedAt != nil {
+	if pointer(t) && t.LastOpenedAt != nil {
 		return *t.LastOpenedAt
 	}
 	return t.LastUsedAt
@@ -487,7 +506,7 @@ func lifetimeOf(t Tab) time.Duration {
 // exposeTab fills the fields a client reads that are computed: expires_at and domain.
 func exposeTab(t Tab) Tab {
 	t.ExpiresAt = nil
-	if !t.Pinned && isWebTab(t) {
+	if expires(t) {
 		at := expiryBase(t).Add(lifetimeOf(t))
 		t.ExpiresAt = &at
 	}
@@ -1097,6 +1116,17 @@ func (s *Store) CreateTabOnce(workspace string, req TabCreate, createdBy string)
 				tab.State = TabLive
 			}
 			tab.Path, tab.ViewState, tab.TerminalID = req.Path, req.ViewState, req.TerminalID
+			tab.LastOpenedAt = &now
+			if req.Pinned {
+				home := req.Path
+				if kind == KindTerminal {
+					home = fileDir(req.Cwd)
+				}
+				if home == "" {
+					return invalid("a pinned terminal tab needs its shell's directory")
+				}
+				*tab.bookmark() = home
+			}
 		}
 		if req.FolderID != "" {
 			if f := t.folder(req.FolderID); f == nil || f.WorkspaceID != workspace {
@@ -1140,18 +1170,31 @@ func (s *Store) Tab(id string) (TabDetail, error) {
 // PatchTab pins, unpins, reorders or moves a tab. Moving to another workspace reopens the tab
 // there: a new id, signed out, frozen until opened.
 func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
-	if req.ViewState != nil {
-		return s.patchViewState(id, req)
+	if req.ViewState != nil || req.Path != nil {
+		return s.patchLive(id, req)
 	}
-	if req.Pinned == nil && req.After == nil && req.WorkspaceID == nil && req.PinnedURL == nil && req.FolderID == nil && req.Title == nil {
+	if req.Pinned == nil && req.After == nil && req.WorkspaceID == nil && req.PinnedURL == nil && req.PinnedPath == nil && req.PinnedCwd == nil && req.FolderID == nil && req.Title == nil {
 		return TabPatched{}, invalid("nothing to change")
+	}
+	var given *string
+	for _, g := range []*string{req.PinnedURL, req.PinnedPath, req.PinnedCwd} {
+		if g != nil && given != nil {
+			return TabPatched{}, invalid("only one of pinned_url, pinned_path and pinned_cwd may be given")
+		}
+		if g != nil {
+			given = g
+		}
 	}
 	if req.PinnedURL != nil {
 		clean, err := cleanPinnedURL(*req.PinnedURL)
 		if err != nil {
 			return TabPatched{}, err
 		}
-		req.PinnedURL = &clean
+		given = &clean
+	} else if given != nil {
+		if err := validateFilePath(*given); err != nil || *given == "" {
+			return TabPatched{}, invalid("the bookmark must be a file:// URL or an absolute path")
+		}
 	}
 	var title string
 	if req.Title != nil {
@@ -1177,18 +1220,33 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 		if req.Pinned != nil {
 			pinned = *req.Pinned
 		}
-		if req.PinnedURL != nil && !pinned {
+		if (req.PinnedURL != nil && tab.Kind != KindWeb && tab.Kind != "") || (req.PinnedPath != nil && tab.Kind != KindFile) || (req.PinnedCwd != nil && tab.Kind != KindTerminal) {
+			return invalid("the bookmark field does not belong to a %s tab", tab.Kind)
+		}
+		if given != nil && !pinned {
 			return Error{409, CodeTabNotPinned, "tab " + id + " is not pinned; pin it first"}
 		}
-		bookmark := tab.PinnedURL
+		bookmark := *tab.bookmark()
 		switch {
 		case !pinned:
 			bookmark = ""
 		case !tab.Pinned:
-			bookmark = tab.URL
+			switch tab.Kind {
+			case KindFile:
+				bookmark = tab.Path
+			case KindTerminal:
+				if tab.Terminal != nil {
+					bookmark = tab.Terminal.Cwd
+				}
+			default:
+				bookmark = tab.URL
+			}
 		}
-		if req.PinnedURL != nil {
-			bookmark = *req.PinnedURL
+		if given != nil {
+			bookmark = *given
+		}
+		if pinned && bookmark == "" && !isWebTab(*tab) {
+			return invalid("pinning a terminal tab whose directory is not known needs pinned_cwd")
 		}
 		movedLocal := false
 		destination := tab.WorkspaceID
@@ -1245,11 +1303,11 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 			moved = true
 			return nil
 		}
-		if pinned == tab.Pinned && bookmark == tab.PinnedURL && req.After == nil && !movedLocal && folder == tab.FolderID && (req.Title == nil || title == tab.Title) {
+		if pinned == tab.Pinned && bookmark == *tab.bookmark() && req.After == nil && !movedLocal && folder == tab.FolderID && (req.Title == nil || title == tab.Title) {
 			out = TabPatched{Tab: *tab}
 			return errNoChange
 		}
-		tab.PinnedURL = bookmark
+		*tab.bookmark() = bookmark
 		if req.Title != nil {
 			tab.Title = title
 		}
@@ -1295,14 +1353,29 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 
 var errNoChange = errors.New("no change")
 
-// patchViewState stores a file tab's view state like a local tab's page state: no new rev, a
-// tab_state event, the file written after the flush delay.
-func (s *Store) patchViewState(id string, req TabPatch) (TabPatched, error) {
-	if req.Pinned != nil || req.After != nil || req.WorkspaceID != nil || req.PinnedURL != nil || req.FolderID != nil || req.Title != nil {
-		return TabPatched{}, invalid("view_state is patched alone")
+// patchLive stores where a file tab is now, its path and view state, the moment a client reports
+// it: no new rev, a tab_state event carrying by (the reporting client), the file written after the
+// flush delay. A later write replaces an earlier one whole; the box keeps no sequence, a client
+// sends its writes in order. The path is checked for shape only: Nas stores no file content and a
+// path that no longer exists is the viewer's to show.
+func (s *Store) patchLive(id string, req TabPatch) (TabPatched, error) {
+	if req.Pinned != nil || req.After != nil || req.WorkspaceID != nil || req.PinnedURL != nil || req.PinnedPath != nil || req.PinnedCwd != nil || req.FolderID != nil || req.Title != nil {
+		return TabPatched{}, invalid("path and view_state are patched alone")
 	}
 	if err := validateViewState(req.ViewState); err != nil {
 		return TabPatched{}, err
+	}
+	if req.Path != nil {
+		if err := validateFilePath(*req.Path); err != nil || *req.Path == "" {
+			return TabPatched{}, invalid("path must be a file:// URL or an absolute path")
+		}
+	}
+	by := ""
+	if req.Device != nil {
+		if len(*req.Device) > 64 {
+			return TabPatched{}, invalid("device is longer than 64 bytes")
+		}
+		by = *req.Device
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1311,10 +1384,46 @@ func (s *Store) patchViewState(id string, req TabPatch) (TabPatched, error) {
 		return TabPatched{}, missing("tab", id)
 	}
 	if tab.Kind != KindFile {
-		return TabPatched{}, invalid("view_state is for file tabs")
+		return TabPatched{}, invalid("path and view_state are for file tabs")
 	}
-	s.applyUpdate(tab, TabUpdate{ViewState: req.ViewState})
+	s.applyUpdate(tab, TabUpdate{Path: req.Path, ViewState: req.ViewState, By: by})
 	return TabPatched{Tab: exposeTab(*tab)}, nil
+}
+
+// ResetToHome sends a pinned file tab back to its pinned_path with its view state cleared and
+// publishes a tab_state event naming device, like any change of where the tab is.
+func (s *Store) ResetToHome(id string, device *string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tab := s.tree.tab(id)
+	if tab == nil {
+		return missing("tab", id)
+	}
+	if tab.Kind != KindFile {
+		return invalid("only a file tab goes back to its pinned_path")
+	}
+	by := ""
+	if device != nil {
+		by = *device
+	}
+	home := tab.PinnedPath
+	s.applyUpdate(tab, TabUpdate{Path: &home, ClearViewState: true, By: by})
+	return nil
+}
+
+// SetTerminal gives a terminal tab a new tmux session and makes it live: the tab's terminal_id
+// changes, a structural commit.
+func (s *Store) SetTerminal(id, terminal string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.commit(func(t *Tree) error {
+		tab := t.tab(id)
+		if tab == nil || tab.Kind != KindTerminal {
+			return missing("terminal tab", id)
+		}
+		tab.TerminalID, tab.State = terminal, TabLive
+		return nil
+	})
 }
 
 // DeleteTab closes a tab. Its workspace stays, empty or not.
@@ -1405,8 +1514,13 @@ type TabUpdate struct {
 	Opened       bool
 	// Terminal replaces the live state of a terminal tab.
 	Terminal *TerminalLive
-	// ViewState replaces a file tab's view state.
+	// ViewState replaces a file tab's view state and Path its current path; By names the device
+	// that wrote them.
 	ViewState *FileViewState
+	Path      *string
+	By        string
+	// ClearViewState drops a file tab's view state.
+	ClearViewState bool
 }
 
 // UpdateTab applies u, publishes a tab_state event and schedules the file write. It does not
@@ -1487,24 +1601,33 @@ func (s *Store) applyUpdate(tab *Tab, u TabUpdate) {
 	if u.ViewState != nil {
 		tab.ViewState = u.ViewState
 	}
-	s.sendState(*tab)
+	if u.Path != nil {
+		tab.Path = *u.Path
+	}
+	if u.ClearViewState {
+		tab.ViewState = nil
+	}
+	s.sendStateBy(*tab, u.By)
 	if s.dirty == nil {
 		s.dirty = time.AfterFunc(s.flushIn, s.flush)
 	}
 }
 
 // sendState publishes the volatile fields of tab. Callers hold mu.
-func (s *Store) sendState(tab Tab) {
+func (s *Store) sendState(tab Tab) { s.sendStateBy(tab, "") }
+
+// sendStateBy is sendState for a change written by device by.
+func (s *Store) sendStateBy(tab Tab, by string) {
 	t := exposeTab(tab)
 	kind := t.Kind
 	if isWebTab(t) {
 		kind = ""
 	}
 	s.throttle.send(TabStateEvent{Type: EventTabState, Tab: t.ID, Kind: kind, Rev: s.tree.Rev, State: t.State, URL: t.URL, Domain: t.Domain,
-		Title: t.Title, PinnedURL: t.PinnedURL, Loading: t.Loading, CanBack: t.CanBack, CanForward: t.CanForward, FaviconURL: t.FaviconURL,
+		Title: t.Title, PinnedURL: t.PinnedURL, PinnedPath: t.PinnedPath, PinnedCwd: t.PinnedCwd, Loading: t.Loading, CanBack: t.CanBack, CanForward: t.CanForward, FaviconURL: t.FaviconURL,
 		SnapshotVersion: t.SnapshotVersion, CrashReason: t.CrashReason, LastUsedAt: t.LastUsedAt, ExpiresAt: t.ExpiresAt, Driving: t.Driving,
 		LastOpenedAt: t.LastOpenedAt, Scroll: t.Scroll, HistoryLen: len(t.History), HistoryIndex: t.HistoryIndex,
-		Terminal: t.Terminal, ViewState: t.ViewState})
+		Terminal: t.Terminal, ViewState: t.ViewState, Path: t.Path, By: by})
 }
 
 // SetDriving says a browser helper is working on the tab (d), or that none is (nil). It is
@@ -1549,10 +1672,10 @@ func (s *Store) Sweep() ([]string, error) {
 func (s *Store) sweepExpired(now time.Time, locals bool) ([]string, error) {
 	var gone []string
 	for _, tab := range s.tree.Tabs {
-		if tab.Where == WhereLocal && !locals || !isWebTab(tab) {
+		if pointer(tab) && !locals || !expires(tab) {
 			continue
 		}
-		if !tab.Pinned && !jobDriven(s.tree.Tabs, tab) && now.Sub(expiryBase(tab)) > lifetimeOf(tab) {
+		if !jobDriven(s.tree.Tabs, tab) && now.Sub(expiryBase(tab)) > lifetimeOf(tab) {
 			gone = append(gone, tab.ID)
 		}
 	}
@@ -1856,6 +1979,17 @@ func validateViewState(v *FileViewState) error {
 	}
 	if v.Cursor != nil && (v.Cursor.Line < 1 || v.Cursor.Col < 1) {
 		return invalid("view_state cursor is 1-based")
+	}
+	if len(v.OpenFiles) > MaxOpenFiles || len(v.Expanded) > MaxExpanded {
+		return invalid("view_state holds at most %d open files and %d expanded folders", MaxOpenFiles, MaxExpanded)
+	}
+	for _, p := range append(slices.Clone(v.OpenFiles), v.Expanded...) {
+		if err := validateFilePath(p); err != nil || p == "" {
+			return invalid("view_state paths must be file:// URLs or absolute paths")
+		}
+	}
+	if v.Active != "" && !slices.Contains(v.OpenFiles, v.Active) {
+		return invalid("view_state active must be one of open_files")
 	}
 	return cleanScroll(v.Scroll)
 }

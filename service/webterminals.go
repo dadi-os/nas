@@ -68,6 +68,24 @@ func (s shellTerminals) List() (map[string]web.TerminalState, error) {
 	return sessions, nil
 }
 
+// ChangeDir types `cd` to dir into session id when it is idle at a prompt and no exec runs in it.
+func (s shellTerminals) ChangeDir(id, dir string) error {
+	s.t.mu.Lock()
+	_, running := s.t.busy[id]
+	s.t.mu.Unlock()
+	busy, err := s.t.isPaneBusy(id)
+	if err != nil {
+		return err
+	}
+	if running || busy {
+		return web.ErrTerminalBusy
+	}
+	if err := s.t.tmuxCmd("send-keys", "-t", id, "-l", "--", "cd -- "+shellSingleQuote(dir)).Run(); err != nil {
+		return fmt.Errorf("send-keys: %w", err)
+	}
+	return s.t.tmuxCmd("send-keys", "-t", id, "Enter").Run()
+}
+
 // Attach starts a tmux control-mode client on session id. Control mode speaks over plain pipes, so
 // no pty is allocated: output arrives as %output lines, input goes in as send-keys -H, and the
 // window size is the client's own (refresh-client -C).

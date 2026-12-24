@@ -438,7 +438,7 @@ func validateTree(t Tree) error {
 		}
 		switch tab.Where {
 		case "", WhereBox:
-			if tab.LastOpenedAt != nil || tab.Scroll != nil || tab.History != nil || tab.HistoryIndex != nil {
+			if (tab.LastOpenedAt != nil && isWebTab(tab)) || tab.Scroll != nil || tab.History != nil || tab.HistoryIndex != nil {
 				return fmt.Errorf("tab %s runs on the box but has local fields", tab.ID)
 			}
 		case WhereLocal:
@@ -477,7 +477,7 @@ func validateTree(t Tree) error {
 // file or terminal tab is box-owned, has no page and carries exactly its own fields. Only
 // a terminal tab an agent's helper made may belong to an agent, in that agent's workspace.
 func validateKind(tab Tab, agentWorkspace bool) error {
-	other := tab.Path != "" || tab.ViewState != nil || tab.TerminalID != ""
+	other := tab.Path != "" || tab.ViewState != nil || tab.TerminalID != "" || tab.PinnedPath != "" || tab.PinnedCwd != ""
 	switch tab.Kind {
 	case "", KindWeb:
 		if other {
@@ -496,6 +496,9 @@ func validateKind(tab Tab, agentWorkspace bool) error {
 	}
 	if tab.URL != "" || tab.PinnedURL != "" {
 		return fmt.Errorf("%s tab %s has a url", tab.Kind, tab.ID)
+	}
+	if tab.Pinned != (*tab.bookmark() != "") || (tab.Kind == KindFile && tab.PinnedCwd != "") || (tab.Kind == KindTerminal && tab.PinnedPath != "") {
+		return fmt.Errorf("%s tab %s must have exactly one bookmark of its own kind, and only while pinned", tab.Kind, tab.ID)
 	}
 	own := map[string]bool{
 		KindFile:     tab.Path != "" && tab.TerminalID == "",

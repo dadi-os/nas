@@ -12,6 +12,9 @@ import (
 // ErrTerminalGone is what Terminals.Attach returns for a session that no longer exists.
 var ErrTerminalGone = errors.New("terminal session is gone")
 
+// ErrTerminalBusy is what Terminals.ChangeDir returns for a session that is not idle at a prompt.
+var ErrTerminalBusy = errors.New("terminal is running a command")
+
 // TerminalState is one tmux session as the host reports it.
 type TerminalState struct {
 	Busy bool
@@ -32,6 +35,9 @@ type Terminals interface {
 	List() (map[string]TerminalState, error)
 	// Attach opens an interactive connection to session id at cols by rows, or ErrTerminalGone.
 	Attach(id string, cols, rows int) (TerminalConn, error)
+	// ChangeDir types `cd` to dir into session id and runs it, only when the shell is idle at a
+	// prompt; otherwise it sends nothing and returns ErrTerminalBusy.
+	ChangeDir(id, dir string) error
 	// Helper returns the state of the helper task whose shell is session id; ok is false when
 	// no task works in it. A reconcile leaves such a session alone.
 	Helper(id string) (state HelperState, ok bool)
@@ -136,11 +142,11 @@ func (m *Manager) createTerminal(workspace string, req TabCreate, createdBy stri
 	if err != nil {
 		return Tab{}, false, err
 	}
-	id, _, err := sh.terminals.Create(cwd)
+	id, dir, err := sh.terminals.Create(cwd)
 	if err != nil {
 		return Tab{}, false, err
 	}
-	req.TerminalID = id
+	req.TerminalID, req.Cwd = id, dir
 	tab, made, err := m.store.CreateTabOnce(workspace, req, createdBy)
 	if err != nil || !made {
 		m.killTerminal(sh, id)
@@ -250,6 +256,9 @@ func (m *Manager) reconcileTerminal(sh *shellState, tab Tab, sessions map[string
 		state = TabGone
 	}
 	live := TerminalLive{Alive: alive, Busy: s.Busy, Cwd: s.Cwd}
+	if !alive && tab.Terminal != nil {
+		live.Cwd = tab.Terminal.Cwd
+	}
 	var driving *Driving
 	if alive {
 		helper, _ := sh.terminals.Helper(tab.TerminalID)
@@ -274,6 +283,79 @@ func (m *Manager) reconcileTerminal(sh *shellState, tab Tab, sessions map[string
 func isMissing(err error) bool {
 	var e Error
 	return errors.As(err, &e) && e.Status == 404
+}
+
+// returnHome sends a pinned file or terminal tab back to its home, the explicit return a
+// double-click makes. A file tab's path becomes its pinned_path and its view state is cleared. A
+// terminal tab's live shell is sent `cd` to its pinned_cwd, only when it is idle at a prompt: one
+// running a command, or an exec of a helper, is left alone and the answer is 409 terminal_busy.
+func (m *Manager) returnHome(d Tab, req TabPatch) (TabPatched, error) {
+	if req.Pinned != nil || req.After != nil || req.WorkspaceID != nil || req.PinnedURL != nil || req.PinnedPath != nil || req.PinnedCwd != nil || req.FolderID != nil || req.Title != nil || req.Path != nil || req.ViewState != nil || !*req.Home {
+		return TabPatched{}, invalid("home is patched alone, and only as true")
+	}
+	switch {
+	case isAgentTab(d):
+		return TabPatched{}, systemOwned("tab " + d.ID)
+	case d.Kind != KindFile && d.Kind != KindTerminal:
+		return TabPatched{}, invalid("only a file or terminal tab has a home to return to")
+	case !d.Pinned:
+		return TabPatched{}, Error{409, CodeTabNotPinned, "tab " + d.ID + " is not pinned; pin it first"}
+	case d.Kind == KindFile:
+		if err := m.store.ResetToHome(d.ID, req.Device); err != nil {
+			return TabPatched{}, err
+		}
+	default:
+		sh, err := m.shellOf()
+		if err != nil {
+			return TabPatched{}, err
+		}
+		if d.State == TabGone {
+			return TabPatched{}, Error{409, CodeTerminalGone, "tab " + d.ID + "'s terminal session no longer exists; open the tab to start a fresh shell"}
+		}
+		if err := sh.terminals.ChangeDir(d.TerminalID, fileDir(d.PinnedCwd)); errors.Is(err, ErrTerminalBusy) {
+			return TabPatched{}, Error{409, CodeTerminalBusy, "terminal " + d.TerminalID + " is running a command; it was not sent anything"}
+		} else if err != nil {
+			return TabPatched{}, internal("return terminal %s home: %v", d.TerminalID, err)
+		}
+	}
+	cur, err := m.store.Tab(d.ID)
+	return TabPatched{Tab: cur.Tab}, err
+}
+
+// MarkOpened records that a client opened a tab. Opening a terminal tab whose shell is gone (its tmux session ended outside Nas, such as a reboot) starts
+// a fresh one, in pinned_cwd when the tab is pinned, else in the last directory the tab showed (the
+// box home after a restart), and the new terminal_id is a structural change.
+func (m *Manager) MarkOpened(id string) (Tab, error) {
+	d, err := m.store.Tab(id)
+	if err != nil {
+		return Tab{}, err
+	}
+	if d.Kind == KindTerminal && d.State == TabGone {
+		if err := m.restartTerminal(d.Tab); err != nil {
+			return Tab{}, err
+		}
+	}
+	return m.store.MarkOpened(id)
+}
+
+func (m *Manager) restartTerminal(d Tab) error {
+	sh, err := m.shellOf()
+	if err != nil {
+		return err
+	}
+	cwd := d.PinnedCwd
+	if cwd == "" && d.Terminal != nil {
+		cwd = d.Terminal.Cwd
+	}
+	id, _, err := sh.terminals.Create(fileDir(cwd))
+	if err != nil {
+		return err
+	}
+	if err := m.store.SetTerminal(d.ID, id); err != nil {
+		m.killTerminal(sh, id)
+		return err
+	}
+	return nil
 }
 
 // closeShellTab ends what a terminal tab owns before the record goes: its tmux session, which

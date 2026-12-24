@@ -36,6 +36,8 @@ const (
 	// CodeTabNotWeb is 409: the route needs a web tab (page, stream, input, navigate, snapshot,
 	// freeze, wake, prompts, rtc) and the tab is a file, terminal or session tab.
 	CodeTabNotWeb = "tab_not_web"
+	// CodeTerminalBusy is 409: the shell is running a command, so nothing was typed into it.
+	CodeTerminalBusy = "terminal_busy"
 	// CodeFolderIDConflict is 409: a folder id the caller made is already the id of a folder in another workspace.
 	CodeFolderIDConflict = "folder_id_conflict"
 	// CodeFolderNotEmpty is 409: the folder still holds tabs; move or close them first.
@@ -93,6 +95,7 @@ const (
 	LogTerminalOrphan     = "web_terminal_orphan"
 	LogTerminalListFailed = "web_terminal_list_failed"
 	LogTerminalKillFailed = "web_terminal_kill_failed"
+	LogTerminalClosed     = "web_terminal_closed"
 	LogPtyStarted         = "web_pty_started"
 	LogPtyEnded           = "web_pty_ended"
 	LogPtySlow            = "web_pty_slow"

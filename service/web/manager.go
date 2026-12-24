@@ -915,6 +915,9 @@ func (m *Manager) PatchTab(ctx context.Context, id string, req TabPatch) (TabPat
 	if err != nil {
 		return TabPatched{}, err
 	}
+	if req.Home != nil {
+		return m.returnHome(old.Tab, req)
+	}
 	out, err := m.store.PatchTab(id, req)
 	if err != nil || !out.Reopened {
 		return out, err
@@ -929,11 +932,20 @@ func (m *Manager) PatchTab(ctx context.Context, id string, req TabPatch) (TabPat
 
 // Sweep expires idle unpinned tabs and closes their pages.
 func (m *Manager) Sweep(ctx context.Context) error {
+	terminals := map[string]Tab{}
+	for _, tab := range m.store.ShellTabs() {
+		terminals[tab.ID] = tab
+	}
 	ids, err := m.store.Sweep()
 	if err != nil {
 		return err
 	}
 	for _, id := range ids {
+		if tab, ok := terminals[id]; ok {
+			if err := m.closeShellTab(tab); err != nil {
+				slog.Error("kill expired terminal failed", "code", LogTerminalKillFailed, "tab", id, "err", err)
+			}
+		}
 		ws := ""
 		if lt, _ := m.liveOf(id); lt != nil {
 			ws = lt.workspace

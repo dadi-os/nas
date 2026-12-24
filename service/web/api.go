@@ -161,7 +161,7 @@ func Register(mux *http.ServeMux, m *Manager,
 		}
 	})
 	mux.HandleFunc("POST /web/tabs/{id}/opened", func(w http.ResponseWriter, r *http.Request) {
-		tab, err := s.MarkOpened(r.PathValue("id"))
+		tab, err := m.MarkOpened(r.PathValue("id"))
 		reply(w, r, http.StatusOK, tab, err)
 	})
 	mux.HandleFunc("PUT /web/tabs/{id}/favicon", func(w http.ResponseWriter, r *http.Request) {

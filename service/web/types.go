@@ -125,7 +125,19 @@ type FileViewState struct {
 	Scroll *Scroll `json:"scroll,omitempty"`
 	Cursor *Cursor `json:"cursor,omitempty"`
 	Mode   string  `json:"mode,omitempty"`
+	// OpenFiles are the files open in the tab (at most MaxOpenFiles absolute paths or file://
+	// URLs), Active the one shown (one of them) and Expanded the folders open in its tree (at most
+	// MaxExpanded). Scroll, Cursor and Mode belong to Active.
+	OpenFiles []string `json:"open_files,omitempty"`
+	Active    string   `json:"active,omitempty"`
+	Expanded  []string `json:"expanded,omitempty"`
 }
+
+// Limits of a file tab's view state lists.
+const (
+	MaxOpenFiles = 50
+	MaxExpanded  = 200
+)
 
 // Folder groups the tabs of one workspace. Folders are flat: one level, no nesting. At the top of
 // a workspace a folder is an item like a root tab: folders and root tabs share one ordered list per
@@ -161,6 +173,12 @@ type Tab struct {
 	// becomes pinned (to its URL, or the one given), changed only by PATCH pinned_url, cleared on
 	// unpin; omitted when empty.
 	PinnedURL string `json:"pinned_url,omitempty"`
+	// PinnedPath is a pinned file tab's home and PinnedCwd a pinned terminal tab's, the same
+	// bookmark as PinnedURL for their kind: set when the tab becomes pinned (the tab's Path, or the
+	// shell's directory, or the one given), changed only by PATCH pinned_path or pinned_cwd,
+	// cleared on unpin; omitted when empty. Path and the shell's own directory move freely.
+	PinnedPath string `json:"pinned_path,omitempty"`
+	PinnedCwd  string `json:"pinned_cwd,omitempty"`
 	// Where is WhereBox or WhereLocal.
 	Where string   `json:"where"`
 	State TabState `json:"state"`
@@ -396,6 +414,11 @@ type TabPatch struct {
 	After       *string `json:"after,omitempty"`
 	WorkspaceID *string `json:"workspace_id,omitempty"`
 	PinnedURL   *string `json:"pinned_url,omitempty"`
+	// PinnedPath and PinnedCwd change the bookmark of a pinned file or terminal tab like PinnedURL
+	// does a web tab's (tab_not_pinned when it is not pinned, invalid_request on another kind).
+	// Pinning a terminal tab whose shell directory is not known needs PinnedCwd in the same request.
+	PinnedPath *string `json:"pinned_path,omitempty"`
+	PinnedCwd  *string `json:"pinned_cwd,omitempty"`
 	// FolderID moves the tab into a folder of its workspace (of the destination workspace when
 	// WorkspaceID is also given); "" moves it to the workspace root.
 	// After then positions it among the destination's tabs. A file or terminal tab never
@@ -406,6 +429,15 @@ type TabPatch struct {
 	// ViewState replaces a file tab's view state (the whole value, not a merge). It is patched
 	// alone, changes no Rev and is published as a tab_state event, like a local tab's page state.
 	ViewState *FileViewState `json:"view_state,omitempty"`
+	// Path moves a file tab to the file or folder it shows now (a file:// URL or an absolute
+	// path), alone or with ViewState, like ViewState with no new Rev and a tab_state event. Device
+	// names the writing client (at most 64 bytes); tab_state echoes it as by so the writer ignores its own echo.
+	Path   *string `json:"path,omitempty"`
+	Device *string `json:"device,omitempty"`
+	// Home true, alone, is the explicit return of a pinned file or terminal tab to its home: a file
+	// tab's path becomes pinned_path (view state cleared); a terminal's shell is sent `cd` to
+	// pinned_cwd when idle at a prompt, else 409 terminal_busy and nothing is sent.
+	Home *bool `json:"home,omitempty"`
 }
 
 // TabPatched is the response of PATCH /web/tabs/{id}. Reopened is true when the tab moved to

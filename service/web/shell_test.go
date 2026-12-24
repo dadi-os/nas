@@ -75,6 +75,7 @@ type fakeTerminals struct {
 	sessions map[string]TerminalState
 	cwds     []string
 	killed   []string
+	changed  []string
 	helpers  map[string]string
 	conns    map[string]*fakeConn
 	attaches int
@@ -94,8 +95,12 @@ func (f *fakeTerminals) Create(cwd string) (string, string, error) {
 	f.next++
 	id := fmt.Sprintf("t%d", f.next)
 	f.cwds = append(f.cwds, cwd)
-	f.sessions[id] = TerminalState{Cwd: cwd}
-	return id, cwd, nil
+	dir := cwd
+	if dir == "" {
+		dir = f.home
+	}
+	f.sessions[id] = TerminalState{Cwd: dir}
+	return id, dir, nil
 }
 func (f *fakeTerminals) Kill(id string) error {
 	f.mu.Lock()
@@ -115,6 +120,15 @@ func (f *fakeTerminals) List() (map[string]TerminalState, error) {
 		out[k] = v
 	}
 	return out, nil
+}
+func (f *fakeTerminals) ChangeDir(id, dir string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.sessions[id].Busy {
+		return ErrTerminalBusy
+	}
+	f.changed = append(f.changed, id+" "+dir)
+	return nil
 }
 func (f *fakeTerminals) Helper(id string) (HelperState, bool) {
 	f.mu.Lock()

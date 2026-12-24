@@ -49,6 +49,8 @@ type TabStateEvent struct {
 	State           TabState   `json:"state"`
 	URL             string     `json:"url"`
 	PinnedURL       string     `json:"pinned_url,omitempty"`
+	PinnedPath      string     `json:"pinned_path,omitempty"`
+	PinnedCwd       string     `json:"pinned_cwd,omitempty"`
 	Domain          string     `json:"domain,omitempty"`
 	Title           string     `json:"title"`
 	Loading         bool       `json:"loading"`
@@ -72,6 +74,9 @@ type TabStateEvent struct {
 	Terminal *TerminalLive `json:"terminal,omitempty"`
 	// ViewState is a file tab's view state.
 	ViewState *FileViewState `json:"view_state,omitempty"`
+	// Path is a file tab's current path; By is the device that wrote the change, absent for a change the box made.
+	Path string `json:"path,omitempty"`
+	By   string `json:"by,omitempty"`
 }
 
 // V4Only reports whether a published event is for the subscribers that opted in to schema 4

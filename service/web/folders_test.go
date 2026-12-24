@@ -165,7 +165,7 @@ func TestTabKindValidation(t *testing.T) {
 	f := h.folder(t, ws.ID, "f")
 	file, err := h.CreateTab(ws.ID, TabCreate{Kind: KindFile, Path: "file:///var/home/dadi/Projects/a.md", FolderID: f.ID, Title: "a.md",
 		ViewState: &FileViewState{Mode: ModeEdit, Cursor: &Cursor{Line: 2, Col: 1}}})
-	if err != nil || file.Kind != KindFile || file.Where != WhereBox || file.ExpiresAt != nil || file.URL != "" {
+	if err != nil || file.Kind != KindFile || file.Where != WhereBox || file.ExpiresAt == nil || file.LastOpenedAt == nil || file.URL != "" {
 		t.Fatalf("%+v %v", file, err)
 	}
 	if _, err := h.CreateTab(ws.ID, TabCreate{Kind: KindTerminal, TerminalID: "term-1"}); err != nil {
@@ -213,7 +213,7 @@ func TestTabKindValidation(t *testing.T) {
 	}
 }
 
-func TestNonWebTabsSurviveTheSweepAndARestart(t *testing.T) {
+func TestPointerTabsSurviveARestartAndExpireLikeLocalTabs(t *testing.T) {
 	dir := t.TempDir()
 	clock := &fakeClock{t: time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC)}
 	h := openHarness(t, dir, clock)
@@ -225,14 +225,24 @@ func TestNonWebTabsSurviveTheSweepAndARestart(t *testing.T) {
 	web := h.tab(t, ws.ID, "https://a.example")
 	clock.t = clock.t.Add(40 * time.Hour)
 	gone, err := h.Sweep()
-	if err != nil || len(gone) != 1 || gone[0] != web.ID {
-		t.Fatalf("%v %v", gone, err)
+	if err != nil || len(gone) != 2 {
+		t.Fatalf("an unpinned file tab expires with the web tab: %v %v", gone, err)
+	}
+	_ = web
+	pinned := true
+	kept, err := h.CreateTab(ws.ID, TabCreate{Kind: KindFile, Path: "/b", Pinned: pinned, FolderID: f.ID})
+	if err != nil || kept.PinnedPath != "/b" {
+		t.Fatalf("%+v %v", kept, err)
+	}
+	clock.t = clock.t.Add(400 * time.Hour)
+	if gone, _ := h.Sweep(); len(gone) != 0 {
+		t.Fatalf("a pinned file tab expired: %v", gone)
 	}
 	if err := h.Close(); err != nil {
 		t.Fatal(err)
 	}
 	h2 := openHarness(t, dir, clock)
-	if tree := h2.Tree(); len(tree.Tabs) != 1 || tree.Tabs[0].Kind != KindFile || tree.Tabs[0].FolderID != f.ID {
+	if tree := h2.Tree(); len(tree.Tabs) != 1 || tree.Tabs[0].Kind != KindFile || tree.Tabs[0].FolderID != f.ID || tree.Tabs[0].PinnedPath != "/b" {
 		t.Fatalf("%+v", tree)
 	}
 }
