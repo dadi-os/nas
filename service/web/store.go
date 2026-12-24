@@ -1815,9 +1815,6 @@ func (s *Store) CreateFolder(workspace string, req FolderCreate) (Folder, bool, 
 	if err != nil {
 		return Folder{}, false, err
 	}
-	if err := validateFilePath(req.Path); err != nil {
-		return Folder{}, false, err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if existing := s.tree.folder(req.ID); req.ID != "" && existing != nil {
@@ -1838,7 +1835,7 @@ func (s *Store) CreateFolder(workspace string, req FolderCreate) (Folder, bool, 
 		if err := s.refuseDeleting(workspace); err != nil {
 			return err
 		}
-		f := Folder{ID: req.ID, WorkspaceID: workspace, Name: name, Path: req.Path}
+		f := Folder{ID: req.ID, WorkspaceID: workspace, Name: name}
 		if f.ID == "" {
 			f.ID = newID("f", t.hasID)
 		}
@@ -1870,21 +1867,16 @@ func (s *Store) CreateFolder(workspace string, req FolderCreate) (Folder, bool, 
 	return *s.tree.folder(id), true, nil
 }
 
-// UpdateFolder renames, reorders or rebinds a folder. A request that changes nothing commits
+// UpdateFolder renames or reorders a folder. A request that changes nothing commits
 // nothing and does not bump rev.
 func (s *Store) UpdateFolder(id string, req FolderPatch) (Folder, error) {
-	if req.Name == nil && req.Order == nil && req.Path == nil {
+	if req.Name == nil && req.Order == nil {
 		return Folder{}, invalid("nothing to change")
 	}
 	var name string
 	var err error
 	if req.Name != nil {
 		if name, err = cleanName(*req.Name); err != nil {
-			return Folder{}, err
-		}
-	}
-	if req.Path != nil {
-		if err := validateFilePath(*req.Path); err != nil {
 			return Folder{}, err
 		}
 	}
@@ -1901,9 +1893,6 @@ func (s *Store) UpdateFolder(id string, req FolderPatch) (Folder, error) {
 		before := slices.Clone(t.Folders)
 		if req.Name != nil {
 			f.Name = name
-		}
-		if req.Path != nil {
-			f.Path = *req.Path
 		}
 		if req.Order != nil {
 			sibs := t.siblingFolders(f.WorkspaceID, id)

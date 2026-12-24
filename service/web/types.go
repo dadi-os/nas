@@ -129,16 +129,13 @@ type FileViewState struct {
 	Mode   string  `json:"mode,omitempty"`
 }
 
-// Folder groups the tabs of one workspace. Folders are flat: one level, no nesting. Path, when set,
-// binds the folder to a box location (a file:// URL or an absolute path) that clients derive a file
-// tree and default working directories from.
+// Folder groups the tabs of one workspace. Folders are flat: one level, no nesting.
 type Folder struct {
 	ID          string `json:"id"`
 	WorkspaceID string `json:"workspace_id"`
 	Name        string `json:"name"`
 	// Order is the zero-based position among the folders of the workspace.
-	Order int    `json:"order"`
-	Path  string `json:"path,omitempty"`
+	Order int `json:"order"`
 }
 
 // Tab is a page in a workspace. Pinned tabs sort above unpinned ones and never expire.
@@ -334,8 +331,7 @@ type TabCreate struct {
 	Kind         string         `json:"kind,omitempty"`
 	FolderID     string         `json:"folder_id,omitempty"`
 	// Cwd is where a terminal tab's shell starts: an absolute path or a file:// URL of an
-	// existing directory. Absent, the folder's bound path is used when it is a directory, else the
-	// box home. A terminal tab's TerminalID is the box's to choose and is refused here.
+	// existing directory. Absent, the box home. A terminal tab's TerminalID is the box's to choose and is refused here.
 	Cwd        string         `json:"cwd,omitempty"`
 	Path       string         `json:"path,omitempty"`
 	ViewState  *FileViewState `json:"view_state,omitempty"`
@@ -351,16 +347,14 @@ type TabCreate struct {
 type FolderCreate struct {
 	ID    string  `json:"id,omitempty"`
 	Name  string  `json:"name"`
-	Path  string  `json:"path,omitempty"`
 	After *string `json:"after,omitempty"`
 }
 
 // FolderPatch is the body of PATCH /web/folders/{id}; absent fields are unchanged. Order is the new
-// zero-based position among the workspace's folders; an empty Path unbinds the folder.
+// zero-based position among the workspace's folders.
 type FolderPatch struct {
 	Name  *string `json:"name,omitempty"`
 	Order *int    `json:"order,omitempty"`
-	Path  *string `json:"path,omitempty"`
 }
 
 // LocalPatch is the body of PATCH /web/tabs/{id}/local: what a device reports about the page it

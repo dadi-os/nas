@@ -409,9 +409,6 @@ func validateTree(t Tree) error {
 		if err := validateName(f.Name); err != nil {
 			return fmt.Errorf("folder %s: %w", f.ID, err)
 		}
-		if err := validateFilePath(f.Path); err != nil {
-			return fmt.Errorf("folder %s: %w", f.ID, err)
-		}
 		if err := place("folders:"+f.WorkspaceID, f.Order); err != nil {
 			return err
 		}

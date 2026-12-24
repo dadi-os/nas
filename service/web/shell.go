@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -142,7 +141,7 @@ func (m *Manager) createTerminal(workspace string, req TabCreate, createdBy stri
 			return d.Tab, false, nil
 		}
 	}
-	cwd, err := m.terminalCwd(sh, workspace, req)
+	cwd, err := terminalCwd(req)
 	if err != nil {
 		return Tab{}, false, err
 	}
@@ -190,19 +189,14 @@ func (m *Manager) CloseAgentTerminal(id string) error {
 	return nil
 }
 
-// terminalCwd is the directory a new terminal tab starts in: the request's, else the folder's bound
-// path when it is a directory, else "" for the box home.
-func (m *Manager) terminalCwd(sh *shellState, workspace string, req TabCreate) (string, error) {
+// terminalCwd is the directory a new terminal tab starts in: the request's, else "" for the box
+// home.
+func terminalCwd(req TabCreate) (string, error) {
 	if req.Cwd != "" {
 		if err := validateFilePath(req.Cwd); err != nil {
 			return "", err
 		}
 		return fileDir(req.Cwd), nil
-	}
-	if f, ok := m.store.Folder(req.FolderID); ok && f.WorkspaceID == workspace && f.Path != "" {
-		if dir := fileDir(f.Path); isDir(dir) {
-			return dir, nil
-		}
 	}
 	return "", nil
 }
@@ -210,11 +204,6 @@ func (m *Manager) terminalCwd(sh *shellState, workspace string, req TabCreate) (
 // fileDir is the absolute path a file:// URL or an absolute path names.
 func fileDir(p string) string {
 	return strings.TrimPrefix(p, "file://")
-}
-
-func isDir(p string) bool {
-	fi, err := os.Stat(p)
-	return err == nil && fi.IsDir()
 }
 
 func (m *Manager) killTerminal(sh *shellState, id string) {

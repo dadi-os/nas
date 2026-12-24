@@ -335,8 +335,7 @@
    "id": "f-b0000001",
    "workspace_id": "w-11111111",
    "name": "Course project",
-   "order": 0,
-   "path": "file:///var/home/dadi/Projects/course"
+   "order": 0
   },
   {
    "id": "f-b0000002",

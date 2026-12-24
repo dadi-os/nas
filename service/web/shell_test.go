@@ -217,11 +217,7 @@ func lastState(s *shellAPI, id string) (TabStateEvent, bool) {
 func TestTerminalTabLifecycleIsIdempotentAndKillsItsSession(t *testing.T) {
 	s := newShellAPI(t)
 	ws := s.h.workspace(t, "w")
-	project := filepath.Join(t.TempDir(), "proj")
-	if err := os.Mkdir(project, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	folder, _, err := s.h.store.CreateFolder(ws.ID, FolderCreate{Name: "p", Path: project})
+	folder, _, err := s.h.store.CreateFolder(ws.ID, FolderCreate{Name: "p"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,8 +225,8 @@ func TestTerminalTabLifecycleIsIdempotentAndKillsItsSession(t *testing.T) {
 	if tab.Kind != KindTerminal || tab.TerminalID != "t1" || tab.State != TabLive || tab.FolderID != folder.ID {
 		t.Fatalf("%+v", tab)
 	}
-	if s.terms.cwds[0] != project {
-		t.Fatalf("the folder's bound path was not the cwd: %q", s.terms.cwds[0])
+	if s.terms.cwds[0] != "" {
+		t.Fatalf("a folder changed the cwd: %q", s.terms.cwds[0])
 	}
 
 	var again Tab
@@ -265,19 +261,15 @@ func TestTerminalTabLifecycleIsIdempotentAndKillsItsSession(t *testing.T) {
 	s.expectError("GET", "/web/tabs/"+tab.ID, "", 404, CodeNotFound)
 }
 
-func TestTerminalCwdFromFileURLHomeAndUnresolvableFolder(t *testing.T) {
+func TestTerminalCwdFromFileURLOrHome(t *testing.T) {
 	s := newShellAPI(t)
 	ws := s.h.workspace(t, "w")
 	if err := os.Mkdir(filepath.Join(s.home, "Projects"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	box, _, _ := s.h.store.CreateFolder(ws.ID, FolderCreate{Name: "b", Path: "file://" + filepath.Join(s.home, "Projects")})
-	missing, _, _ := s.h.store.CreateFolder(ws.ID, FolderCreate{Name: "m", Path: "file://" + filepath.Join(s.home, "Nope")})
-	s.createTerminal(ws.ID, `{"kind":"terminal","folder_id":"`+box.ID+`"}`)
-	s.createTerminal(ws.ID, `{"kind":"terminal","folder_id":"`+missing.ID+`"}`)
 	s.createTerminal(ws.ID, `{"kind":"terminal"}`)
 	s.createTerminal(ws.ID, `{"kind":"terminal","cwd":"file://`+filepath.Join(s.home, "Projects")+`"}`)
-	want := []string{filepath.Join(s.home, "Projects"), "", "", filepath.Join(s.home, "Projects")}
+	want := []string{"", filepath.Join(s.home, "Projects")}
 	for i, w := range want {
 		if s.terms.cwds[i] != w {
 			t.Fatalf("cwds %q, want %q", s.terms.cwds, want)
@@ -544,4 +536,9 @@ func TestTabGoneIsRefusedOnWebTabs(t *testing.T) {
 	if err := h.UpdateTab(tab.ID, TabUpdate{State: &gone}); err == nil || !strings.Contains(err.Error(), "terminal or session") {
 		t.Fatalf("%v", err)
 	}
+}
+
+func isDir(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.IsDir()
 }

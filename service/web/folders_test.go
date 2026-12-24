@@ -53,7 +53,7 @@ func TestFolderCrudAndIdempotentCreate(t *testing.T) {
 	h := newHarness(t)
 	ws := h.workspace(t, "w")
 	other := h.workspace(t, "o")
-	a, made, err := h.CreateFolder(ws.ID, FolderCreate{ID: "f-00000001", Name: "A", Path: "file:///var/home/dadi/Projects/a"})
+	a, made, err := h.CreateFolder(ws.ID, FolderCreate{ID: "f-00000001", Name: "A"})
 	if err != nil || !made || a.Order != 0 {
 		t.Fatalf("%+v %v %v", a, made, err)
 	}
@@ -78,7 +78,7 @@ func TestFolderCrudAndIdempotentCreate(t *testing.T) {
 	if tree := h.Tree(); tree.Folders[0].ID != b.ID {
 		t.Fatalf("%+v", tree.Folders)
 	}
-	for _, bad := range []FolderCreate{{Name: ""}, {Name: "x", Path: "relative"}, {Name: "x", Path: "file:///a/../b"}, {ID: "f-xyz", Name: "x"}} {
+	for _, bad := range []FolderCreate{{Name: ""}, {ID: "f-xyz", Name: "x"}} {
 		if _, _, err := h.CreateFolder(ws.ID, bad); err == nil {
 			t.Fatalf("accepted %+v", bad)
 		}
@@ -266,7 +266,7 @@ func TestFolderAndKindRoutes(t *testing.T) {
 	a.call("POST", "/web/workspaces", `{"name":"W"}`, &created)
 	ws := created.Workspace.ID
 	var f Folder
-	if rec := a.call("POST", "/web/workspaces/"+ws+"/folders", `{"id":"f-0000000a","name":"Code","path":"file:///var/home/dadi/Projects"}`, &f); rec.Code != 201 || f.Order != 0 {
+	if rec := a.call("POST", "/web/workspaces/"+ws+"/folders", `{"id":"f-0000000a","name":"Code"}`, &f); rec.Code != 201 || f.Order != 0 {
 		t.Fatalf("%d %+v", rec.Code, f)
 	}
 	if rec := a.call("POST", "/web/workspaces/"+ws+"/folders", `{"id":"f-0000000a","name":"Code"}`, &f); rec.Code != 200 {
