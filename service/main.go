@@ -96,6 +96,7 @@ func main() {
 		os.Exit(1)
 	}
 	terminals := newTerminalHost(host, killGrace)
+	userTerminals := newUserTerminalHost(host, killGrace)
 	files := newFSHost(host)
 
 	started := time.Now()
@@ -163,7 +164,7 @@ func main() {
 	}
 	runnerRef.Store(helperRunner)
 	if webErr == nil {
-		if err := webUp.manager.StartShell(web.ShellConfig{Terminals: shellTerminals{t: terminals, runner: helperRunner}, Every: shellReconcileEvery}, stopWeb); err != nil {
+		if err := webUp.manager.StartShell(web.ShellConfig{Terminals: shellTerminals{user: userTerminals, helpers: terminals, runner: helperRunner}, Every: shellReconcileEvery}, stopWeb); err != nil {
 			slog.Error(err.Error(), "code", CodeInternal)
 			os.Exit(1)
 		}

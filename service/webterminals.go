@@ -15,17 +15,27 @@ import (
 	"github.com/dadi-os/nas/service/web"
 )
 
-// shellTerminals serves the web package's terminal tabs from the tmux host the /terminals routes
-// use.
+// shellTerminals serves the web package's terminal tabs: a user tab's shell (u<n>) is on user,
+// the owner's tmux server, and a helper's tab shows its shell (t<n>) on helpers, the server the
+// /terminals routes use.
 type shellTerminals struct {
-	t      *terminalHost
-	runner *helpers.Runner
+	user    *terminalHost
+	helpers *terminalHost
+	runner  *helpers.Runner
 }
 
-func (s shellTerminals) Home() string { return s.t.host.defaultCwd() }
+// server is the tmux host of session id, by its prefix.
+func (s shellTerminals) server(id string) *terminalHost {
+	if s.user.names.MatchString(id) {
+		return s.user
+	}
+	return s.helpers
+}
+
+func (s shellTerminals) Home() string { return s.user.host.defaultCwd() }
 
 func (s shellTerminals) Create(cwd, history string) (string, string, error) {
-	created, err := s.t.create("", cwd, history)
+	created, err := s.user.create("", cwd, history)
 	var api apiError
 	if errors.As(err, &api) {
 		return "", "", web.Error{Status: api.status, Code: api.code, Message: api.message}
@@ -33,9 +43,9 @@ func (s shellTerminals) Create(cwd, history string) (string, string, error) {
 	return created.ID, created.Cwd, err
 }
 
-func (s shellTerminals) Forget(history string) error { return s.t.forgetHistory(history) }
+func (s shellTerminals) Forget(history string) error { return s.user.forgetHistory(history) }
 
-func (s shellTerminals) Kill(id string) error { return s.t.kill(id, true) }
+func (s shellTerminals) Kill(id string) error { return s.server(id).kill(id, true) }
 
 // Helper is the status of the task whose shell is session id, with its run while it works.
 func (s shellTerminals) Helper(id string) (web.HelperState, bool) {
@@ -47,55 +57,59 @@ func (s shellTerminals) Helper(id string) (web.HelperState, bool) {
 	return state, ok
 }
 
-// List reads every session's foreground command and directory in one tmux call.
+// List reads every session's foreground command and directory, one tmux call per server.
 func (s shellTerminals) List() (map[string]web.TerminalState, error) {
-	out, err := s.t.tmuxCmd("list-panes", "-a", "-F", "#{session_name}\t#{pane_current_command}\t#{pane_current_path}").CombinedOutput()
-	if err != nil {
-		if isTmuxIdleError(err, out) {
-			return map[string]web.TerminalState{}, nil
-		}
-		return nil, fmt.Errorf("tmux list-panes: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	s.t.mu.Lock()
-	defer s.t.mu.Unlock()
 	sessions := map[string]web.TerminalState{}
-	for _, line := range strings.Split(string(out), "\n") {
-		f := strings.SplitN(line, "\t", 3)
-		if len(f) != 3 || !sessionNameRe.MatchString(f[0]) {
-			continue
+	for _, t := range []*terminalHost{s.user, s.helpers} {
+		out, err := t.tmuxCmd("list-panes", "-a", "-F", "#{session_name}\t#{pane_current_command}\t#{pane_current_path}").CombinedOutput()
+		if err != nil {
+			if isTmuxIdleError(err, out) {
+				continue
+			}
+			return nil, fmt.Errorf("tmux list-panes: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
-		_, execBusy := s.t.busy[f[0]]
-		sessions[f[0]] = web.TerminalState{Busy: execBusy || (f[1] != "" && f[1] != s.t.host.idleShell), Cwd: f[2]}
+		t.mu.Lock()
+		for _, line := range strings.Split(string(out), "\n") {
+			f := strings.SplitN(line, "\t", 3)
+			if len(f) != 3 || !t.names.MatchString(f[0]) {
+				continue
+			}
+			_, execBusy := t.busy[f[0]]
+			sessions[f[0]] = web.TerminalState{Busy: execBusy || (f[1] != "" && f[1] != t.host.idleShell), Cwd: f[2]}
+		}
+		t.mu.Unlock()
 	}
 	return sessions, nil
 }
 
 // ChangeDir types `cd` to dir into session id when it is idle at a prompt and no exec runs in it.
 func (s shellTerminals) ChangeDir(id, dir string) error {
-	s.t.mu.Lock()
-	_, running := s.t.busy[id]
-	s.t.mu.Unlock()
-	busy, err := s.t.isPaneBusy(id)
+	t := s.server(id)
+	t.mu.Lock()
+	_, running := t.busy[id]
+	t.mu.Unlock()
+	busy, err := t.isPaneBusy(id)
 	if err != nil {
 		return err
 	}
 	if running || busy {
 		return web.ErrTerminalBusy
 	}
-	if err := s.t.tmuxCmd("send-keys", "-t", id, "-l", "--", "cd -- "+shellSingleQuote(dir)).Run(); err != nil {
+	if err := t.tmuxCmd("send-keys", "-t", id, "-l", "--", "cd -- "+shellSingleQuote(dir)).Run(); err != nil {
 		return fmt.Errorf("send-keys: %w", err)
 	}
-	return s.t.tmuxCmd("send-keys", "-t", id, "Enter").Run()
+	return t.tmuxCmd("send-keys", "-t", id, "Enter").Run()
 }
 
 // Attach starts a tmux control-mode client on session id. Control mode speaks over plain pipes, so
 // no pty is allocated: output arrives as %output lines, input goes in as send-keys -H, and the
 // window size is the client's own (refresh-client -C).
 func (s shellTerminals) Attach(id string, cols, rows int) (web.TerminalConn, error) {
-	if !sessionNameRe.MatchString(id) || !s.t.hasSession(id) {
+	t := s.server(id)
+	if !t.names.MatchString(id) || !t.hasSession(id) {
 		return nil, web.ErrTerminalGone
 	}
-	cmd := s.t.tmuxCmd("-C", "attach-session", "-t", id)
+	cmd := t.tmuxCmd("-C", "attach-session", "-t", id)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -107,7 +121,7 @@ func (s shellTerminals) Attach(id string, cols, rows int) (web.TerminalConn, err
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("tmux -C attach-session: %w", err)
 	}
-	c := &tmuxConn{t: s.t, id: id, cmd: cmd, stdin: stdin, out: make(chan []byte, 64), done: make(chan struct{})}
+	c := &tmuxConn{t: t, id: id, cmd: cmd, stdin: stdin, out: make(chan []byte, 64), done: make(chan struct{})}
 	go c.read(stdout)
 	if err := c.Resize(cols, rows); err != nil {
 		_ = c.Close()

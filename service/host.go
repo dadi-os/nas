@@ -49,12 +49,15 @@ type hostRuntime struct {
 	// browsersDir holds the old per-agent Chromium folders; BRIDGE: dropped with browser.MigrateLegacyProfiles.
 	browsersDir string
 	runDir      string
-	tmuxSocket  string
-	runtime     string // "podman" | "compose"
-	switchUser  bool
-	dadiUID     int
-	dadiGID     int
-	idleShell   string
+	// tmuxSocket is the helpers' tmux server (as dadi), userTmuxSocket the user's terminal tabs'
+	// (as the owner); each sits in a folder of its own account under the root-owned runDir.
+	tmuxSocket     string
+	userTmuxSocket string
+	runtime        string // "podman" | "compose"
+	switchUser     bool
+	dadiUID        int
+	dadiGID        int
+	idleShell      string
 }
 
 // newHostRuntime builds the host agent surface over the state dir and boxDir, the box tree
@@ -156,8 +159,10 @@ func (h *hostRuntime) accountFor(by string) (account, error) {
 	return a, err
 }
 
-// ensureDirs creates the run dir (tmux socket) and browsers dir and gives both to dadi on
-// the appliance. On macOS a too-long tmux socket path moves the run dir under the temp dir.
+// ensureDirs creates the run dir that holds the tmux socket folders, which the terminal hosts
+// make and give to their accounts, and the box tree's Nas folders. The run dir stays the
+// process user's, so neither account can replace the other's socket folder. On macOS a too-long
+// tmux socket path moves the run dir under the temp dir.
 func (h *hostRuntime) ensureDirs() error {
 	if h.runtime == "podman" {
 		h.runDir = defaultRunDir
@@ -167,20 +172,14 @@ func (h *hostRuntime) ensureDirs() error {
 	if err := os.MkdirAll(h.runDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir run dir %s: %w", h.runDir, err)
 	}
-	h.tmuxSocket = filepath.Join(h.runDir, tmuxSocketName)
-	if runtime.GOOS == "darwin" && len(h.tmuxSocket) > 100 {
+	if runtime.GOOS == "darwin" && len(filepath.Join(h.runDir, "helpers", tmuxSocketName)) > 100 {
 		h.runDir = filepath.Join(os.TempDir(), fmt.Sprintf("dadi-tmux-%d", os.Getpid()))
 		if err := os.MkdirAll(h.runDir, 0o755); err != nil {
 			return fmt.Errorf("mkdir short run dir: %w", err)
 		}
-		h.tmuxSocket = filepath.Join(h.runDir, tmuxSocketName)
 	}
-
-	if h.switchUser {
-		if err := os.Chown(h.runDir, h.dadiUID, h.dadiGID); err != nil {
-			return fmt.Errorf("chown run dir: %w", err)
-		}
-	}
+	h.tmuxSocket = filepath.Join(h.runDir, "helpers", tmuxSocketName)
+	h.userTmuxSocket = filepath.Join(h.runDir, "user", tmuxSocketName)
 	return h.ensureBoxDirs()
 }
 

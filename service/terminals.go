@@ -33,10 +33,25 @@ const (
 	execPollInterval = 200 * time.Millisecond
 )
 
-var sessionNameRe = regexp.MustCompile(`^t([1-9][0-9]*)$`)
+var (
+	// sessionNameRe names the helpers' sessions (POST /terminals), t<n>.
+	sessionNameRe = regexp.MustCompile(`^t([1-9][0-9]*)$`)
+	// userSessionNameRe names the sessions of the user's terminal tabs, u<n>.
+	userSessionNameRe = regexp.MustCompile(`^u([1-9][0-9]*)$`)
+)
 
+// terminalHost is one tmux server and the shells in it, all run as one account. Nas runs two:
+// the helpers' (POST /terminals, as dadi) and the user's terminal tabs (as the owner), on
+// separate sockets so neither account reaches the other's shells.
 type terminalHost struct {
-	host     *hostRuntime
+	host *hostRuntime
+	// socket is this server's tmux socket, in a folder only its account may use.
+	socket string
+	// runAs is the account the server and its shells run as on the appliance.
+	runAs string
+	// prefix and names are the session ids of this server: t<n> or u<n>.
+	prefix   string
+	names    *regexp.Regexp
 	mu       sync.Mutex
 	createMu sync.Mutex
 	// busy holds a channel per session with an exec in flight; closing it interrupts that exec.
@@ -46,26 +61,41 @@ type terminalHost struct {
 	killGrace time.Duration
 }
 
-// newTerminalHost returns the terminal API backed by host's tmux server. killGrace is
-// TERMINAL_KILL_GRACE_SECONDS.
+// newTerminalHost returns the helpers' terminal API, t<n> sessions run as dadi on
+// host.tmuxSocket. killGrace is TERMINAL_KILL_GRACE_SECONDS.
 func newTerminalHost(host *hostRuntime, killGrace time.Duration) *terminalHost {
 	return &terminalHost{
 		host:      host,
+		socket:    host.tmuxSocket,
+		runAs:     dadiUsername,
+		prefix:    "t",
+		names:     sessionNameRe,
 		busy:      make(map[string]chan struct{}),
 		killGrace: killGrace,
 	}
 }
 
-// tmuxCmd returns a tmux command on the nas tmux socket, run as dadi on the appliance. On the
+// newUserTerminalHost returns the server of the user's terminal tabs: u<n> sessions run as the
+// owner on the shared box tree (as dadi under the BRIDGE layout), on host.userTmuxSocket.
+func newUserTerminalHost(host *hostRuntime, killGrace time.Duration) *terminalHost {
+	t := newTerminalHost(host, killGrace)
+	t.socket, t.prefix, t.names = host.userTmuxSocket, "u", userSessionNameRe
+	if host.shared {
+		t.runAs = host.owner
+	}
+	return t
+}
+
+// tmuxCmd returns a tmux command on this server's socket, run as runAs on the appliance. On the
 // appliance new-session, the one command that can start the tmux server, runs in a transient
 // scope under dadi-terminals.slice, so the server and every shell and build under it are capped
 // apart from nas.service and an OOM kills a build, not Nas.
 func (t *terminalHost) tmuxCmd(args ...string) *exec.Cmd {
-	full := append([]string{"-S", t.host.tmuxSocket}, args...)
+	full := append([]string{"-S", t.socket}, args...)
 	if !t.host.switchUser {
 		return exec.Command("tmux", full...)
 	}
-	argv := append([]string{"runuser", "-u", dadiUsername, "--", "tmux"}, full...)
+	argv := append([]string{"runuser", "-u", t.runAs, "--", "tmux"}, full...)
 	if len(args) > 0 && args[0] == "new-session" {
 		argv = append([]string{"systemd-run", "--scope", "--quiet", "--collect", "--slice=dadi-terminals.slice", "--"}, argv...)
 	}
@@ -100,7 +130,7 @@ func (t *terminalHost) hasSession(id string) bool {
 
 // requireSession writes 404 and returns false when id is not a running terminal.
 func (t *terminalHost) requireSession(w http.ResponseWriter, r *http.Request, id string) bool {
-	if !sessionNameRe.MatchString(id) || !t.hasSession(id) {
+	if !t.names.MatchString(id) || !t.hasSession(id) {
 		writeError(w, r, http.StatusNotFound, CodeNotFound, fmt.Sprintf("terminal %s is not running", id))
 		return false
 	}
@@ -153,14 +183,14 @@ func isTmuxIdleError(err error, out []byte) bool {
 		strings.Contains(err.Error(), "exit status 1")
 }
 
-// nextSessionID returns the lowest t<n> not in use.
+// nextSessionID returns the lowest <prefix><n> not in use.
 func (t *terminalHost) nextSessionID() (string, error) {
 	names, err := t.listSessionNames()
 	if err != nil {
 		return "", err
 	}
 	for n := 1; ; n++ {
-		id := fmt.Sprintf("t%d", n)
+		id := fmt.Sprintf("%s%d", t.prefix, n)
 		if _, ok := names[id]; !ok {
 			return id, nil
 		}
@@ -177,7 +207,7 @@ type createTerminalResponse struct {
 	Cwd string `json:"cwd"`
 }
 
-// handleCreate is POST /terminals: starts a tmux session in cwd (the dadi home when omitted)
+// handleCreate is POST /terminals: starts a tmux session in cwd (the box tree when omitted)
 // under the requested id, or the lowest free one.
 func (t *terminalHost) handleCreate(w http.ResponseWriter, r *http.Request) {
 	var req createTerminalRequest
@@ -196,7 +226,8 @@ func (t *terminalHost) handleCreate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, created)
 }
 
-// historyDir holds one command history file per terminal tab, named by the tab's id.
+// historyDir holds one command history file per terminal tab, named by the tab's id, in a folder
+// only runAs may read.
 func (t *terminalHost) historyDir() string {
 	return filepath.Join(t.host.stateDir, "web", "terminal-history")
 }
@@ -206,11 +237,8 @@ func (t *terminalHost) historyDir() string {
 // shell's own startup files still run after it.
 func (t *terminalHost) historyEnv(history string) ([]string, error) {
 	dir := t.historyDir()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("mkdir %s: %w", dir, err)
-	}
-	if err := t.host.chownDadi(dir); err != nil {
-		return nil, fmt.Errorf("chown %s: %w", dir, err)
+	if err := t.ownedDir(dir); err != nil {
+		return nil, err
 	}
 	return []string{
 		"-e", "HISTFILE=" + filepath.Join(dir, history),
@@ -228,8 +256,27 @@ func (t *terminalHost) forgetHistory(history string) error {
 	return nil
 }
 
-// create starts a tmux session in cwd (the dadi home when empty) under id, or the lowest
-// free t<n> when id is empty. A non-empty history is the id of the terminal tab whose command
+// ownedDir makes dir, mode 0700, and on the appliance gives it to runAs, so this server's socket
+// and history files are its account's alone.
+func (t *terminalHost) ownedDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("mkdir %s: %w", dir, err)
+	}
+	if !t.host.switchUser {
+		return nil
+	}
+	a, err := lookupAccount(t.runAs)
+	if err != nil {
+		return err
+	}
+	if err := os.Lchown(dir, a.uid, a.gid); err != nil {
+		return fmt.Errorf("chown %s: %w", dir, err)
+	}
+	return nil
+}
+
+// create starts a tmux session in cwd (the box tree when empty) under id, or the lowest free
+// <prefix><n> when id is empty. A non-empty history is the id of the terminal tab whose command
 // history the shell keeps. Bad input and a running id are apiErrors.
 func (t *terminalHost) create(id, cwd, history string) (createTerminalResponse, error) {
 	t.createMu.Lock()
@@ -246,10 +293,13 @@ func (t *terminalHost) create(id, cwd, history string) (createTerminalResponse, 
 	if fi, err := os.Stat(cwd); err != nil || !fi.IsDir() {
 		return createTerminalResponse{}, apiError{http.StatusBadRequest, CodeInvalidRequest, "cwd must be an existing directory"}
 	}
+	if err := t.ownedDir(filepath.Dir(t.socket)); err != nil {
+		return createTerminalResponse{}, err
+	}
 	id = strings.TrimSpace(id)
 	if id != "" {
-		if !sessionNameRe.MatchString(id) {
-			return createTerminalResponse{}, apiError{http.StatusBadRequest, CodeInvalidRequest, "id must be t<n> for a positive integer n"}
+		if !t.names.MatchString(id) {
+			return createTerminalResponse{}, apiError{http.StatusBadRequest, CodeInvalidRequest, "id must be " + t.prefix + "<n> for a positive integer n"}
 		}
 		if t.hasSession(id) {
 			return createTerminalResponse{}, apiError{http.StatusConflict, CodeConflict, "terminal id is already running"}
@@ -313,7 +363,7 @@ func (t *terminalHost) sessionInfo(id string) (terminalInfo, error) {
 	}, nil
 }
 
-// handleList is GET /terminals: every t<n> session, sorted by id. A session whose details
+// handleList is GET /terminals: every session of this server, sorted by id. A session whose details
 // cannot be read is logged with CodeInternal and left out.
 func (t *terminalHost) handleList(w http.ResponseWriter, r *http.Request) {
 	names, err := t.listSessionNames()
@@ -323,7 +373,7 @@ func (t *terminalHost) handleList(w http.ResponseWriter, r *http.Request) {
 	}
 	ids := make([]string, 0, len(names))
 	for id := range names {
-		if sessionNameRe.MatchString(id) {
+		if t.names.MatchString(id) {
 			ids = append(ids, id)
 		}
 	}
@@ -821,7 +871,7 @@ func (t *terminalHost) handleInterrupt(w http.ResponseWriter, r *http.Request) {
 // is a success.
 func (t *terminalHost) handleDelete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if !sessionNameRe.MatchString(id) {
+	if !t.names.MatchString(id) {
 		writeError(w, r, http.StatusNotFound, CodeNotFound, "not_found")
 		return
 	}

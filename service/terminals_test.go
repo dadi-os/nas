@@ -35,6 +35,7 @@ func testTerminalEnv(t *testing.T) (*terminalHost, *http.ServeMux) {
 	}
 	host.runDir = filepath.Join(os.TempDir(), fmt.Sprintf("nas-t-%d-%d", os.Getpid(), time.Now().UnixNano()%1_000_000))
 	host.tmuxSocket = filepath.Join(host.runDir, "tmux.sock")
+	host.userTmuxSocket = filepath.Join(host.runDir, "user", "tmux.sock")
 	if err := os.MkdirAll(host.runDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -42,9 +43,11 @@ func testTerminalEnv(t *testing.T) (*terminalHost, *http.ServeMux) {
 	mux := http.NewServeMux()
 	th.register(mux)
 	t.Cleanup(func() {
-		names, _ := th.listSessionNames()
-		for id := range names {
-			_ = th.tmuxCmd("kill-session", "-t", id).Run()
+		for _, server := range []*terminalHost{th, newUserTerminalHost(host, time.Second)} {
+			names, _ := server.listSessionNames()
+			for id := range names {
+				_ = server.tmuxCmd("kill-session", "-t", id).Run()
+			}
 		}
 		_ = os.RemoveAll(host.runDir)
 	})
@@ -523,6 +526,17 @@ func TestTmuxCmdSlice(t *testing.T) {
 	host.switchUser = false
 	if got := strings.Join(th.tmuxCmd("new-session").Args, " "); got != "tmux -S /run/dadi/tmux.sock new-session" {
 		t.Fatalf("dev argv: %s", got)
+	}
+
+	host.switchUser = true
+	host.userTmuxSocket, host.owner, host.shared = "/run/dadi/user/tmux.sock", "ankur", true
+	user := strings.Join(newUserTerminalHost(host, time.Second).tmuxCmd("new-session").Args, " ")
+	if !strings.Contains(user, "--slice=dadi-terminals.slice") || !strings.Contains(user, "runuser -u ankur -- tmux -S /run/dadi/user/tmux.sock new-session") {
+		t.Fatalf("user new-session argv: %s", user)
+	}
+	host.shared = false
+	if bridge := strings.Join(newUserTerminalHost(host, time.Second).tmuxCmd("ls").Args, " "); !strings.HasPrefix(bridge, "runuser -u dadi -- tmux -S /run/dadi/user/tmux.sock") {
+		t.Fatalf("user tabs under the BRIDGE layout run as dadi: %s", bridge)
 	}
 }
 

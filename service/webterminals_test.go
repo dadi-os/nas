@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -54,7 +55,7 @@ func TestTmuxConnStreamsInputOutputResizeAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := shellTerminals{t: th, runner: runner}
+	st := shellTerminals{user: newUserTerminalHost(th.host, time.Second), helpers: th, runner: runner}
 	id, _, err := st.Create("", "")
 	if err != nil {
 		t.Fatal(err)
@@ -77,7 +78,7 @@ func TestTmuxConnStreamsInputOutputResizeAndReplay(t *testing.T) {
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		out, err := th.tmuxOutput("display-message", "-p", "-t", id, "#{window_width}x#{window_height}")
+		out, err := st.user.tmuxOutput("display-message", "-p", "-t", id, "#{window_width}x#{window_height}")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -105,7 +106,7 @@ func TestTmuxConnStreamsInputOutputResizeAndReplay(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("output did not close after Close")
 	}
-	if !th.hasSession(id) {
+	if !st.user.hasSession(id) {
 		t.Fatal("closing a viewer ended the session")
 	}
 
@@ -149,5 +150,50 @@ func TestTypingIntoAShellSendsItsBytesAndPausesNothing(t *testing.T) {
 	}
 	if sent.String() != "send-keys -t t3 -H 6c 73\n" {
 		t.Fatalf("sent %q", sent.String())
+	}
+}
+
+func TestUserTabsAndHelpersRunOnSeparateTmuxServers(t *testing.T) {
+	th, mux := testTerminalEnv(t)
+	runner, err := helpers.NewRunner(t.TempDir(), "http://unused", helpers.Workspace{Home: t.TempDir(), AsDadi: func(fn func() error) error { return fn() }}, nil, func(helpers.Report) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := shellTerminals{user: newUserTerminalHost(th.host, time.Second), helpers: th, runner: runner}
+	tab, _, err := st.Create("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tab != "u1" {
+		t.Fatalf("user tab session %q, want u1", tab)
+	}
+	code, body := doJSON(t, mux, http.MethodPost, "/terminals", map[string]any{})
+	if code != http.StatusOK || !strings.Contains(string(body), `"id":"t1"`) {
+		t.Fatalf("helper terminal: %d %s", code, body)
+	}
+	if code, body := doJSON(t, mux, http.MethodGet, "/terminals", nil); code != http.StatusOK || strings.Contains(string(body), tab) {
+		t.Fatalf("the helpers' API lists the user's tab: %d %s", code, body)
+	}
+	if code, _ := doJSON(t, mux, http.MethodPost, "/terminals/"+tab+"/exec", map[string]any{"command": "id"}); code != http.StatusNotFound {
+		t.Fatalf("a helper could exec in the user's tab: %d", code)
+	}
+	list, err := st.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := list[tab]; !ok {
+		t.Fatalf("user tab missing from the tab list: %v", list)
+	}
+	if _, ok := list["t1"]; !ok {
+		t.Fatalf("helper shell missing from the tab list: %v", list)
+	}
+	if err := st.Kill(tab); err != nil {
+		t.Fatal(err)
+	}
+	if !th.hasSession("t1") {
+		t.Fatal("killing the user tab ended the helper's shell")
+	}
+	if st.user.socket == th.socket {
+		t.Fatal("the two servers share a socket")
 	}
 }
