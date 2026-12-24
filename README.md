@@ -585,7 +585,7 @@ Headscale is the control plane; Tailscale clients join the mesh. Dev Headscale i
 
 | Method | Path | Body | Success | Errors |
 | --- | --- | --- | --- | --- |
-| `GET` | `/clients` | — | `{ clients: [{ node_name, online, pending, last_seen, ip_addresses }] }` (`pending` is a setup name reserved ~1h until the device joins) | `internal_error` |
+| `GET` | `/clients` | — | `{ clients: [{ node_name, online, pending, last_seen, ip_addresses, os?, relay?, tags? }] }` (`pending` is a setup name reserved ~1h until the device joins). The box's own node is not listed: it is the `Self` of the host tailscaled LocalAPI, matched by hostname or tailscale IP; with no LocalAPI socket (compose dev) nothing is hidden. `POST /provision` still counts its name as taken. `os`, `relay` and `tags` come from the host tailscaled and are omitted for a device it cannot see: `os` is the peer's OS as tailscale reports it (`macOS`, `iOS`, `windows`, `linux`, `android`); `relay` is the DERP region (`"nyc"`) while the peer is active over a relay, `null` when the path is direct, omitted when the peer is idle (no current path); `tags` the peer's ACL tags, omitted when none. LocalAPI exposes no peer client version, so there is no `version`. Older clients ignore the extra keys. | `internal_error` |
 | `POST` | `/provision` | `{ node_name }` | `{ bundle }` (base64 JSON: `control_url`, `auth_key`, `node_name` — small enough for QR) | `invalid_request`, `conflict` (409, name taken or pending), `provision_failed`, `internal_error` |
 | `GET` | `/ca` | — | mesh CA PEM (`application/x-pem-file`) | `not_found`, `internal_error` |
 

@@ -505,3 +505,62 @@ func TestMountPref(t *testing.T) {
 		t.Fatal("expected / < /sysroot < /var")
 	}
 }
+
+func TestClientsCarryHostMeshDetailAndMarkTheBox(t *testing.T) {
+	clients := []meshClient{
+		{NodeName: "os", IPAddresses: []string{"100.64.0.1"}},
+		{NodeName: "mac", IPAddresses: []string{}},
+		{NodeName: "phone", IPAddresses: []string{}},
+		{NodeName: "idle", IPAddresses: []string{}},
+		{NodeName: "unseen", IPAddresses: []string{}},
+	}
+	got := enrichClientsWithHostMesh(clients, []hostMeshPeer{
+		{HostName: "box-renamed", Self: true, Active: true, Online: true, TailscaleIPs: []string{"100.64.0.1"}, OS: "linux", Tags: []string{"tag:box"}},
+		{HostName: "mac", Active: true, OS: "macOS", CurAddr: "192.168.1.5:41641", Relay: "nyc", TailscaleIPs: []string{"100.64.0.2"}},
+		{HostName: "phone", Active: true, OS: "iOS", Relay: "nyc", TailscaleIPs: []string{"100.64.0.3"}},
+		{HostName: "idle", OS: "windows", Relay: "nyc", TailscaleIPs: []string{"100.64.0.4"}},
+	})
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]map[string]any{}
+	for _, r := range rows {
+		byName[r["node_name"].(string)] = r
+	}
+	if !got[indexOf(got, "os")].box {
+		t.Fatal("the box's node is found by the IP of the host's own tailscaled when the names differ")
+	}
+	if r := byName["mac"]; r["os"] != "macOS" || r["relay"] != nil || !hasKey(r, "relay") {
+		t.Fatalf("a direct path is relay null: %v", r)
+	}
+	if r := byName["phone"]; r["os"] != "iOS" || r["relay"] != "nyc" {
+		t.Fatalf("a relayed path names its DERP region: %v", r)
+	}
+	if r := byName["idle"]; r["os"] != "windows" || hasKey(r, "relay") {
+		t.Fatalf("an idle peer has no known path: %v", r)
+	}
+	for _, key := range []string{"os", "relay", "tags", "self", "version"} {
+		if hasKey(byName["unseen"], key) {
+			t.Fatalf("a device the host cannot see keeps today's shape, got %s", key)
+		}
+	}
+	if names := takenNodeNames(got, nil, time.Now()); !nodeNameTaken("os", names) {
+		t.Fatal("provisioning still reserves the box's name")
+	}
+}
+
+func hasKey(m map[string]any, key string) bool { _, ok := m[key]; return ok }
+
+func indexOf(clients []meshClient, name string) int {
+	for i, c := range clients {
+		if c.NodeName == name {
+			return i
+		}
+	}
+	return -1
+}

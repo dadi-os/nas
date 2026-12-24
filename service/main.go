@@ -373,6 +373,25 @@ type meshClient struct {
 	Pending     bool     `json:"pending"`
 	LastSeen    *string  `json:"last_seen"`
 	IPAddresses []string `json:"ip_addresses"`
+	// OS, Relay and Tags come from the host tailscaled and are omitted for a device it cannot see
+	// (or does not report the field for). The peer client version is not exposed by LocalAPI, so
+	// there is no version field.
+	OS    string    `json:"os,omitempty"`
+	Relay *meshPath `json:"relay,omitempty"`
+	Tags  []string  `json:"tags,omitempty"`
+	// box marks the box's own node, which listings leave out; provisioning still counts its name.
+	box bool
+}
+
+// meshPath says how traffic reaches a peer: Relay is the DERP region of a relayed path and empty
+// for a direct one, which is sent as null.
+type meshPath struct{ Relay string }
+
+func (p meshPath) MarshalJSON() ([]byte, error) {
+	if p.Relay == "" {
+		return []byte("null"), nil
+	}
+	return json.Marshal(p.Relay)
 }
 
 type headscaleNode struct {
@@ -383,7 +402,8 @@ type headscaleNode struct {
 	IPAddresses []string `json:"ipAddresses"`
 }
 
-// handleListClients returns Headscale mesh nodes plus unexpired pending setup names.
+// handleListClients returns Headscale mesh nodes plus unexpired pending setup names. The box's own
+// node is not a connected device and is left out.
 func handleListClients(w http.ResponseWriter, r *http.Request, stateDir string) {
 	provisionMu.Lock()
 	defer provisionMu.Unlock()
@@ -404,7 +424,13 @@ func handleListClients(w http.ResponseWriter, r *http.Request, stateDir string) 
 		writeError(w, r, http.StatusInternalServerError, CodeInternal, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"clients": withPendingClients(clients, pending, now)})
+	devices := []meshClient{}
+	for _, c := range withPendingClients(clients, pending, now) {
+		if !c.box {
+			devices = append(devices, c)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"clients": devices})
 }
 
 // listMeshClients runs `headscale nodes list -o json` for every user and maps
@@ -484,6 +510,27 @@ type hostMeshPeer struct {
 	Active       bool
 	TailscaleIPs []string
 	LastSeen     string
+	// Self is true for the box's own node, the Self entry of the host tailscaled status.
+	Self    bool
+	OS      string
+	Relay   string
+	CurAddr string
+	Tags    []string
+}
+
+// path is how traffic reaches the peer: direct (CurAddr set), relayed through a DERP region while
+// it is active without a direct address, and unknown (nil) otherwise, as an idle peer has no
+// current path.
+func (p hostMeshPeer) path() *meshPath {
+	switch {
+	case p.Self:
+		return nil
+	case p.CurAddr != "":
+		return &meshPath{}
+	case p.Active && p.Relay != "":
+		return &meshPath{Relay: p.Relay}
+	}
+	return nil
 }
 
 // enrichClientsWithHostMesh marks a client online when the host data plane still
@@ -496,14 +543,28 @@ func enrichClientsWithHostMesh(clients []meshClient, peers []hostMeshPeer) []mes
 	for _, p := range peers {
 		byName[strings.ToLower(p.HostName)] = p
 	}
+	selfIPs := map[string]bool{}
+	for _, p := range peers {
+		if p.Self {
+			for _, ip := range p.TailscaleIPs {
+				selfIPs[ip] = true
+			}
+		}
+	}
 	seen := make(map[string]struct{}, len(clients))
 	for i := range clients {
 		key := strings.ToLower(clients[i].NodeName)
 		seen[key] = struct{}{}
+		for _, ip := range clients[i].IPAddresses {
+			clients[i].box = clients[i].box || selfIPs[ip]
+		}
 		p, ok := byName[key]
 		if !ok {
 			continue
 		}
+		clients[i].box = p.Self
+		clients[i].OS, clients[i].Tags = p.OS, p.Tags
+		clients[i].Relay = p.path()
 		if p.Online || p.Active {
 			clients[i].Online = true
 		}
@@ -537,6 +598,10 @@ func enrichClientsWithHostMesh(clients []meshClient, peers []hostMeshPeer) []mes
 			Online:      p.Online || p.Active,
 			LastSeen:    lastSeen,
 			IPAddresses: ips,
+			OS:          p.OS,
+			Relay:       p.path(),
+			Tags:        p.Tags,
+			box:         p.Self,
 		})
 	}
 	sort.SliceStable(clients, func(i, j int) bool {
@@ -571,46 +636,36 @@ func readHostMeshPeers() ([]hostMeshPeer, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("localapi status %d", resp.StatusCode)
 	}
+	type localPeer struct {
+		HostName     string   `json:"HostName"`
+		Online       bool     `json:"Online"`
+		Active       bool     `json:"Active"`
+		TailscaleIPs []string `json:"TailscaleIPs"`
+		LastSeen     string   `json:"LastSeen"`
+		OS           string   `json:"OS"`
+		Relay        string   `json:"Relay"`
+		CurAddr      string   `json:"CurAddr"`
+		Tags         []string `json:"Tags"`
+	}
 	var payload struct {
-		Self *struct {
-			HostName     string   `json:"HostName"`
-			Online       bool     `json:"Online"`
-			Active       bool     `json:"Active"`
-			TailscaleIPs []string `json:"TailscaleIPs"`
-			LastSeen     string   `json:"LastSeen"`
-		} `json:"Self"`
-		Peer map[string]struct {
-			HostName     string   `json:"HostName"`
-			Online       bool     `json:"Online"`
-			Active       bool     `json:"Active"`
-			TailscaleIPs []string `json:"TailscaleIPs"`
-			LastSeen     string   `json:"LastSeen"`
-		} `json:"Peer"`
+		Self *localPeer           `json:"Self"`
+		Peer map[string]localPeer `json:"Peer"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return nil, err
 	}
+	peer := func(p localPeer, self bool) hostMeshPeer {
+		return hostMeshPeer{HostName: p.HostName, Online: p.Online, Active: p.Active || self, TailscaleIPs: p.TailscaleIPs, LastSeen: p.LastSeen,
+			Self: self, OS: p.OS, Relay: p.Relay, CurAddr: p.CurAddr, Tags: p.Tags}
+	}
 	out := make([]hostMeshPeer, 0, 1+len(payload.Peer))
 	if payload.Self != nil && strings.TrimSpace(payload.Self.HostName) != "" {
-		out = append(out, hostMeshPeer{
-			HostName:     payload.Self.HostName,
-			Online:       payload.Self.Online,
-			Active:       true,
-			TailscaleIPs: payload.Self.TailscaleIPs,
-			LastSeen:     payload.Self.LastSeen,
-		})
+		out = append(out, peer(*payload.Self, true))
 	}
 	for _, p := range payload.Peer {
-		if strings.TrimSpace(p.HostName) == "" {
-			continue
+		if strings.TrimSpace(p.HostName) != "" {
+			out = append(out, peer(p, false))
 		}
-		out = append(out, hostMeshPeer{
-			HostName:     p.HostName,
-			Online:       p.Online,
-			Active:       p.Active,
-			TailscaleIPs: p.TailscaleIPs,
-			LastSeen:     p.LastSeen,
-		})
 	}
 	return out, nil
 }
