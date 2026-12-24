@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/user"
 	"regexp"
 	"sort"
 	"strconv"
@@ -23,6 +24,8 @@ const (
 	nobodyUID      = 65534
 	tpmStatusPath  = "/var/lib/dadi/tpm.json"
 	sshAllowConfig = "/etc/ssh/sshd_config.d/20-dadi-allow.conf"
+	// boxGroup owns the box tree (/var/home/box); SSH admins and dadi are its members.
+	boxGroup = "box"
 )
 
 var (
@@ -277,8 +280,8 @@ func lookupPasswd(name string) (passwdRecord, bool, error) {
 	return rec, true, nil
 }
 
-// provisionSSHUser creates a wheel SSH user or sets the password on an existing one, and
-// sets the same Samba password so the login also opens the [dadi] share.
+// provisionSSHUser creates an SSH user in wheel and box (the box tree's group) or sets the password
+// on an existing one, and sets the same Samba password so the login also opens the [dadi] share.
 func provisionSSHUser(username, password string) (created bool, err error) {
 	username = strings.TrimSpace(username)
 	if err := validateSSHUsername(username); err != nil {
@@ -296,7 +299,16 @@ func provisionSSHUser(username, password string) (created bool, err error) {
 			return false, errSSHReserved
 		}
 	} else {
-		cmd := exec.Command("useradd", "--create-home", "--groups", "wheel", "--shell", "/bin/bash", username)
+		groups := "wheel," + boxGroup
+		// BRIDGE: a box that has not had the live move may not have group box yet; its admins join it
+		// in that move. Removal step: once every box has group box, always pass wheel,box.
+		var unknown user.UnknownGroupError
+		if _, err := user.LookupGroup(boxGroup); errors.As(err, &unknown) {
+			groups = "wheel"
+		} else if err != nil {
+			return false, fmt.Errorf("lookup group %s: %w", boxGroup, err)
+		}
+		cmd := exec.Command("useradd", "--create-home", "--groups", groups, "--shell", "/bin/bash", username)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return false, fmt.Errorf("useradd: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
