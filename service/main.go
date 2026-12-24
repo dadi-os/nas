@@ -132,22 +132,22 @@ func main() {
 		os.Exit(1)
 	}
 	var runnerRef atomic.Pointer[helpers.Runner]
-	haltAgent := func(agent string) {
+	retireAgent := func(agent string) {
 		if r := runnerRef.Load(); r != nil {
-			r.InterruptAgent(agent)
+			r.RetireAgent(agent)
 		}
 	}
 	stopWeb := make(chan struct{})
 	webDir := filepath.Join(state.dir, "web")
 	webGate := web.NewGate(writeError)
-	webUp, webErr := startWeb(webDir, browserCgroup, host, changes, haltAgent, webGate, rtcPort, rtcInterfaces, stopWeb)
-	var browserKit helpers.TabKit
+	webUp, webErr := startWeb(webDir, browserCgroup, host, changes, retireAgent, webGate, rtcPort, rtcInterfaces, stopWeb)
 	var terminalTabs terminal.Tabs
+	var kits []helpers.Kit
 	if webErr != nil {
 		slog.Error("browser unavailable; every other Nas function keeps running", "code", web.CodeWebUnavailable, "err", webErr)
 		webGate.Fail(webErr)
 	} else {
-		browserKit = webUp.kit(host, chaaviURL, siteProfiles)
+		kits = append(kits, webUp.kit(host, chaaviURL, siteProfiles))
 		terminalTabs = webUp.manager
 	}
 	terminalKit, err := terminal.New(selfURL(listen), chaaviURL, host.homeDir, terminalTabs)
@@ -155,8 +155,8 @@ func main() {
 		slog.Error(err.Error(), "code", CodeInternal)
 		os.Exit(1)
 	}
-	kits := []helpers.Kit{terminalKit}
-	helperRunner, err := helpers.NewRunner(filepath.Join(state.dir, "helpers"), dwarURL, helpers.Workspace{Home: host.homeDir, AsDadi: host.asDadi}, kits, browserKit, changes.publishReport)
+	kits = append(kits, terminalKit)
+	helperRunner, err := helpers.NewRunner(filepath.Join(state.dir, "helpers"), dwarURL, helpers.Workspace{Home: host.homeDir, AsDadi: host.asDadi}, kits, changes.publishReport)
 	if err != nil {
 		slog.Error(err.Error(), "code", CodeInternal)
 		os.Exit(1)

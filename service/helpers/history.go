@@ -15,13 +15,6 @@ type Image struct {
 	Data      string
 }
 
-// imageKit is implemented by a kit with a tool that returns a picture, which reaches the model
-// as an image block in the tool's result.
-type imageKit interface {
-	// CallImage is Call with the picture the tool took, nil when it took none.
-	CallImage(t *Task, name string, input json.RawMessage) (string, *Image, error)
-}
-
 // resultContent is the content of a tool result: its text, with the picture after it when
 // there is one.
 func resultContent(text string, img *Image) any {

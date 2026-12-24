@@ -39,7 +39,7 @@ func (s shellTerminals) Kill(id string) error { return s.t.kill(id, true) }
 
 // Helper is the status of the task whose shell is session id, with its run while it works.
 func (s shellTerminals) Helper(id string) (web.HelperState, bool) {
-	status, driving, ok := s.runner.Holder("terminal", id)
+	status, driving, ok := s.runner.Holder(helpers.TerminalKind, id)
 	state := web.HelperState{Status: string(status)}
 	if driving != nil {
 		state.Driving = &web.Driving{Task: driving.Task, Since: driving.Since, Instruction: driving.Instruction}

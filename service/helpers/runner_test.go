@@ -2,6 +2,7 @@ package helpers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,17 +21,16 @@ func testWorkspace(t *testing.T) Workspace {
 	return Workspace{Home: t.TempDir(), AsDadi: func(fn func() error) error { return fn() }}
 }
 
-// fakeKit is a Kit that records wakes, sleeps and calls; Call signals started, then blocks on
-// gate, when they are set.
+// fakeKit is a terminal Kit that records wakes, sleeps, closes and calls; Call signals started,
+// then blocks on gate, when they are set.
 type fakeKit struct {
 	mu     sync.Mutex
 	wakes  int
 	sleeps int
-	halts  int
+	closes int
 	// interrupts counts Interrupt calls.
 	interrupts int
 	calls      []string
-	room       func() bool
 	gate       chan struct{}
 	started    chan struct{}
 	// wakeGate, when set, holds every Wake until it is closed.
@@ -38,7 +38,7 @@ type fakeKit struct {
 	// sleepGate, when set, holds every Sleep until it is closed; sleeping reports each Sleep that began.
 	sleepGate chan struct{}
 	sleeping  chan struct{}
-	// idle, when set, is IdleSleep; it is a minute otherwise.
+	// idle, when set, is how long a task idles before Expired; it is a minute otherwise.
 	idle time.Duration
 	// tabs, when set, has Wake give the task the tab t-<id> and Sleep take it away.
 	tabs bool
@@ -47,19 +47,23 @@ type fakeKit struct {
 func (k *fakeKit) sleepCount() int { k.mu.Lock(); defer k.mu.Unlock(); return k.sleeps }
 func (k *fakeKit) wakeCount() int  { k.mu.Lock(); defer k.mu.Unlock(); return k.wakes }
 
-func (k *fakeKit) Kind() string    { return "terminal" }
+func (k *fakeKit) Kind() string    { return TerminalKind }
 func (k *fakeKit) Charter() string { return "charter" }
 func (k *fakeKit) Tools() []ToolSpec {
 	return []ToolSpec{{Name: "run", InputSchema: map[string]any{"type": "object"}}}
 }
-func (k *fakeKit) IdleSleep() time.Duration {
+func (k *fakeKit) Expired(_ *Task, idle time.Duration) bool {
 	if k.idle != 0 {
-		return k.idle
+		return idle > k.idle
 	}
-	return time.Minute
+	return idle > time.Minute
 }
-func (k *fakeKit) State(t *Task) string { return "cwd /home" }
-func (k *fakeKit) Wake(t *Task) error {
+func (k *fakeKit) Drive(*Task, *Driving)    {}
+func (k *fakeKit) TakeHosts(*Task) []string { return nil }
+func (k *fakeKit) Address(*Task) string     { return "" }
+func (k *fakeKit) State(t *Task) string     { return "cwd /home" }
+func (k *fakeKit) closeCount() int          { k.mu.Lock(); defer k.mu.Unlock(); return k.closes }
+func (k *fakeKit) Wake(t *Task, _ Where) error {
 	if k.wakeGate != nil {
 		<-k.wakeGate
 	}
@@ -93,14 +97,14 @@ func (k *fakeKit) Interrupt(t *Task) error {
 	k.mu.Unlock()
 	return nil
 }
-func (k *fakeKit) Halt(t *Task) error { k.mu.Lock(); k.halts++; k.mu.Unlock(); return nil }
-func (k *fakeKit) Room() (bool, error) {
-	if k.room == nil {
-		return true, nil
-	}
-	return k.room(), nil
+func (k *fakeKit) Close(t *Task) error {
+	k.mu.Lock()
+	k.closes++
+	k.mu.Unlock()
+	t.Tab = ""
+	return nil
 }
-func (k *fakeKit) Call(t *Task, name string, input json.RawMessage) (string, error) {
+func (k *fakeKit) Call(_ context.Context, t *Task, name string, input json.RawMessage) (string, *Image, error) {
 	if k.started != nil {
 		k.started <- struct{}{}
 	}
@@ -110,7 +114,7 @@ func (k *fakeKit) Call(t *Task, name string, input json.RawMessage) (string, err
 	k.mu.Lock()
 	k.calls = append(k.calls, name+" "+string(input))
 	k.mu.Unlock()
-	return "ok " + string(input), nil
+	return "ok " + string(input), nil, nil
 }
 
 // fakeDwar answers each /chat/complete call with the next scripted content and records the
@@ -161,7 +165,7 @@ func newTestRunner(t *testing.T, kit Kit, dwar *fakeDwar) (*Runner, chan Report,
 	t.Helper()
 	dir := t.TempDir()
 	reports := make(chan Report, 16)
-	r, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, nil, func(rep Report) { reports <- rep })
+	r, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, func(rep Report) { reports <- rep })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,17 +258,17 @@ func TestHelperAskThenAnswerContinuesTheSameHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	asked := waitReport(t, reports)
-	if asked.State != "needs_input" || asked.Text != "need the 6-digit code" {
+	if asked.State != StateNeeds || asked.Text != "need the 6-digit code" {
 		t.Fatalf("ask report %+v", asked)
 	}
 	if got, _ := r.Get("terminal", view.ID); got.Status != StatusAsking {
 		t.Fatalf("status %s", got.Status)
 	}
-	if _, err := r.Steer("terminal", view.ID, "agent-b", "865353"); err != nil {
+	if _, err := r.Steer("terminal", view.ID, "agent-a", "865353"); err != nil {
 		t.Fatal(err)
 	}
 	done := waitReport(t, reports)
-	if done.State != "done" || done.AgentID != "agent-b" {
+	if done.State != "done" || done.AgentID != "agent-a" {
 		t.Fatalf("done report %+v", done)
 	}
 	second := dwar.requests[1]
@@ -350,31 +354,6 @@ func TestIdleTasksSleepWakeOnSteerAndAreForgotten(t *testing.T) {
 	}
 }
 
-func TestWakeSleepsTheLongestIdleWhenMemoryIsShort(t *testing.T) {
-	awake := 0
-	kit := &fakeKit{}
-	kit.room = func() bool { return awake < 1 }
-	dwar := &fakeDwar{script: [][]Block{
-		{use("u1", "finish", map[string]any{"answer": "one"})},
-		{use("u2", "finish", map[string]any{"answer": "two"})},
-	}}
-	r, reports, _ := newTestRunner(t, kit, dwar)
-	first, err := r.Start("terminal", "agent-a", "one", Where{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitReport(t, reports)
-	awake = 1
-	kit.room = func() bool { return kit.sleeps >= 1 }
-	if _, err := r.Start("terminal", "agent-b", "two", Where{}); err != nil {
-		t.Fatal(err)
-	}
-	waitReport(t, reports)
-	if got, _ := r.Get("terminal", first.ID); got.Status != StatusAsleep {
-		t.Fatalf("longest-idle task not put to sleep: %s", got.Status)
-	}
-}
-
 func TestTasksReloadAsleepAfterRestart(t *testing.T) {
 	kit := &fakeKit{}
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "done"})}}}
@@ -384,7 +363,7 @@ func TestTasksReloadAsleepAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitReport(t, reports)
-	reloaded, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, nil, func(Report) {})
+	reloaded, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, func(Report) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -498,7 +477,9 @@ func TestTextOnlyTurnsAreNudgedNeverFailed(t *testing.T) {
 	}
 }
 
-func TestHaltEndsAWorkingTaskAndALaterSteerRevivesItWithItsHistory(t *testing.T) {
+// TestHaltInterruptsAWorkingTaskClosesItAndALaterSteerWakesItWithItsHistory covers the BRIDGE halt:
+// the loop is interrupted, the resource closed, waiting steers dropped, and the task asleep.
+func TestHaltInterruptsAWorkingTaskClosesItAndALaterSteerWakesItWithItsHistory(t *testing.T) {
 	kit := &fakeKit{gate: make(chan struct{}), started: make(chan struct{}, 4)}
 	dwar := &fakeDwar{script: [][]Block{
 		{use("u1", "run", map[string]any{"command": "one"})},
@@ -510,48 +491,40 @@ func TestHaltEndsAWorkingTaskAndALaterSteerRevivesItWithItsHistory(t *testing.T)
 		t.Fatal(err)
 	}
 	<-kit.started
-	if _, err := r.Steer("terminal", view.ID, "agent-b", "while it works"); err != nil {
+	if _, err := r.Steer("terminal", view.ID, "agent-a", "while it works"); err != nil {
 		t.Fatal(err)
 	}
-	halted, err := r.Halt("terminal", view.ID)
-	if err != nil {
+	if _, err := r.Halt("terminal", view.ID); err != nil {
 		t.Fatal(err)
 	}
-	if halted.Status != StatusStopped || kit.halts != 1 || halted.Resource != "" {
-		t.Fatalf("status %s, halts %d, resource %q", halted.Status, kit.halts, halted.Resource)
-	}
-	rep := waitReport(t, reports)
-	if rep.State != "stopped" || !strings.Contains(rep.Text, "1 steer(s)") || !strings.Contains(rep.Text, "cwd /home") {
-		t.Fatalf("report %+v", rep)
+	if kit.closeCount() != 1 || kit.interrupts != 1 {
+		t.Fatalf("closes %d, interrupts %d", kit.closeCount(), kit.interrupts)
 	}
 	close(kit.gate)
-	time.Sleep(200 * time.Millisecond)
-	if got, _ := r.Get("terminal", view.ID); got.Status != StatusStopped {
-		t.Fatalf("the loop revived a stopped task: %s", got.Status)
+	rep := waitReport(t, reports)
+	if rep.State != StateInterrupted || !strings.HasPrefix(rep.Text, ReasonStopped) || !strings.Contains(rep.Text, "1 steer(s)") {
+		t.Fatalf("report %+v", rep)
 	}
+	waitStatus(t, r, "terminal", view.ID, StatusAsleep)
 	if len(dwar.requests) != 1 {
 		t.Fatalf("the stopped loop took another step: %d requests", len(dwar.requests))
 	}
 	if _, err = r.Steer("terminal", view.ID, "agent-a", "are you there"); err != nil {
-		t.Fatalf("steer of a stopped task: %v", err)
+		t.Fatalf("steer of a halted task: %v", err)
 	}
 	if rep := waitReport(t, reports); rep.State != "done" || rep.Text != "back at it" {
-		t.Fatalf("revived report %+v", rep)
+		t.Fatalf("woken report %+v", rep)
 	}
-	if kit.wakes != 2 {
-		t.Fatalf("a steer did not wake a stopped task: %d wakes", kit.wakes)
+	if kit.wakeCount() != 2 {
+		t.Fatalf("a steer did not wake a halted task: %d wakes", kit.wakeCount())
 	}
-	revived := fmt.Sprint(dwar.requests[1].Messages)
-	if !strings.Contains(revived, "[Steer from agent-a]\njob") || !strings.Contains(revived, "are you there") {
-		t.Fatalf("the revived task lost its earlier transcript: %s", revived)
-	}
-	got, err := r.Get("terminal", view.ID)
-	if err != nil || got.Status != StatusIdle {
-		t.Fatalf("revived task %+v %v", got, err)
+	woken := fmt.Sprint(dwar.requests[1].Messages)
+	if !strings.Contains(woken, "[Steer from agent-a]\njob") || !strings.Contains(woken, "are you there") || strings.Contains(woken, "while it works") {
+		t.Fatalf("the woken task lost its transcript or read a dropped steer: %s", woken)
 	}
 }
 
-func TestHaltOfAnIdleOrStoppedTaskIsQuietAndRepeatable(t *testing.T) {
+func TestHaltOfAnIdleOrAsleepTaskIsQuietAndRepeatable(t *testing.T) {
 	kit := &fakeKit{}
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "x"})}}}
 	r, reports, dir := newTestRunner(t, kit, dwar)
@@ -563,7 +536,7 @@ func TestHaltOfAnIdleOrStoppedTaskIsQuietAndRepeatable(t *testing.T) {
 	waitStatus(t, r, "terminal", view.ID, StatusIdle)
 	for i := 0; i < 2; i++ {
 		halted, err := r.Halt("terminal", view.ID)
-		if err != nil || halted.Status != StatusStopped {
+		if err != nil || halted.Status != StatusAsleep {
 			t.Fatalf("halt %d: %+v %v", i, halted, err)
 		}
 	}
@@ -572,15 +545,15 @@ func TestHaltOfAnIdleOrStoppedTaskIsQuietAndRepeatable(t *testing.T) {
 		t.Fatalf("an idle task's halt reported %+v", rep)
 	default:
 	}
-	if kit.halts != 1 {
-		t.Fatalf("halts %d: the repeat killed a resource the task no longer holds", kit.halts)
+	if kit.closeCount() != 1 || kit.interrupts != 0 {
+		t.Fatalf("closes %d, interrupts %d: the repeat closed a resource the task no longer holds", kit.closeCount(), kit.interrupts)
 	}
-	reloaded, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, nil, func(Report) {})
+	reloaded, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, func(Report) {})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := reloaded.Get("terminal", view.ID); err != nil || got.Status != StatusStopped {
-		t.Fatalf("stopped task after restart: %+v %v", got, err)
+	if got, err := reloaded.Get("terminal", view.ID); err != nil || got.Status != StatusAsleep {
+		t.Fatalf("halted task after restart: %+v %v", got, err)
 	}
 }
 
@@ -617,7 +590,7 @@ func TestInterruptCancelsTheCommandEndsTheRunWithTheReportAndKeepsTheShell(t *te
 	if rep := waitReport(t, reports); rep.State != "done" || rep.Text != "next steer" {
 		t.Fatalf("next report %+v", rep)
 	}
-	if text := fmt.Sprint(dwar.requests[1].Messages); !strings.Contains(text, "[not run] Ankur interrupted") || kit.wakeCount() != 1 {
+	if text := fmt.Sprint(dwar.requests[1].Messages); !strings.Contains(text, notRun) || kit.wakeCount() != 1 {
 		t.Fatalf("the skipped call was not answered as not run, or the shell was woken again: %s", text)
 	}
 }
@@ -720,7 +693,7 @@ func TestSteerRouteRevivesAHaltedTask(t *testing.T) {
 		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
 		return rec
 	}
-	if rec := post("/tasks/terminal/"+view.ID+"/halt", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"stopped"`) {
+	if rec := post("/tasks/terminal/"+view.ID+"/halt", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"asleep"`) {
 		t.Fatalf("halt %d %s", rec.Code, rec.Body)
 	}
 	rec := post("/tasks/terminal/"+view.ID+"/steer", `{"agent_id":"agent-a","message":"hi"}`)
@@ -735,16 +708,17 @@ func TestSteerRouteRevivesAHaltedTask(t *testing.T) {
 	}
 }
 
-// TestLongFinishIsDeliveredWithItsDetailAsAFile finishes with a 5,000-character answer and a
-// detail: nothing is refused, the report carries the answer inline and the path of the file
-// holding the detail.
-func TestLongFinishIsDeliveredWithItsDetailAsAFile(t *testing.T) {
+// TestALongAnswerIsCutAndHandedOverWholeBeforeItsDetail finishes with a 5,000-character answer and a
+// detail: the report carries the first resultChars characters, and the detail file holds the whole
+// answer followed by the detail.
+func TestALongAnswerIsCutAndHandedOverWholeBeforeItsDetail(t *testing.T) {
 	long := strings.Repeat("x", 5_000)
-	dwar := &fakeDwar{script: [][]Block{{use("f", "finish", map[string]any{"answer": long, "detail": "page text\nsecond line"})}}}
+	dwar := &fakeDwar{script: [][]Block{{use("f", "finish", map[string]any{"state": "done", "answer": long, "detail": "page text\nsecond line",
+		"not_read": []any{map[string]any{"source": "a.example", "symptom": "captcha"}}})}}}
 	work := testWorkspace(t)
 	dir := t.TempDir()
 	reports := make(chan Report, 4)
-	r, err := NewRunner(dir, dwar.server(t).URL, work, []Kit{&fakeKit{}}, nil, func(rep Report) { reports <- rep })
+	r, err := NewRunner(dir, dwar.server(t).URL, work, []Kit{&fakeKit{}}, func(rep Report) { reports <- rep })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -753,13 +727,14 @@ func TestLongFinishIsDeliveredWithItsDetailAsAFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	rep := waitReport(t, reports)
-	if rep.State != "done" || rep.Text != long || len(dwar.requests) != 1 {
-		t.Fatalf("state %s, %d answer characters, %d requests", rep.State, len(rep.Text), len(dwar.requests))
+	want := strings.Repeat("x", resultChars) + "… (the rest is in the detail file)\nNot read: a.example: captcha"
+	if rep.State != "done" || rep.Text != want || len(dwar.requests) != 1 {
+		t.Fatalf("state %s, text %q, %d requests", rep.State, rep.Text, len(dwar.requests))
 	}
 	if filepath.Dir(rep.Detail) != filepath.Join(work.Home, WorkDir, view.ID) {
 		t.Fatalf("detail at %s", rep.Detail)
 	}
-	if got, err := os.ReadFile(rep.Detail); err != nil || string(got) != "page text\nsecond line" {
+	if got, err := os.ReadFile(rep.Detail); err != nil || string(got) != long+"\n\npage text\nsecond line" {
 		t.Fatalf("detail file %q %v", got, err)
 	}
 }
@@ -795,31 +770,26 @@ func TestNotReadRendersOneLinePerSource(t *testing.T) {
 	}
 }
 
-// TestDetailThatCannotBeSavedIsAnErrorTheHelperSees answers the finish with the failure and
-// takes the next finish.
-func TestDetailThatCannotBeSavedIsAnErrorTheHelperSees(t *testing.T) {
-	dwar := &fakeDwar{script: [][]Block{
-		{use("f1", "finish", map[string]any{"answer": "a", "detail": "long"})},
-		{use("f2", "finish", map[string]any{"answer": "a"})},
-	}}
+// TestADetailThatCannotBeSavedIsSaidInTheReport delivers the report with the failure named.
+func TestADetailThatCannotBeSavedIsSaidInTheReport(t *testing.T) {
+	dwar := &fakeDwar{script: [][]Block{{use("f1", "finish", map[string]any{"answer": "a", "detail": "long"})}}}
 	reports := make(chan Report, 4)
 	work := Workspace{Home: t.TempDir(), AsDadi: func(func() error) error { return errors.New("disk full") }}
-	r, err := NewRunner(t.TempDir(), dwar.server(t).URL, work, []Kit{&fakeKit{}}, nil, func(rep Report) { reports <- rep })
+	r, err := NewRunner(t.TempDir(), dwar.server(t).URL, work, []Kit{&fakeKit{}}, func(rep Report) { reports <- rep })
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.Start("terminal", "agent-a", "list", Where{}); err != nil {
 		t.Fatal(err)
 	}
-	waitReport(t, reports)
-	if len(dwar.requests) != 2 || !strings.Contains(fmt.Sprint(dwar.requests[1].Messages), "detail was not saved: disk full") {
-		t.Fatalf("%d requests; the failure did not reach the helper", len(dwar.requests))
+	if rep := waitReport(t, reports); rep.Detail != "" || !strings.Contains(rep.Text, "its detail could not be saved: disk full") {
+		t.Fatalf("report %+v", rep)
 	}
 }
 
-// TestALongSteerOfNewPagesIsNeverCutShort lets a helper take 25 turns that each read something
-// new: no turn budget ends it, it keeps every tool, and no stall fact is added.
-func TestALongSteerOfNewPagesIsNeverCutShort(t *testing.T) {
+// TestALongSteerOfNewPagesUnderTheCeilingRunsToItsFinish lets a helper take 25 turns that each
+// read something new: it keeps every tool, and no stall fact is added.
+func TestALongSteerOfNewPagesUnderTheCeilingRunsToItsFinish(t *testing.T) {
 	var script [][]Block
 	for i := 1; i <= 25; i++ {
 		script = append(script, []Block{use(fmt.Sprintf("u%d", i), "run", map[string]any{"command": fmt.Sprintf("page %d", i)})})
@@ -843,8 +813,8 @@ func TestALongSteerOfNewPagesIsNeverCutShort(t *testing.T) {
 // failKit is a kit whose every call fails.
 type failKit struct{ fakeKit }
 
-func (k *failKit) Call(t *Task, name string, input json.RawMessage) (string, error) {
-	return "", errors.New("click timed out")
+func (k *failKit) Call(context.Context, *Task, string, json.RawMessage) (string, *Image, error) {
+	return "", nil, errors.New("click timed out")
 }
 
 // TestAHelperLoopingOnTheSameFailureGetsTheNoProgressFactOnce adds the fact after the third
@@ -1008,26 +978,18 @@ func TestPromptOverTheLimitLosesWholeOldTurnsAndKeepsOpenSteers(t *testing.T) {
 	}
 }
 
-func TestStatusAndHoldsReadATaskWithoutItsResource(t *testing.T) {
+func TestHolderFindsALoadedTaskByItsResource(t *testing.T) {
 	dir := t.TempDir()
-	saved := fmt.Sprintf(`{"id":"cccc3333","kind":"terminal","status":"idle","resource":"t4","last_activity":%q,"last_report":{"seq":7,"task":"task/terminal/cccc3333"},"memo":{},"history":[],"result_sizes":{},"result_order":[],"cleared":{}}`, time.Now().UTC().Format(time.RFC3339))
+	saved := fmt.Sprintf(`{"id":"cccc3333","kind":"terminal","owner":"agent-a","status":"idle","resource":"t4","last_activity":%q,"last_report":{"seq":7,"task":"task/terminal/cccc3333"},"memo":{},"history":[],"result_sizes":{},"result_order":[],"cleared":{}}`, time.Now().UTC().Format(time.RFC3339))
 	if err := os.WriteFile(dir+"/terminal-cccc3333.json", []byte(saved), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	kit := &fakeKit{}
-	r, err := NewRunner(dir, "http://unused", testWorkspace(t), []Kit{kit}, nil, func(Report) {})
+	r, err := NewRunner(dir, "http://unused", testWorkspace(t), []Kit{&fakeKit{}}, func(Report) {})
 	if err != nil {
 		t.Fatal(err)
 	}
-	status, seq, err := r.Status("terminal", "cccc3333")
-	if err != nil || status != StatusAsleep || seq != 7 {
-		t.Fatalf("%q %d %v", status, seq, err)
-	}
-	for _, missing := range [][2]string{{"terminal", "nope"}, {"browser", "nope"}, {"unknown", "x"}} {
-		var e Error
-		if _, _, err := r.Status(missing[0], missing[1]); !errors.As(err, &e) || e.Status != http.StatusNotFound {
-			t.Fatalf("%v: %v", missing, err)
-		}
+	if got, err := r.Get("terminal", "cccc3333"); err != nil || got.Status != StatusAsleep || got.LastReport.Seq != 7 || got.State != "" {
+		t.Fatalf("%+v %v", got, err)
 	}
 	holds := func(kind, resource string) bool { _, _, ok := r.Holder(kind, resource); return ok }
 	if !holds("terminal", "t4") || holds("terminal", "t5") || holds("terminal", "") || holds("browser", "t4") {
@@ -1099,7 +1061,7 @@ func TestStoredBoxLinksAreRewrittenOnceAtLoad(t *testing.T) {
 	if err := os.WriteFile(other, plain, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, nil, func(Report) {}); err != nil {
+	if _, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, func(Report) {}); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := os.ReadFile(file)
@@ -1109,7 +1071,7 @@ func TestStoredBoxLinksAreRewrittenOnceAtLoad(t *testing.T) {
 	if untouched, _ := os.ReadFile(other); !bytes.Equal(untouched, plain) {
 		t.Fatalf("a file without box links changed: %s", untouched)
 	}
-	if _, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, nil, func(Report) {}); err != nil {
+	if _, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, func(Report) {}); err != nil {
 		t.Fatal(err)
 	}
 	if again, _ := os.ReadFile(file); !bytes.Equal(again, got) {

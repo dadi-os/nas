@@ -5,6 +5,7 @@ package terminal
 
 import (
 	"bytes"
+	"context"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -81,18 +82,25 @@ func New(nasURL, chaaviURL, home string, tabs Tabs) (*Kit, error) {
 	return &Kit{tabs: tabs, nas: nasURL, chaavi: chaaviURL, vault: vault.New(chaaviURL), home: home, charter: strings.Join(parts, "\n\n"), http: &http.Client{Timeout: (maxTimeout + 30) * time.Second}}, nil
 }
 
-// Kind is "terminal".
-func (k *Kit) Kind() string { return "terminal" }
+// Kind is helpers.TerminalKind.
+func (k *Kit) Kind() string { return helpers.TerminalKind }
 
 // Charter is charter.md followed by the doctrine files.
 func (k *Kit) Charter() string { return k.charter }
 
-// IdleSleep is an agent tab's lifetime, one hour: a terminal task's shell, like an agent tab,
-// closes an hour after the last action on it by its helper, its agent or Ankur.
-func (k *Kit) IdleSleep() time.Duration { return web.AgentTabLifetime }
+// Expired reports whether t's shell has been idle an agent tab's lifetime, one hour: a terminal
+// task's shell, like an agent tab, closes an hour after the last action on it by its helper or its
+// agent.
+func (k *Kit) Expired(_ *helpers.Task, idle time.Duration) bool { return idle > web.AgentTabLifetime }
 
-// Room is always true: a shell costs next to nothing.
-func (k *Kit) Room() (bool, error) { return true, nil }
+// Drive does nothing: the shell's tab reads the task's loop through the runner's Holder.
+func (k *Kit) Drive(*helpers.Task, *helpers.Driving) {}
+
+// TakeHosts is nil: a shell navigates no pages.
+func (k *Kit) TakeHosts(*helpers.Task) []string { return nil }
+
+// Address is "": a shell shows no page.
+func (k *Kit) Address(*helpers.Task) string { return "" }
 
 // call sends a JSON request to url and decodes a 2xx answer into out (when non-nil). Any
 // other answer is an error carrying the service's message.
@@ -140,9 +148,9 @@ func (k *Kit) call(method, url string, body, out any, opts ...func(*http.Request
 	return json.Unmarshal(raw, out)
 }
 
-// Wake opens a shell for t in its working directory (the dadi home when it has none),
+// Wake opens a shell for t in where's directory, else its own (the dadi home when it has none),
 // closing the shell it had before sleep or a Nas restart if it still runs.
-func (k *Kit) Wake(t *helpers.Task) error {
+func (k *Kit) Wake(t *helpers.Task, where helpers.Where) error {
 	if t.Resource != "" {
 		if err := k.Sleep(t); err != nil {
 			return err
@@ -153,7 +161,9 @@ func (k *Kit) Wake(t *helpers.Task) error {
 		Cwd string `json:"cwd"`
 	}
 	body := map[string]string{}
-	if t.Cwd != "" {
+	if where.Cwd != "" {
+		body["cwd"] = where.Cwd
+	} else if t.Cwd != "" {
 		body["cwd"] = t.Cwd
 	}
 	if err := k.call(http.MethodPost, k.nas+"/terminals", body, &created); err != nil {
@@ -200,9 +210,9 @@ func (k *Kit) closeTab(t *helpers.Task) error {
 	return nil
 }
 
-// Halt kills t's shell and every process under it, background jobs included. A task whose
-// shell is gone has nothing to kill.
-func (k *Kit) Halt(t *helpers.Task) error {
+// Close kills t's shell and every process under it, background jobs included, and removes its
+// tab. A task whose shell is gone has nothing to kill.
+func (k *Kit) Close(t *helpers.Task) error {
 	if t.Resource == "" {
 		return nil
 	}
@@ -335,8 +345,14 @@ func (k *Kit) Tools() []helpers.ToolSpec {
 	}
 }
 
-// Call runs one tool on t.
-func (k *Kit) Call(t *helpers.Task, name string, input json.RawMessage) (string, error) {
+// Call runs one tool on t; no tool takes a picture.
+func (k *Kit) Call(_ context.Context, t *helpers.Task, name string, input json.RawMessage) (string, *helpers.Image, error) {
+	out, err := k.dispatch(t, name, input)
+	return out, nil, err
+}
+
+// dispatch runs the named tool.
+func (k *Kit) dispatch(t *helpers.Task, name string, input json.RawMessage) (string, error) {
 	var in struct {
 		Command    string       `json:"command"`
 		Cwd        string       `json:"cwd"`
@@ -436,7 +452,7 @@ func (k *Kit) run(t *helpers.Task, command, cwd string, timeout int, background 
 		return "", err
 	}
 	if res.ShellEnded {
-		if err := k.Wake(t); err != nil {
+		if err := k.Wake(t, helpers.Where{}); err != nil {
 			return "", fmt.Errorf("shell unresponsive after the command was killed, and a new shell could not start: %w", err)
 		}
 		for key := range t.Notes() {

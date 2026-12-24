@@ -1,11 +1,13 @@
-// Package helpers runs Dadi's browser and terminal helpers: one model loop per task, on
-// Dwar's /chat/complete, operating one browser or one shell for whichever agent steers it.
-// A helper is not an agent. Its charter and tools come from its kind (see the browser and
-// terminal packages); everything about the job comes in the steer.
+// Package helpers runs Dadi's helpers: one model loop per task, on Dwar's /chat/complete,
+// operating one resource for the agent that owns the task. A browser helper works one tab and a
+// terminal helper one shell; the loop, statuses, reports, routes and lifecycle are the same for
+// both, and the resource is a Kit. A helper is not an agent. Its charter and tools come from its
+// kind (see the browser and terminal packages); everything about the job comes in the steer.
 package helpers
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -23,12 +25,32 @@ import (
 	"time"
 )
 
+// The kinds of helper.
+const (
+	BrowserKind  = "browser"
+	TerminalKind = "terminal"
+)
+
+// knownKinds are the kinds a stored task may have; a kind whose kit did not start is loaded and
+// listed, but cannot wake.
+var knownKinds = map[string]bool{BrowserKind: true, TerminalKind: true}
+
 const (
 	// forgetAfter is how long a task may sit idle before its history is dropped and its id
 	// retired (the 24 hours Ankur agreed, 2026-10-29).
 	forgetAfter = 24 * time.Hour
 	// sweepInterval is how often tasks are checked for sleep and forgetting.
 	sweepInterval = 30 * time.Second
+	// stepCeiling is how many model turns one stretch of work may take, counted afresh when a
+	// steer joins it, before it ends did_not_finish.
+	stepCeiling = 60
+	// resultChars is the longest a report's answer is, about what an agent reads at a glance;
+	// a longer answer is cut and handed over whole as the detail file.
+	resultChars = 600
+	// instructionChars is how much of a steer the tab's driving field carries.
+	instructionChars = 500
+	// interruptWait is how long retiring an agent waits for each loop it stopped to end.
+	interruptWait = 20 * time.Second
 	// resultsMaxChars and keptResultChars bound a helper's history: once its tool results
 	// pass resultsMaxChars, all but the newest keptResultChars of them read as a short
 	// cleared receipt.
@@ -54,8 +76,10 @@ const (
 	// noProgressAfter is how many turns in a row without new information bring the
 	// [no progress] fact, which tells the helper what it has seen and never what to do about it.
 	noProgressAfter = 3
-	// notRun is the result of a tool call the helper asked for after Ankur interrupted it.
-	notRun = "[not run] Ankur interrupted before this ran. Look again before you act."
+	// notRun is the result of a tool call the helper asked for after its work was interrupted.
+	notRun = "[not run] The work was interrupted before this ran. Look again before you act."
+	// notAfterEnd is the result of a tool call that came after the finish or ask that ended a turn.
+	notAfterEnd = "[not run] It came after the call that ended your work."
 	// purposeChars is how much of a task's purpose its view shows.
 	purposeChars = 120
 	// logLimitDefault and logLimitMax are the default and largest page of a task's log.
@@ -66,9 +90,29 @@ const (
 	textTurn        = "[continue] Text you write reaches no one. Take the next step with a tool, call ask for something only the steering agent can give, or call finish with the result."
 )
 
-// Status is where a task stands: its helper is working, idle after a finish, waiting on an
-// answer it asked for, or asleep with its resource stopped and its history kept, or stopped for
-// good by Halt.
+// Report states: what a stretch of work ended in.
+const (
+	StateDone   = "done"
+	StateNeeds  = "needs"
+	StateFailed = "failed"
+	// StateDidNotFinish is a stretch that reached stepCeiling, or that a Nas restart cut short.
+	StateDidNotFinish = "did_not_finish"
+	StateInterrupted  = "interrupted"
+)
+
+// Reasons a loop is interrupted, each the text of the report it ends with.
+const (
+	ReasonInterrupted = "interrupted by Ankur; the work so far stays as it is for the next steer"
+	ReasonStopped     = "stopped: its tab or shell and everything started in it were closed; a steer wakes the task with its history"
+	ReasonRetired     = "interrupted: the agent was retired"
+)
+
+// restartText is what the agent hears of a stretch of work a Nas restart cut short.
+const restartText = "did not finish: Nas restarted while the helper worked, so what it had done is unknown; look before repeating anything. A steer carries on with the task's history."
+
+// Status is where a task stands: its helper is working, idle after a report, waiting on an
+// answer it asked for (a report of state needs), or asleep with its resource let go and its
+// history kept.
 type Status string
 
 const (
@@ -76,51 +120,100 @@ const (
 	StatusIdle    Status = "idle"
 	StatusAsking  Status = "asking"
 	StatusAsleep  Status = "asleep"
-	StatusStopped Status = "stopped"
 )
 
-// Kit is one kind of helper: its charter, its tools, and how it wakes, sleeps and acts on
-// its resource. A tool's error is shown to the model as the tool's result.
+// Kit is one kind of helper: its charter and tools, and the resource a task of the kind works in
+// (a browser tab, a shell). A tool's error is shown to the model as the tool's result.
 type Kit interface {
 	Kind() string
 	Charter() string
 	Tools() []ToolSpec
-	// Wake starts the task's resource (its tabs in a browser workspace, a shell in its
-	// directory).
-	Wake(t *Task) error
-	// Sleep lets go of the task's resource, keeping what Wake restores.
+	// Wake gives t a live resource and sets t.Resource and t.Tab: the one where names, else the
+	// one t.Resource still names, else a new one. It fails busy when there is no room for one.
+	Wake(t *Task, where Where) error
+	// Sleep lets go of t's resource, keeping what Wake restores.
 	Sleep(t *Task) error
-	// Halt ends the task's resource and every process it started, including background
-	// jobs that survive Sleep. It is safe to repeat.
-	Halt(t *Task) error
-	// Interrupt cancels the command the task's helper has running in its resource and leaves the
-	// resource alive. It is safe when nothing runs.
+	// Close ends t's resource and everything started in it. It is safe to repeat.
+	Close(t *Task) error
+	// Interrupt cuts short what t's helper has running in its resource, leaving the resource
+	// alive: a terminal kills the running command now, a browser lets its current action
+	// complete. It is safe when nothing runs.
 	Interrupt(t *Task) error
-	Call(t *Task, name string, input json.RawMessage) (string, error)
-	// State is the short state of the work: tabs and their pages, or directory and files touched.
+	// Call runs one tool on t's resource and returns its text and the picture it took, if any.
+	Call(ctx context.Context, t *Task, name string, input json.RawMessage) (string, *Image, error)
+	// State is the short state of the work (the tab's page, or the directory and files touched).
+	// It is read for every view and must not wait on the resource.
 	State(t *Task) string
-	// IdleSleep is how long a task of this kind keeps its resource after the last action on it
-	// (a steer, a step of its helper, a report) while no step runs: idle or asking.
-	IdleSleep() time.Duration
-	// Room reports whether there is memory to wake one more task of this kind.
-	Room() (bool, error)
+	// Expired reports whether the awake task t, idle and not working for idle, should let go of
+	// its resource: a shell after an agent tab's hour, a browser task once its tab is gone.
+	Expired(t *Task, idle time.Duration) bool
+	// Drive says on t's resource that its loop d works on it, or with nil that none does; both
+	// count as use of the resource.
+	Drive(t *Task, d *Driving)
+	// TakeHosts is the host names t's resource navigated since the last call, in first-visit
+	// order; nil for a resource that navigates nothing.
+	TakeHosts(t *Task) []string
+	// Address is the address of the page t's resource shows, "" for one that shows none.
+	Address(t *Task) string
 }
 
-// Task is one terminal helper task, addressed task/terminal/<id>. Its fields persist across
-// sleep and Nas restarts; a kit keeps what it needs to wake in Resource, Cwd and its notes (Note,
-// Notes), which are safe to change while the task is being listed.
+// TabLister is a kit whose resources an agent lists itself: the browser's tabs.
+type TabLister interface {
+	Tabs(agent string) []TabSummary
+}
+
+// TabSummary is one open agent tab as the kit lists it.
+type TabSummary struct {
+	Tab        string
+	Domain     string
+	Title      string
+	URL        string
+	LastUsedAt time.Time
+}
+
+// BrowserTab is one entry of GET /tasks/browser/tabs.
+type BrowserTab struct {
+	Tab             string `json:"tab"`
+	Domain          string `json:"domain"`
+	Title           string `json:"title"`
+	URL             string `json:"url"`
+	MinutesSinceUse int    `json:"minutes_since_use"`
+	Working         bool   `json:"working"`
+}
+
+// Driving says which loop works on a resource, for its tab.
+type Driving struct {
+	Task        string
+	Since       time.Time
+	Instruction string
+}
+
+// Where says where a new task works: a terminal in Cwd, a browser task on Tab, an open tab of
+// the agent's own. An empty field takes the kit's default (the dadi home, a new tab).
+type Where struct {
+	Cwd string
+	Tab string
+}
+
+// Task is one helper task, addressed task/<kind>/<id>. Its fields persist across sleep and Nas
+// restarts; a kit keeps what it needs to wake in Resource, Cwd and its notes (Note, Notes), which
+// are safe to change while the task is being listed.
 type Task struct {
 	ID    string `json:"id"`
 	Kind  string `json:"kind"`
 	Owner string `json:"owner"`
-	// SteeredBy is the agent whose steer the helper is working on; its result goes there.
+	// SteeredBy is the agent whose steer the helper is working on; its result goes there. Only the
+	// owner steers a task, so it is the owner.
 	SteeredBy string `json:"steered_by"`
 	// Purpose is the whole first steer; views clip it.
-	Purpose  string `json:"purpose"`
-	Status   Status `json:"status"`
+	Purpose string `json:"purpose"`
+	Status  Status `json:"status"`
+	// Resource is what the task works in: a browser task's tab id, which it keeps while asleep so
+	// that a start naming the tab finds the task, or a terminal task's session id.
 	Resource string `json:"resource,omitempty"`
-	// Tab is the agent-workspace tab showing the task's shell while it is awake; its kit sets it in
-	// Wake and clears it in Sleep and Halt. It is not saved: a Nas restart drops agent tabs.
+	// Tab is the agent tab showing the task's work while it is awake (a browser task's tab, a
+	// terminal task's shell tab); its kit sets it in Wake and clears it in Sleep and Close. It is
+	// not saved: a Nas restart drops agent tabs.
 	Tab          string            `json:"-"`
 	Cwd          string            `json:"cwd,omitempty"`
 	Memo         map[string]string `json:"memo,omitempty"`
@@ -138,22 +231,25 @@ type Task struct {
 	wakeMu sync.Mutex
 	// loopDone is closed when the helper loop started with the task's last move to working
 	// ends. workSince and instruction are when that loop started and the steer that started it;
-	// interruptedBy is the reason Ankur interrupted it, empty until he does. All four are guarded
-	// by the runner's lock and are not saved.
+	// interruptedBy is the reason its loop was interrupted, empty until it is; closing is set when
+	// the task's resource is closed under a working loop, which leaves it asleep when the loop
+	// ends. All five are guarded by the runner's lock and are not saved.
 	loopDone      chan struct{}
 	workSince     time.Time
 	instruction   string
 	interruptedBy string
+	closing       bool
 }
 
-// startLoop marks t working with a new loop about to run on it for the steer instruction.
-// Callers hold the runner's lock.
-func (t *Task) startLoop(instruction string) {
+// startLoop marks t working with a new loop about to run on it for the steer instruction and
+// returns what its resource shows of it. Callers hold the runner's lock.
+func (t *Task) startLoop(instruction string) *Driving {
 	t.Status = StatusWorking
 	t.workSince = time.Now().UTC()
 	t.instruction = clipRunes(instruction, instructionChars)
 	t.interruptedBy = ""
 	t.loopDone = make(chan struct{})
+	return &Driving{Task: "task/" + t.Kind + "/" + t.ID, Since: t.workSince, Instruction: t.instruction}
 }
 
 // Note sets a kit's note key to value; an empty value removes it.
@@ -184,11 +280,11 @@ type Steer struct {
 	Message string `json:"message"`
 }
 
-// Report is what a helper hands back. A terminal task's state is done, needs_input, failed,
-// interrupted or stopped; a browser run's is done, needs, failed, did_not_finish or interrupted. Text is the answer
-// followed by one "Not read:" line per source the helper did not read. Detail is the absolute
-// path of the file holding what the helper put in its finish's detail, empty when it gave
-// none. Seq orders reports across all tasks since Nas started.
+// Report is what a helper hands back: State is one of the report states. Text is the answer, cut
+// to about resultChars, followed by one "Not read:" line per source the helper did not read.
+// Detail is the absolute path of the file holding what the helper put in its finish's detail (or
+// its whole answer when that was cut), empty when there is none. Seq orders reports across all
+// tasks since Nas started.
 type Report struct {
 	Seq     int64    `json:"seq"`
 	Task    string   `json:"task"`
@@ -199,11 +295,10 @@ type Report struct {
 	Text    string   `json:"text"`
 	Files   []string `json:"files"`
 	Detail  string   `json:"detail"`
-	// Tab is the agent tab a browser run worked on, or the tab of a terminal task's shell while
-	// it was awake; omitted when there is none.
+	// Tab is the agent tab the task was awake in when it reported; omitted when there is none.
 	Tab string `json:"tab,omitempty"`
-	// Hosts is the host names a browser run navigated, in first-visit order; empty for a
-	// terminal task.
+	// Hosts is the host names the task's resource navigated since its last report, in first-visit
+	// order; empty for a terminal task.
 	Hosts []string  `json:"hosts"`
 	At    time.Time `json:"at"`
 }
@@ -219,10 +314,11 @@ type View struct {
 	Status    Status `json:"status"`
 	Resource  string `json:"resource,omitempty"`
 	State     string `json:"state"`
-	// Tab is the agent tab a browser run works on, or the tab of a terminal task's shell while it
-	// is awake; omitted when there is none. The link is tab://<id>.
+	// Tab is the agent tab the task is awake in; omitted when there is none. The link is
+	// tab://<id>.
 	Tab string `json:"tab,omitempty"`
-	// ActiveURL is the address of the page in a browser run's tab while it works; omitted otherwise.
+	// ActiveURL is the address of the page the task's resource shows while it works; omitted
+	// otherwise and for a shell.
 	ActiveURL    string    `json:"active_url,omitempty"`
 	CreatedAt    time.Time `json:"created_at"`
 	LastActivity time.Time `json:"last_activity"`
@@ -241,8 +337,6 @@ type Runner struct {
 	tasks   map[string]*Task
 	seq     int64
 	journal *journal
-	// tabs runs the browser; nil when the browser did not start.
-	tabs *tabRuns
 }
 
 // Workspace is the dadi home a finish's detail is written under, and how to write there as the
@@ -264,12 +358,11 @@ func (e Error) Error() string {
 	return e.Message
 }
 
-// NewRunner loads the terminal tasks saved under dir as asleep and drops those past forgetAfter.
-// A loaded task keeps the Resource it last had, which its kit's Wake clears up first. Browser
-// tasks saved by the earlier Nas are dropped, logged with their counts. work is where a finish's
-// detail is written. browser runs the agents' browser tabs and is nil when none started. publish
-// receives every report as it is made.
-func NewRunner(dir, dwarURL string, work Workspace, kits []Kit, browser TabKit, publish func(Report)) (*Runner, error) {
+// NewRunner loads the tasks saved under dir, each asleep, and publishes a did_not_finish report
+// for each one a restart cut short (see loadTasks). kits are the kinds that can wake; a kind left
+// out (the browser, when it did not start) is still loaded and listed. work is where a finish's
+// detail is written. publish receives every report as it is made.
+func NewRunner(dir, dwarURL string, work Workspace, kits []Kit, publish func(Report)) (*Runner, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("helpers dir: %w", err)
 	}
@@ -281,65 +374,13 @@ func NewRunner(dir, dwarURL string, work Workspace, kits []Kit, browser TabKit, 
 	for _, kit := range kits {
 		r.kits[kit.Kind()] = kit
 	}
-	if browser != nil {
-		r.tabs = newTabRuns(r, browser)
-	}
-	entries, err := os.ReadDir(dir)
+	reports, err := r.loadTasks()
 	if err != nil {
-		return nil, fmt.Errorf("read helpers dir: %w", err)
-	}
-	if r.tabs != nil {
-		defer r.tabs.reportRestarted()
-	}
-	if dropped, messages, err := dropStoredBrowserTasks(dir, entries); err != nil {
 		return nil, err
-	} else if dropped > 0 {
-		slog.Info("browser helper tasks of the earlier Nas dropped", "code", "helper_tasks_dropped", "tasks", dropped, "history_messages", messages)
 	}
-	for _, entry := range entries {
-		if !strings.HasSuffix(entry.Name(), ".json") || strings.HasPrefix(entry.Name(), BrowserKind+"-") {
-			continue
-		}
-		raw, err := os.ReadFile(filepath.Join(dir, entry.Name()))
-		if err != nil {
-			return nil, fmt.Errorf("read task %s: %w", entry.Name(), err)
-		}
-		if migrated := rewriteRetiredBoxLinks(raw); !bytes.Equal(migrated, raw) {
-			if err := writeFileAtomic(dir, filepath.Join(dir, entry.Name()), migrated); err != nil {
-				return nil, fmt.Errorf("rewrite task %s: %w", entry.Name(), err)
-			}
-			raw = migrated
-		}
-		var t Task
-		if err := json.Unmarshal(raw, &t); err != nil {
-			return nil, fmt.Errorf("parse task %s: %w", entry.Name(), err)
-		}
-		if _, ok := r.kits[t.Kind]; !ok {
-			return nil, fmt.Errorf("task %s has unknown kind %q", entry.Name(), t.Kind)
-		}
-		if time.Since(t.LastActivity) > forgetAfter {
-			if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
-				return nil, fmt.Errorf("forget task %s: %w", entry.Name(), err)
-			}
-			continue
-		}
-		if t.Status != StatusStopped {
-			t.Status = StatusAsleep
-		}
-		if t.Memo == nil {
-			t.Memo = map[string]string{}
-		}
-		if t.LastReport != nil && t.LastReport.Hosts == nil {
-			t.LastReport.Hosts = []string{}
-		}
-		r.tasks[t.Kind+"/"+t.ID] = &t
-		if kept, dropped := repairHistory(t.History); dropped > 0 {
-			slog.Error("helper history cut back to its last sound message", "code", "history_repaired", "task", t.Kind+"/"+t.ID, "dropped", dropped, "kept", len(kept))
-			t.History = kept
-			if err := r.save(&t); err != nil {
-				return nil, fmt.Errorf("save repaired task %s: %w", entry.Name(), err)
-			}
-		}
+	reports = append(reports, r.upgradeRunRecords()...)
+	for _, report := range reports {
+		r.publish(report)
 	}
 	return r, nil
 }
@@ -358,22 +399,22 @@ func (r *Runner) Register(mux *http.ServeMux, writeError func(http.ResponseWrite
 		AgentID string `json:"agent_id"`
 		Message string `json:"message"`
 		Cwd     string `json:"cwd"`
+		Tab     string `json:"tab"`
 	}
 	read := func(w http.ResponseWriter, req *http.Request) (steerBody, bool) {
 		var body steerBody
 		if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.AgentID == "" || strings.TrimSpace(body.Message) == "" {
-			writeError(w, req, http.StatusBadRequest, "invalid_request", "body must be {agent_id, message}")
+			writeError(w, req, http.StatusBadRequest, "invalid_request", "body must be {agent_id, message, cwd?, tab?}")
 			return body, false
 		}
 		return body, true
 	}
-	r.registerBrowser(mux, writeError, writeJSON, fail)
 	mux.HandleFunc("POST /tasks/{kind}", func(w http.ResponseWriter, req *http.Request) {
 		body, ok := read(w, req)
 		if !ok {
 			return
 		}
-		view, err := r.Start(req.PathValue("kind"), body.AgentID, body.Message, Where{Cwd: body.Cwd})
+		view, err := r.Start(req.PathValue("kind"), body.AgentID, body.Message, Where{Cwd: body.Cwd, Tab: body.Tab})
 		if err != nil {
 			fail(w, req, err)
 			return
@@ -407,6 +448,19 @@ func (r *Runner) Register(mux *http.ServeMux, writeError func(http.ResponseWrite
 			return
 		}
 		writeJSON(w, http.StatusOK, view)
+	})
+	mux.HandleFunc("GET /tasks/browser/tabs", func(w http.ResponseWriter, req *http.Request) {
+		kit, err := r.kit(BrowserKind)
+		if err != nil {
+			fail(w, req, err)
+			return
+		}
+		agent := req.URL.Query().Get("agent_id")
+		if agent == "" {
+			writeError(w, req, http.StatusBadRequest, "invalid_request", "agent_id is required")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"tabs": r.browserTabs(kit.(TabLister), agent)})
 	})
 	mux.HandleFunc("GET /tasks", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, r.List())
@@ -461,23 +515,24 @@ func (r *Runner) Register(mux *http.ServeMux, writeError func(http.ResponseWrite
 	})
 }
 
+// browserTabs is agent's open tabs, each saying whether a task works on it.
+func (r *Runner) browserTabs(kit TabLister, agent string) []BrowserTab {
+	now := time.Now()
+	out := []BrowserTab{}
+	for _, t := range kit.Tabs(agent) {
+		status, _, _ := r.Holder(BrowserKind, t.Tab)
+		out = append(out, BrowserTab{Tab: t.Tab, Domain: t.Domain, Title: t.Title, URL: t.URL, MinutesSinceUse: int(now.Sub(t.LastUsedAt).Round(time.Minute).Minutes()), Working: status == StatusWorking})
+	}
+	return out
+}
+
 // record appends row to t's log as the agent now steering t; a failure is logged and the
 // work goes on. Callers hold r.mu.
 func (r *Runner) record(t *Task, typ string, row entry) {
 	h := row.header()
 	h.Type, h.Agent = typ, t.SteeredBy
 	if err := r.journal.append(t.Kind, t.ID, row); err != nil {
-		slog.Error("helper log failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
-	}
-}
-
-// recordRun appends row to the log of the browser run, as its agent. A failure is logged and the
-// work goes on. Callers hold r.mu.
-func (r *Runner) recordRun(run *Run, typ string, row entry) {
-	h := row.header()
-	h.Type, h.Agent = typ, run.Agent
-	if err := r.journal.append(BrowserKind, run.ID, row); err != nil {
-		slog.Error("helper log failed", "code", "internal_error", "task", "task/browser/"+run.ID, "err", err)
+		slog.Error("helper log failed", "code", LogInternal, "task", t.Kind+"/"+t.ID, "err", err)
 	}
 }
 
@@ -498,26 +553,45 @@ func clip(s string, max int) string {
 	return string([]rune(s)[:max]) + "…"
 }
 
-// kit returns the kit for kind, or a not_found Error.
+// kit returns the kit for kind: a not_found Error for a kind there is none of, web_unavailable for
+// the browser when it did not start.
 func (r *Runner) kit(kind string) (Kit, error) {
-	kit, ok := r.kits[kind]
-	if !ok {
-		return nil, Error{http.StatusNotFound, "not_found", fmt.Sprintf("no helper kind %q", kind)}
+	if kit, ok := r.kits[kind]; ok {
+		return kit, nil
 	}
-	return kit, nil
+	if kind == BrowserKind {
+		return nil, Error{http.StatusServiceUnavailable, CodeWebUnavailable, "the browser is unavailable"}
+	}
+	return nil, Error{http.StatusNotFound, "not_found", fmt.Sprintf("no helper kind %q", kind)}
 }
 
-// Where says where a new task works: a terminal in Cwd. An empty field takes the kit's default.
-type Where struct {
-	Cwd string
+// holding is the task of kind whose resource is resource, or nil.
+func (r *Runner) holding(kind, resource string) *Task {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, t := range r.tasks {
+		if t.Kind == kind && t.Resource == resource {
+			return t
+		}
+	}
+	return nil
 }
 
 // Start creates a task of kind owned by agent, wakes its resource where says and starts its
-// helper on message.
+// helper on message. A start naming a tab that a task of agent's holds, awake or asleep, steers
+// that task instead; one that another agent's task holds is not_your_tab.
 func (r *Runner) Start(kind, agent, message string, where Where) (View, error) {
 	kit, err := r.kit(kind)
 	if err != nil {
 		return View{}, err
+	}
+	if where.Tab != "" {
+		if t := r.holding(kind, where.Tab); t != nil {
+			if t.Owner != agent {
+				return View{}, Error{http.StatusForbidden, CodeNotYourTab, fmt.Sprintf("tab %s is not one of your tabs; steer one of yours, or start without tab to open a new one", where.Tab)}
+			}
+			return r.Steer(kind, t.ID, agent, message)
+		}
 	}
 	id, err := newID()
 	if err != nil {
@@ -526,13 +600,13 @@ func (r *Runner) Start(kind, agent, message string, where Where) (View, error) {
 	now := time.Now().UTC()
 	t := &Task{
 		ID: id, Kind: kind, Owner: agent, SteeredBy: agent, Purpose: strings.TrimSpace(message),
-		Status: StatusAsleep, Cwd: where.Cwd, Memo: map[string]string{}, ResultSizes: map[string]int{}, Cleared: map[string]bool{},
+		Status: StatusAsleep, Memo: map[string]string{}, ResultSizes: map[string]int{}, Cleared: map[string]bool{},
 		CreatedAt: now, LastActivity: now,
 	}
 	r.mu.Lock()
 	r.tasks[kind+"/"+id] = t
 	r.mu.Unlock()
-	if err := r.wake(kit, t); err != nil {
+	if err := r.wake(kit, t, where); err != nil {
 		r.mu.Lock()
 		delete(r.tasks, kind+"/"+id)
 		r.mu.Unlock()
@@ -541,38 +615,38 @@ func (r *Runner) Start(kind, agent, message string, where Where) (View, error) {
 	return r.steer(kit, t, agent, message)
 }
 
-// Steer gives task kind/id a message from agent: joined to its stream between steps while it
-// works, or starting its next stretch of work, after waking it when it sleeps or was stopped: a
-// stopped task revives with its history.
+// Steer gives task kind/id a message from agent, its owner: joined to its history before the
+// next step while it works, or starting its next stretch of work, after waking it when it is
+// asleep. A steer from any other agent is not_your_task.
 func (r *Runner) Steer(kind, id, agent, message string) (View, error) {
-	kit, err := r.kit(kind)
+	kit, t, err := r.find(kind, id)
 	if err != nil {
 		return View{}, err
 	}
-	r.mu.Lock()
-	t, ok := r.tasks[kind+"/"+id]
-	r.mu.Unlock()
-	if !ok {
-		return View{}, Error{http.StatusNotFound, "not_found", fmt.Sprintf("task/%s/%s does not exist or was forgotten after 24 idle hours", kind, id)}
+	if t.Owner != agent {
+		return View{}, Error{http.StatusForbidden, CodeNotYourTask, fmt.Sprintf("task/%s/%s belongs to %s; steer one of your own tasks, or start a new one", kind, id, t.Owner)}
 	}
 	t.wakeMu.Lock()
 	defer t.wakeMu.Unlock()
 	r.mu.Lock()
-	stopped, asleep := t.Status == StatusStopped, t.Status == StatusAsleep
-	done := t.loopDone
+	closing, done := t.Status == StatusWorking && t.closing, t.loopDone
 	r.mu.Unlock()
-	if stopped && done != nil {
+	if closing {
 		<-done
 	}
-	if stopped || asleep {
-		if err := r.wake(kit, t); err != nil {
+	r.mu.Lock()
+	asleep := t.Status == StatusAsleep
+	r.mu.Unlock()
+	if asleep {
+		if err := r.wake(kit, t, Where{}); err != nil {
 			return View{}, err
 		}
 	}
 	return r.steer(kit, t, agent, message)
 }
 
-// steer queues message for a working helper, or appends it and starts the loop.
+// steer queues message for a working helper, or appends it with the state of the work and
+// starts the loop.
 func (r *Runner) steer(kit Kit, t *Task, agent, message string) (View, error) {
 	r.mu.Lock()
 	t.SteeredBy = agent
@@ -583,14 +657,18 @@ func (r *Runner) steer(kit Kit, t *Task, agent, message string) (View, error) {
 		r.mu.Unlock()
 		return r.view(kit, t), r.save(t)
 	}
-	text := Block{"type": "text", "text": fmt.Sprintf("[Steer from %s]\n%s\n\n[State of the work]\n%s", agent, message, kit.State(t))}
+	r.mu.Unlock()
+	state := kit.State(t)
+	r.mu.Lock()
+	text := Block{"type": "text", "text": fmt.Sprintf("[Steer from %s]\n%s\n\n[State of the work]\n%s", agent, message, state)}
 	if n := len(t.History); n > 0 && t.History[n-1].Role == "user" {
 		t.History[n-1].Content = append(t.History[n-1].Content, text)
 	} else {
 		t.History = append(t.History, Message{Role: "user", Content: []Block{text}})
 	}
-	t.startLoop(message)
+	d := t.startLoop(message)
 	r.mu.Unlock()
+	kit.Drive(t, d)
 	if err := r.save(t); err != nil {
 		return View{}, err
 	}
@@ -608,161 +686,160 @@ func (r *Runner) find(kind, id string) (Kit, *Task, error) {
 	t, ok := r.tasks[kind+"/"+id]
 	r.mu.Unlock()
 	if !ok {
-		return nil, nil, Error{http.StatusNotFound, "not_found", fmt.Sprintf("task/%s/%s does not exist", kind, id)}
+		return nil, nil, Error{http.StatusNotFound, "not_found", fmt.Sprintf("task/%s/%s does not exist or was forgotten after 24 idle hours", kind, id)}
 	}
 	return kit, t, nil
 }
 
-// interrupted reports whether t is no longer working or Ankur interrupted it, which ends its
-// helper loop at the next boundary.
+// interrupted reports whether t's loop was interrupted, which ends it at the next boundary.
 func (r *Runner) interrupted(t *Task) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return t.Status != StatusWorking || t.interruptedBy != ""
+	return t.interruptedBy != ""
 }
 
-// conflict is the Error for an interrupt the task's status does not allow.
-func conflict(t *Task, status Status, want string) Error {
-	return Error{http.StatusConflict, "conflict", fmt.Sprintf("task/%s/%s is %s; only %s", t.Kind, t.ID, status, want)}
+// stop is the one way a task's work is cut short, for reason. A working task's loop ends at its
+// next boundary: its resource's Interrupt runs now, the calls after the one running are answered
+// as not run, a model answer that arrives afterwards is dropped, and the steering agent gets a
+// report of state interrupted whose text is reason; steers that arrived meanwhile start the next
+// stretch. With close, the task's resource and everything started in it end as well (Close),
+// steers still waiting are dropped, and the task is asleep once its loop has ended; a later steer
+// wakes it with its history. stop returns the channel closed when the loop ends, nil when none was
+// working; a repeat while the loop ends changes nothing but a close.
+func (r *Runner) stop(kit Kit, t *Task, reason string, close bool) (<-chan struct{}, error) {
+	r.mu.Lock()
+	working := t.Status == StatusWorking
+	awake := t.Status != StatusAsleep
+	var done chan struct{}
+	if working {
+		done = t.loopDone
+	}
+	first := working && t.interruptedBy == ""
+	if close && len(t.Pending) > 0 {
+		reason += fmt.Sprintf("; %d steer(s) that arrived meanwhile were not read", len(t.Pending))
+		t.Pending = nil
+	}
+	if first {
+		t.interruptedBy = reason
+	}
+	if close {
+		t.closing = working
+	}
+	if first || (close && awake) {
+		label := "interrupt"
+		if close {
+			label = "close"
+		}
+		r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: label})
+	}
+	r.mu.Unlock()
+	if first {
+		if err := kit.Interrupt(t); err != nil {
+			slog.Error("helper interrupt failed", "code", LogInterruptFailed, "task", "task/"+t.Kind+"/"+t.ID, "err", err)
+			return done, fmt.Errorf("interrupt task/%s/%s: %w", t.Kind, t.ID, err)
+		}
+		slog.Info("helper interrupted", "code", LogHelperInterrupted, "task", "task/"+t.Kind+"/"+t.ID, "reason", reason)
+	}
+	if !close || !awake {
+		return done, nil
+	}
+	if err := kit.Close(t); err != nil {
+		slog.Error("helper close failed", "code", LogInterruptFailed, "task", "task/"+t.Kind+"/"+t.ID, "err", err)
+		return done, fmt.Errorf("close task/%s/%s: %w", t.Kind, t.ID, err)
+	}
+	r.mu.Lock()
+	if t.Status != StatusWorking {
+		t.Status = StatusAsleep
+	}
+	r.mu.Unlock()
+	return done, r.save(t)
 }
 
-// holds reports whether t holds resource, the terminal session it works in. Callers hold r.mu.
-func (r *Runner) holds(t *Task, resource string) bool {
-	return t.Resource == resource
-}
-
-// Interrupt cancels the command the working task kind/id's helper has running and ends its loop
-// at the next boundary: a model answer that arrives after it is dropped, and the calls after the
-// one running are answered as not run. The agent whose steer was in flight then gets a report of
-// state interrupted, the shell stays open and the task is idle for its next steer. Interrupting a
-// task already interrupted changes nothing; a task that is not working is a conflict.
+// Interrupt cuts the working task kind/id's work short (see stop): it reports interrupted and
+// is idle with its resource open. Interrupting a task already interrupted changes nothing; a task
+// that is not working is a conflict.
 func (r *Runner) Interrupt(kind, id string) (View, error) {
 	kit, t, err := r.find(kind, id)
 	if err != nil {
 		return View{}, err
 	}
 	r.mu.Lock()
-	if t.Status != StatusWorking {
-		status := t.Status
-		r.mu.Unlock()
-		return View{}, conflict(t, status, "a working task can be interrupted")
-	}
-	first := t.interruptedBy == ""
-	if first {
-		t.interruptedBy = ReasonInterrupted
-		r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "interrupt"})
-	}
+	status := t.Status
 	r.mu.Unlock()
-	if first {
-		if err := kit.Interrupt(t); err != nil {
-			slog.Error("helper interrupt failed", "code", "interrupt_failed", "task", "task/"+t.Kind+"/"+t.ID, "err", err)
-			return View{}, fmt.Errorf("interrupt task/%s/%s: %w", t.Kind, t.ID, err)
-		}
-		slog.Info("helper interrupted", "code", "helper_interrupted", "task", "task/"+t.Kind+"/"+t.ID)
+	if status != StatusWorking {
+		return View{}, Error{http.StatusConflict, "conflict", fmt.Sprintf("task/%s/%s is %s; only a working task can be interrupted", kind, id, status)}
+	}
+	if _, err := r.stop(kit, t, ReasonInterrupted, false); err != nil {
+		return View{}, err
 	}
 	return r.view(kit, t), nil
 }
 
-// Halt is the hard stop: whatever the task is doing, it ends in status stopped. Its loop takes
-// no further step (a tool call already running is cut short by the kill and its result
-// dropped), its resource and every process under it are killed, and held steers are dropped.
-// Its history is kept: a later steer revives it. An asleep task has no resource to kill. The
-// agent whose steer was in flight is told in a stopped report. Halting a stopped task only
-// repeats the kill.
+// Halt interrupts task kind/id if it works and closes its resource with everything started in it,
+// whatever its status (see stop); the task ends asleep. BRIDGE: Hath's stop_task, stopAgent and
+// session halt call POST /tasks/terminal/{id}/halt; delete Halt and its route once Hath stops
+// tasks through interrupt alone.
 func (r *Runner) Halt(kind, id string) (View, error) {
 	kit, t, err := r.find(kind, id)
 	if err != nil {
 		return View{}, err
 	}
-	r.mu.Lock()
-	wasStopped := t.Status == StatusStopped
-	holdsResource := t.Status != StatusAsleep && (!wasStopped || t.Resource != "")
-	inFlight := t.Status == StatusWorking || len(t.Pending) > 0
-	held := len(t.Pending)
-	state := ""
-	if inFlight && holdsResource {
-		state = kit.State(t)
+	if _, err := r.stop(kit, t, ReasonStopped, true); err != nil {
+		return View{}, err
 	}
-	t.Status = StatusStopped
-	t.Pending = nil
-	t.LastActivity = time.Now().UTC()
-	r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "halt"})
-	r.mu.Unlock()
-	if holdsResource {
-		if err := kit.Halt(t); err != nil {
-			return View{}, fmt.Errorf("halt task/%s/%s: %w", t.Kind, t.ID, err)
-		}
-		t.Resource = ""
-	}
-	if wasStopped || !inFlight {
-		return r.view(kit, t), r.save(t)
-	}
-	text := "This task was stopped; its resource and every process it started were killed."
-	if held > 0 {
-		text += fmt.Sprintf(" %d steer(s) were not read.", held)
-	}
-	if state != "" {
-		text += "\n[State of the work when it stopped]\n" + state
-	}
-	r.mu.Lock()
-	report := r.newReport(t, "stopped", text, nil, "")
-	r.mu.Unlock()
-	if err := r.save(t); err != nil {
-		slog.Error("helper save failed", "code", "internal_error", "task", report.Task, "err", err)
-	}
-	slog.Info("helper halted", "task", report.Task)
-	r.publish(report)
 	return r.view(kit, t), nil
 }
 
-// wake starts t's resource, first putting the longest-idle awake task of its kind to sleep
-// while memory is short. With nothing left to put to sleep it fails busy.
-func (r *Runner) wake(kit Kit, t *Task) error {
-	for {
-		room, err := kit.Room()
-		if err != nil {
-			return err
-		}
-		if room {
-			break
-		}
-		victim := r.longestIdle(t.Kind)
-		if victim == nil {
-			return Error{http.StatusConflict, "busy", fmt.Sprintf("not enough memory to wake another %s, and every awake one is working", t.Kind)}
-		}
-		if err := r.sleep(kit, victim, "memory"); err != nil {
-			return err
+// RetireAgent stops every task agent owns, of every kind, closing their resources (its shells and
+// their tabs, its browser tabs), and waits up to interruptWait for each loop to end, so that none
+// is left working in a workspace that is about to be removed.
+func (r *Runner) RetireAgent(agent string) {
+	r.mu.Lock()
+	var tasks []*Task
+	for _, t := range r.tasks {
+		if t.Owner == agent {
+			tasks = append(tasks, t)
 		}
 	}
-	if err := kit.Wake(t); err != nil {
+	r.mu.Unlock()
+	var loops []<-chan struct{}
+	for _, t := range tasks {
+		kit, ok := r.kits[t.Kind]
+		if !ok {
+			continue
+		}
+		done, err := r.stop(kit, t, ReasonRetired, true)
+		if err != nil {
+			slog.Error("task of a retired agent not stopped", "code", LogInterruptFailed, "task", "task/"+t.Kind+"/"+t.ID, "agent", agent, "err", err)
+		}
+		if done != nil {
+			loops = append(loops, done)
+		}
+	}
+	deadline := time.Now().Add(interruptWait)
+	for _, done := range loops {
+		select {
+		case <-done:
+		case <-time.After(time.Until(deadline)):
+			slog.Error("loop of a retired agent did not end", "code", LogInternal, "agent", agent)
+		}
+	}
+}
+
+// wake starts t's resource where says and marks it idle.
+func (r *Runner) wake(kit Kit, t *Task, where Where) error {
+	if err := kit.Wake(t, where); err != nil {
 		return fmt.Errorf("wake task/%s/%s: %w", t.Kind, t.ID, err)
 	}
 	r.mu.Lock()
-	if t.Status == StatusAsleep || t.Status == StatusStopped {
-		t.Status = StatusIdle
-	}
+	t.Status = StatusIdle
+	t.closing = false
 	r.record(t, entryState, &stateRow{Status: string(t.Status), Reason: "wake"})
 	r.mu.Unlock()
 	return nil
 }
 
-// longestIdle is the awake, not working task of kind that has been idle longest, or nil.
-func (r *Runner) longestIdle(kind string) *Task {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var oldest *Task
-	for _, t := range r.tasks {
-		if t.Kind != kind || (t.Status != StatusIdle && t.Status != StatusAsking) {
-			continue
-		}
-		if oldest == nil || t.LastActivity.Before(oldest.LastActivity) {
-			oldest = t
-		}
-	}
-	return oldest
-}
-
-// sleep stops t's resource and marks it asleep, keeping its history; reason is logged.
+// sleep lets go of t's resource and marks it asleep, keeping its history; reason is logged.
 func (r *Runner) sleep(kit Kit, t *Task, reason string) error {
 	if err := kit.Sleep(t); err != nil {
 		return fmt.Errorf("sleep task/%s/%s: %w", t.Kind, t.ID, err)
@@ -774,12 +851,9 @@ func (r *Runner) sleep(kit Kit, t *Task, reason string) error {
 	return r.save(t)
 }
 
-// Sweep puts tasks idle past their kind's limit to sleep and forgets tasks idle past
+// Sweep puts tasks whose kit says their resource expired to sleep and forgets tasks idle past
 // forgetAfter. Failures are logged; the next sweep tries again.
 func (r *Runner) Sweep(now time.Time) {
-	if r.tabs != nil {
-		r.tabs.Sweep()
-	}
 	r.mu.Lock()
 	tasks := make([]*Task, 0, len(r.tasks))
 	for _, t := range r.tasks {
@@ -793,9 +867,9 @@ func (r *Runner) Sweep(now time.Time) {
 		r.mu.Unlock()
 		switch {
 		case idle > forgetAfter && status != StatusWorking:
-			if status != StatusAsleep && status != StatusStopped {
+			if status != StatusAsleep {
 				if err := r.sleep(kit, t, "forget"); err != nil {
-					slog.Error("helper sleep failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
+					slog.Error("helper sleep failed", "code", LogInternal, "task", t.Kind+"/"+t.ID, "err", err)
 					continue
 				}
 			}
@@ -804,16 +878,16 @@ func (r *Runner) Sweep(now time.Time) {
 			r.record(t, entryState, &stateRow{Status: "forgotten", Reason: "forget"})
 			r.mu.Unlock()
 			if err := os.Remove(r.path(t)); err != nil {
-				slog.Error("helper forget failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
+				slog.Error("helper forget failed", "code", LogInternal, "task", t.Kind+"/"+t.ID, "err", err)
 			}
-		case (status == StatusIdle || status == StatusAsking) && idle > kit.IdleSleep():
+		case (status == StatusIdle || status == StatusAsking) && kit.Expired(t, idle):
 			if err := r.sleep(kit, t, "idle"); err != nil {
-				slog.Error("helper sleep failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
+				slog.Error("helper sleep failed", "code", LogInternal, "task", t.Kind+"/"+t.ID, "err", err)
 			}
 		}
 	}
 	if err := r.journal.pruneDue(now); err != nil {
-		slog.Error("helper log prune failed", "code", "internal_error", "err", err)
+		slog.Error("helper log prune failed", "code", LogInternal, "err", err)
 	}
 }
 
@@ -840,17 +914,8 @@ func (r *Runner) List() []View {
 	}
 	r.mu.Unlock()
 	out := make([]View, len(tasks))
-	var wg sync.WaitGroup
 	for i, t := range tasks {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			out[i] = r.view(r.kits[t.Kind], t)
-		}()
-	}
-	wg.Wait()
-	if r.tabs != nil {
-		out = append(out, r.tabs.views()...)
+		out[i] = r.view(r.kits[t.Kind], t)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].LastActivity.After(out[j].LastActivity) })
 	return out
@@ -858,61 +923,23 @@ func (r *Runner) List() []View {
 
 // Get is one task, or not_found.
 func (r *Runner) Get(kind, id string) (View, error) {
-	if kind == BrowserKind {
-		if r.tabs != nil {
-			if run := r.tabs.find(id); run != nil {
-				return r.tabs.view(run), nil
-			}
-		}
-		return View{}, Error{http.StatusNotFound, "not_found", fmt.Sprintf("task/browser/%s does not exist", id)}
-	}
-	kit, err := r.kit(kind)
-	if err != nil {
-		return View{}, err
-	}
 	r.mu.Lock()
 	t, ok := r.tasks[kind+"/"+id]
 	r.mu.Unlock()
 	if !ok {
 		return View{}, Error{http.StatusNotFound, "not_found", fmt.Sprintf("task/%s/%s does not exist", kind, id)}
 	}
-	return r.view(kit, t), nil
-}
-
-// Status returns the status of task kind/id and the Seq of its latest report, 0 before it has
-// made one, or a not_found Error. Unlike Get it does not read the task's resource.
-func (r *Runner) Status(kind, id string) (Status, int64, error) {
-	if kind == BrowserKind {
-		v, err := r.Get(kind, id)
-		return v.Status, reportSeq(v.LastReport), err
-	}
-	if _, err := r.kit(kind); err != nil {
-		return "", 0, err
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	t, ok := r.tasks[kind+"/"+id]
-	if !ok {
-		return "", 0, Error{http.StatusNotFound, "not_found", fmt.Sprintf("task/%s/%s does not exist", kind, id)}
-	}
-	return t.Status, reportSeq(t.LastReport), nil
-}
-
-func reportSeq(rep *Report) int64 {
-	if rep == nil {
-		return 0
-	}
-	return rep.Seq
+	return r.view(r.kits[kind], t), nil
 }
 
 // Holder returns the status of the task of kind that works in resource, such as a terminal
-// session id, and while it works the Driving that describes its run; false when no task holds the
-// resource.
+// session or a tab id, and while it works the Driving that describes its loop; false when no task
+// holds the resource.
 func (r *Runner) Holder(kind, resource string) (Status, *Driving, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, t := range r.tasks {
-		if t.Kind == kind && resource != "" && r.holds(t, resource) {
+		if t.Kind == kind && resource != "" && t.Resource == resource {
 			if t.Status != StatusWorking {
 				return t.Status, nil, true
 			}
@@ -922,19 +949,22 @@ func (r *Runner) Holder(kind, resource string) (Status, *Driving, bool) {
 	return "", nil, false
 }
 
-// view is t as GET /tasks shows it. The kit's live read of its resource runs after the runner's
-// lock is released.
+// view is t as GET /tasks shows it; kit is nil for a kind that did not start, whose tasks are
+// all asleep. The kit's reads of the resource run after the runner's lock is released.
 func (r *Runner) view(kit Kit, t *Task) View {
 	r.mu.Lock()
-	awake := t.Status != StatusAsleep
+	awake, working := t.Status != StatusAsleep, t.Status == StatusWorking
 	v := View{
 		Task: "task/" + t.Kind + "/" + t.ID, Kind: t.Kind, ID: t.ID, Owner: t.Owner, SteeredBy: t.SteeredBy,
 		Purpose: clip(t.Purpose, purposeChars), Status: t.Status, Resource: t.Resource, Tab: t.Tab,
 		CreatedAt: t.CreatedAt, LastActivity: t.LastActivity, LastReport: t.LastReport,
 	}
 	r.mu.Unlock()
-	if awake {
+	if awake && kit != nil {
 		v.State = kit.State(t)
+	}
+	if working && kit != nil {
+		v.ActiveURL = kit.Address(t)
 	}
 	return v
 }
@@ -977,21 +1007,15 @@ func writeFileAtomic(dir, path string, raw []byte) error {
 	return nil
 }
 
-// rewriteRetiredBoxLinks replaces the retired Markdown link target "](box://" by "](file://" in a
-// stored task file. BRIDGE: delete it, and its call in NewRunner, once every box has loaded its
-// helper tasks once on a Nas version that has it.
-func rewriteRetiredBoxLinks(raw []byte) []byte {
-	return bytes.ReplaceAll(raw, []byte("](box://"), []byte("](file://"))
-}
-
 var (
 	finishSpec = ToolSpec{
 		Name:        toolFinish,
-		Description: "Report the result of the work you were steered to do. answer is read inline: exact figures, names, dates and paths, or what stopped you, what you tried and what would get past it. not_read lists each source you did not read and the symptom that stopped you. detail is anything long (full lists, page text, command output) and reaches the agent as a file. files are absolute paths of files to hand back. Your resource stays as it is for the next steer.",
+		Description: "Report the result of the work you were steered to do. state is done (open answer with partial or declined when that is the truth), needs (only the steering agent can supply something: say exactly what) or failed (what stopped you and what you tried). answer is read inline and is about 600 characters: done, or exactly the facts asked for (names, dates, amounts, paths), nothing narrated; a longer answer is cut and handed over whole as a file. not_read lists each source you did not read and the symptom that stopped you. detail is anything long (full lists, page text, command output) and reaches the agent as a file. files are absolute paths of files to hand back. Your tab or shell stays as it is for the next steer.",
 		InputSchema: map[string]any{
-			"type": "object", "additionalProperties": false, "required": []string{"answer"},
+			"type": "object", "additionalProperties": false, "required": []string{"state", "answer"},
 			"properties": map[string]any{
-				"answer": map[string]any{"type": "string", "description": "The answer, as the agent should read it"},
+				"state":  map[string]any{"type": "string", "enum": []string{StateDone, StateNeeds, StateFailed}},
+				"answer": map[string]any{"type": "string", "description": "The result, as the agent should read it"},
 				"not_read": map[string]any{"type": "array", "description": "Sources you did not read", "items": map[string]any{
 					"type": "object", "additionalProperties": false, "required": []string{"source", "symptom"},
 					"properties": map[string]any{"source": map[string]any{"type": "string", "description": "The page, site or file"}, "symptom": map[string]any{"type": "string", "description": "What happened when you tried"}},
@@ -1003,7 +1027,7 @@ var (
 	}
 	askSpec = ToolSpec{
 		Name:        toolAsk,
-		Description: "Stop and ask the steering agent for something no page or box can give: a one-time code, a choice, a missing fact. Say exactly what you need and where it was sent. Your resource stays as it is, and the answer arrives as the next steer.",
+		Description: "Stop and ask the steering agent for something only it can give: a one-time code, a choice the steer left open, a missing fact. Say exactly what you need and where it was sent. Your tab or shell stays as it is, and the answer arrives as the next steer.",
 		InputSchema: map[string]any{
 			"type": "object", "additionalProperties": false, "required": []string{"question"},
 			"properties": map[string]any{"question": map[string]any{"type": "string", "description": "Exactly what you need, in one or two lines"}},
@@ -1157,8 +1181,8 @@ func finishReport(seg []Message) (string, bool) {
 		for _, b := range seg[i].Content {
 			if b["type"] == "tool_use" && b["name"] == toolFinish {
 				input, _ := b["input"].(map[string]any)
-				text, _, _ := finishInput(input)
-				return text, true
+				f := readFinish(input)
+				return f.answer + f.notRead, true
 			}
 		}
 		return "", false
@@ -1166,19 +1190,27 @@ func finishReport(seg []Message) (string, bool) {
 	return "", false
 }
 
-// run is a helper's loop: call the model, run its tools, fold in steers that arrived, until
-// it finishes or asks. A failure stops the loop and is reported. When Ankur pauses the task
-// the loop ends at the next boundary: a model answer that arrives after the pause is dropped,
-// a tool call already running finishes, and the calls after it are answered as not run, so the
-// history stays valid for the hand back.
+// run is a helper's loop: call the model, run its tools, fold in steers that arrived, until it
+// finishes or asks, reaches stepCeiling or is interrupted. A failure stops the loop and is
+// reported. Once the loop is interrupted it ends at the next boundary: a model answer that
+// arrives afterwards is dropped, a tool call already running finishes (or is cut short by the
+// resource's Interrupt), and the calls after it are answered as not run, so the history stays
+// valid for the next steer.
 func (r *Runner) run(kit Kit, t *Task) {
 	r.mu.Lock()
 	done := t.loopDone
 	r.mu.Unlock()
 	defer close(done)
+	ctx := context.Background()
 	seen := map[string]bool{}
-	stalled := 0
+	stalled, steps := 0, 0
+	last := ""
 	for {
+		if steps >= stepCeiling {
+			r.finish(kit, t, StateDidNotFinish, "did not finish: "+clip(strings.Join(strings.Fields(last), " "), 300), "", nil, "")
+			return
+		}
+		steps++
 		r.mu.Lock()
 		broken := historyBreak(t.History)
 		tools := append(kit.Tools(), askSpec, finishSpec)
@@ -1186,30 +1218,26 @@ func (r *Runner) run(kit Kit, t *Task) {
 		caller := "nas/helper/" + t.Kind + "/" + t.SteeredBy
 		r.mu.Unlock()
 		if broken >= 0 {
-			r.finish(t, "failed", fmt.Sprintf("history_invalid: message %d breaks the pairing of tool calls and results, so the model would refuse it", broken), nil, "")
+			r.finish(kit, t, StateFailed, fmt.Sprintf("history_invalid: message %d breaks the pairing of tool calls and results, so the model would refuse it", broken), "", nil, "")
 			return
 		}
 		began := time.Now()
 		resp, err := r.dwar.complete(caller, req)
 		if err != nil {
-			r.finish(t, "failed", err.Error(), nil, "")
+			r.finish(kit, t, StateFailed, err.Error(), "", nil, "")
 			return
 		}
 		r.mu.Lock()
 		r.record(t, entryTurn, newTurnRow(resp, time.Since(began)))
-		if t.Status != StatusWorking || t.interruptedBy != "" {
-			stopped := t.Status != StatusWorking
+		if t.interruptedBy != "" {
 			r.mu.Unlock()
-			if !stopped {
-				r.finishInterrupted(t)
-			}
+			r.finishInterrupted(kit, t)
 			return
 		}
 		t.History = append(t.History, Message{Role: "assistant", Content: resp.Content})
 		r.mu.Unlock()
 		var results []Block
 		var end Block
-		detail := ""
 		progressed := false
 		uses := 0
 		for _, b := range resp.Content {
@@ -1219,24 +1247,15 @@ func (r *Runner) run(kit Kit, t *Task) {
 			uses++
 			id, _ := b["id"].(string)
 			name, _ := b["name"].(string)
-			if r.interrupted(t) {
+			switch {
+			case r.interrupted(t):
 				results = append(results, Block{"type": "tool_result", "tool_use_id": id, "content": notRun, "is_error": true})
 				continue
-			}
-			if name == toolFinish && end == nil {
-				input, _ := b["input"].(map[string]any)
-				_, _, body := finishInput(input)
-				path, err := r.writeDetail(t.ID, body)
-				if err != nil {
-					results = append(results, Block{"type": "tool_result", "tool_use_id": id, "content": "detail was not saved: " + err.Error(), "is_error": true})
-					continue
-				}
-				detail = path
-			}
-			if name == toolFinish || name == toolAsk {
-				if end == nil {
-					end = b
-				}
+			case end != nil:
+				results = append(results, Block{"type": "tool_result", "tool_use_id": id, "content": notAfterEnd, "is_error": true})
+				continue
+			case name == toolFinish || name == toolAsk:
+				end = b
 				results = append(results, Block{"type": "tool_result", "tool_use_id": id, "content": "delivered", "is_error": false})
 				continue
 			}
@@ -1245,13 +1264,13 @@ func (r *Runner) run(kit Kit, t *Task) {
 				input = []byte("{}")
 			}
 			calledAt := time.Now()
-			var out string
-			out, callErr := kit.Call(t, name, input)
+			out, img, callErr := kit.Call(ctx, t, name, input)
 			isErr := callErr != nil
 			if isErr {
-				out = callErr.Error()
+				out, img = callErr.Error(), nil
 			}
-			results = append(results, Block{"type": "tool_result", "tool_use_id": id, "content": out, "is_error": isErr})
+			last = name + ": " + out
+			results = append(results, Block{"type": "tool_result", "tool_use_id": id, "content": resultContent(out, img), "is_error": isErr})
 			if key := progressKey(out, isErr); key != "" && !seen[key] {
 				seen[key] = true
 				progressed = true
@@ -1264,7 +1283,7 @@ func (r *Runner) run(kit Kit, t *Task) {
 		}
 		if uses == 0 {
 			if resp.StopReason == "error" {
-				r.finish(t, "failed", "the helper's model stopped with an error and no tool call", nil, "")
+				r.finish(kit, t, StateFailed, "the helper's model stopped with an error and no tool call", "", nil, "")
 				return
 			}
 			results = append(results, Block{"type": "text", "text": textTurn})
@@ -1278,24 +1297,19 @@ func (r *Runner) run(kit Kit, t *Task) {
 			results = append(results, Block{"type": "text", "text": noProgress()})
 		}
 		r.mu.Lock()
-		if t.Status != StatusWorking || t.interruptedBy != "" {
-			stopped := t.Status != StatusWorking
-			if len(results) > 0 {
-				t.History = append(t.History, Message{Role: "user", Content: results})
-			}
+		if t.interruptedBy != "" {
+			t.History = append(t.History, Message{Role: "user", Content: results})
 			r.mu.Unlock()
 			if err := r.save(t); err != nil {
-				slog.Error("helper save failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
+				slog.Error("helper save failed", "code", LogInternal, "task", t.Kind+"/"+t.ID, "err", err)
 			}
-			if !stopped {
-				r.finishInterrupted(t)
-			}
+			r.finishInterrupted(kit, t)
 			return
 		}
 		pending := t.Pending
 		t.Pending = nil
 		if len(pending) > 0 {
-			seen, stalled = map[string]bool{}, 0
+			seen, stalled, steps = map[string]bool{}, 0, 0
 		}
 		for _, s := range pending {
 			results = append(results, Block{"type": "text", "text": fmt.Sprintf("[Steer from %s]\n%s", s.From, s.Message)})
@@ -1305,61 +1319,83 @@ func (r *Runner) run(kit Kit, t *Task) {
 		t.LastActivity = time.Now().UTC()
 		r.mu.Unlock()
 		if err := r.save(t); err != nil {
-			slog.Error("helper save failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
+			slog.Error("helper save failed", "code", LogInternal, "task", t.Kind+"/"+t.ID, "err", err)
 		}
 		if end != nil && len(pending) == 0 {
 			input, _ := end["input"].(map[string]any)
 			if end["name"] == toolAsk {
 				question, _ := input["question"].(string)
-				r.finish(t, "needs_input", question, nil, "")
+				r.finish(kit, t, StateNeeds, question, "", nil, "")
 				return
 			}
-			text, files, _ := finishInput(input)
-			r.finish(t, "done", text, files, detail)
+			f := readFinish(input)
+			r.finish(kit, t, f.state, f.answer, f.notRead, f.files, f.detail)
 			return
 		}
 	}
 }
 
-// finishInterrupted ends the loop Ankur interrupted with a report of state interrupted.
-func (r *Runner) finishInterrupted(t *Task) {
+// finishInterrupted ends the interrupted loop with a report of state interrupted.
+func (r *Runner) finishInterrupted(kit Kit, t *Task) {
 	r.mu.Lock()
 	reason := t.interruptedBy
 	r.mu.Unlock()
-	r.finish(t, StateInterrupted, reason+": its running command was cancelled and its shell stays open for the next steer", nil, "")
+	r.finish(kit, t, StateInterrupted, reason, "", nil, "")
 }
 
 // newReport makes t's next report and records it as its last. Callers hold r.mu.
-func (r *Runner) newReport(t *Task, state, text string, files []string, detail string) Report {
+func (r *Runner) newReport(t *Task, state, text string, files []string, detail string, hosts []string) Report {
 	r.seq++
 	report := Report{
 		Seq: r.seq, Task: "task/" + t.Kind + "/" + t.ID, Kind: t.Kind, ID: t.ID, AgentID: t.SteeredBy, Tab: t.Tab,
-		State: state, Text: strings.TrimSpace(text), Files: files, Detail: detail, Hosts: []string{}, At: time.Now().UTC(),
+		State: state, Text: strings.TrimSpace(text), Files: files, Detail: detail, Hosts: hosts, At: time.Now().UTC(),
 	}
 	if report.Files == nil {
 		report.Files = []string{}
+	}
+	if report.Hosts == nil {
+		report.Hosts = []string{}
 	}
 	t.LastReport = &report
 	r.record(t, entryReport, &reportRow{State: state, Text: clipRunes(report.Text, logLongMax), Files: report.Files, Detail: report.Detail})
 	return report
 }
 
-// finish ends a stretch of work: t goes idle (asking for a question), and its report is
-// saved and published. Steers that arrived as the stretch ended start the next one.
-func (r *Runner) finish(t *Task, state, text string, files []string, detail string) {
-	r.mu.Lock()
-	if t.Status == StatusStopped {
-		r.mu.Unlock()
-		return
+// finish ends a stretch of work with a report of state: answer, cut to about resultChars when
+// longer, with the whole answer opening the detail file, then notRead, kept whole. t goes asking for needs, idle
+// otherwise, or asleep when its resource was closed under the loop. Steers that arrived as the
+// stretch ended start the next one.
+func (r *Runner) finish(kit Kit, t *Task, state, answer, notRead string, files []string, detail string) {
+	text := strings.TrimSpace(answer)
+	if runes := []rune(text); len(runes) > resultChars+resultChars/6 {
+		if strings.TrimSpace(detail) == "" {
+			detail = text
+		} else {
+			detail = text + "\n\n" + detail
+		}
+		text = string(runes[:resultChars]) + "… (the rest is in the detail file)"
 	}
-	report := r.newReport(t, state, text, files, detail)
-	t.Status = StatusIdle
-	if state == "needs_input" {
+	text += notRead
+	path, err := r.writeDetail(t.ID, detail)
+	if err != nil {
+		slog.Error("helper detail not saved", "code", LogInternal, "task", "task/"+t.Kind+"/"+t.ID, "err", err)
+		text += " (its detail could not be saved: " + err.Error() + ")"
+	}
+	hosts := kit.TakeHosts(t)
+	kit.Drive(t, nil)
+	r.mu.Lock()
+	report := r.newReport(t, state, text, files, path, hosts)
+	switch {
+	case t.closing:
+		t.Status = StatusAsleep
+	case state == StateNeeds:
 		t.Status = StatusAsking
+	default:
+		t.Status = StatusIdle
 	}
 	t.LastActivity = report.At
-	resume := len(t.Pending) > 0
-	if resume {
+	var resume *Driving
+	if !t.closing && len(t.Pending) > 0 {
 		var steers []Block
 		instruction := ""
 		for _, s := range t.Pending {
@@ -1373,47 +1409,62 @@ func (r *Runner) finish(t *Task, state, text string, files []string, detail stri
 		} else {
 			t.History = append(t.History, Message{Role: "user", Content: steers})
 		}
-		t.startLoop(instruction)
+		resume = t.startLoop(instruction)
 	}
 	r.mu.Unlock()
-	if resume {
-		go r.run(r.kits[t.Kind], t)
+	if resume != nil {
+		kit.Drive(t, resume)
+		go r.run(kit, t)
 	}
 	if err := r.save(t); err != nil {
-		slog.Error("helper save failed", "code", "internal_error", "task", report.Task, "err", err)
+		slog.Error("helper save failed", "code", LogInternal, "task", report.Task, "err", err)
 	}
-	if state == "failed" {
-		slog.Error("helper failed", "code", "helper_failed", "task", report.Task, "msg_detail", text)
+	if state == StateFailed {
+		slog.Error("helper failed", "code", LogHelperFailed, "task", report.Task, "msg_detail", text)
 	}
 	r.publish(report)
 }
 
-// finishInput reads a finish call: the report text (the answer, then one "Not read:" line per
-// source), the files to hand back and the detail.
-func finishInput(input map[string]any) (text string, files []string, detail string) {
+// finishCall is what a finish call says.
+type finishCall struct {
+	state   string
+	answer  string
+	notRead string
+	files   []string
+	detail  string
+}
+
+// readFinish reads a finish call: its state (done when it names none the tool offers), its
+// answer, one "\nNot read: <source>: <symptom>" line per source, the files to hand back and the
+// detail.
+func readFinish(input map[string]any) finishCall {
+	f := finishCall{state: StateDone}
+	if state, _ := input["state"].(string); state == StateNeeds || state == StateFailed {
+		f.state = state
+	}
 	answer, _ := input["answer"].(string)
-	lines := []string{strings.TrimSpace(answer)}
+	f.answer = strings.TrimSpace(answer)
 	if list, ok := input["not_read"].([]any); ok {
 		for _, item := range list {
 			entry, _ := item.(map[string]any)
 			source, _ := entry["source"].(string)
 			symptom, _ := entry["symptom"].(string)
-			lines = append(lines, fmt.Sprintf("Not read: %s: %s", source, symptom))
+			f.notRead += fmt.Sprintf("\nNot read: %s: %s", source, symptom)
 		}
 	}
 	if list, ok := input["files"].([]any); ok {
-		for _, f := range list {
-			if path, ok := f.(string); ok {
-				files = append(files, path)
+		for _, item := range list {
+			if path, ok := item.(string); ok {
+				f.files = append(f.files, path)
 			}
 		}
 	}
-	detail, _ = input["detail"].(string)
-	return strings.Join(lines, "\n"), files, detail
+	f.detail, _ = input["detail"].(string)
+	return f
 }
 
-// writeDetail saves a finish's detail under t's folder in the dadi home and returns its path;
-// with no detail it returns "".
+// writeDetail saves a report's detail under the task's folder in the dadi home and returns its
+// path; with no detail it returns "".
 func (r *Runner) writeDetail(id, detail string) (string, error) {
 	if strings.TrimSpace(detail) == "" {
 		return "", nil
@@ -1432,21 +1483,24 @@ func (r *Runner) writeDetail(id, detail string) (string, error) {
 }
 
 // progressKey is the key of what a tool call brought that is new, or "" when it failed or
-// brought nothing. Without a kit opinion, a non-empty result is its own key.
+// brought nothing.
 func progressKey(result string, failed bool) string {
-	if failed {
-		return ""
-	}
-	if strings.TrimSpace(result) == "" {
+	if failed || strings.TrimSpace(result) == "" {
 		return ""
 	}
 	sum := sha256.Sum256([]byte(result))
 	return hex.EncodeToString(sum[:])
 }
 
-// noProgress is the fact that the helper's last turns brought nothing new, naming the host of
-// the page in front when the kit has one. It is information for the helper's next move and ends
-// nothing: the steer's outcome is still the job.
+// noProgress is the fact that the helper's last turns brought nothing new. It is information for
+// the helper's next move and ends nothing: the steer's outcome is still the job.
 func noProgress() string {
 	return fmt.Sprintf("[no progress] %d turns brought nothing new; what came back was already in front of you. Try another way and carry on with the steer.", noProgressAfter)
+}
+
+// rewriteRetiredBoxLinks replaces the retired Markdown link target "](box://" by "](file://" in a
+// stored task file. BRIDGE: delete it, and its call in loadTasks, once every box has loaded its
+// helper tasks once on a Nas version that has it.
+func rewriteRetiredBoxLinks(raw []byte) []byte {
+	return bytes.ReplaceAll(raw, []byte("](box://"), []byte("](file://"))
 }

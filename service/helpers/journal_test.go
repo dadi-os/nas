@@ -252,7 +252,7 @@ func TestRunLoopLogsSteerTurnResultAndReportAndSurvivesForget(t *testing.T) {
 	}
 }
 
-func TestStateRowsRecordInterruptAndHalt(t *testing.T) {
+func TestStateRowsRecordInterruptAndClose(t *testing.T) {
 	kit := &fakeKit{gate: make(chan struct{}), started: make(chan struct{}, 4)}
 	dwar := &fakeDwar{script: [][]Block{{use("u1", "run", map[string]any{"command": "sleep"})}}}
 	r, reports, _ := newTestRunner(t, kit, dwar)
@@ -275,7 +275,7 @@ func TestStateRowsRecordInterruptAndHalt(t *testing.T) {
 			reasons = append(reasons, row.Reason+":"+row.Status)
 		}
 	}
-	want := "wake:idle,interrupt:working,halt:stopped"
+	want := "wake:idle,interrupt:working,close:idle"
 	if got := strings.Join(reasons, ","); got != want {
 		t.Fatalf("states %s", got)
 	}
@@ -290,7 +290,7 @@ func TestLogDirIsNotLoadedAsATask(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "log", "terminal-"+view.ID+".jsonl")); err != nil {
 		t.Fatal(err)
 	}
-	again, err := NewRunner(dir, "http://unused", testWorkspace(t), []Kit{kit}, nil, func(Report) {})
+	again, err := NewRunner(dir, "http://unused", testWorkspace(t), []Kit{kit}, func(Report) {})
 	if err != nil {
 		t.Fatal(err)
 	}

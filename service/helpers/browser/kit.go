@@ -30,8 +30,10 @@ import (
 var charter string
 
 const (
-	// stateTimeout bounds reading a page's outline for the start of a run.
-	stateTimeout = 20 * time.Second
+	// wakeTimeout bounds opening a tab for a task, which may start the workspace's Chromium.
+	wakeTimeout = 60 * time.Second
+	// closeTimeout bounds closing a task's tab.
+	closeTimeout = 10 * time.Second
 	// callTimeout bounds one tool call; downloadCallTimeout bounds the download tool, which waits for a file.
 	callTimeout         = 90 * time.Second
 	downloadCallTimeout = 10 * time.Minute
@@ -50,6 +52,8 @@ const (
 	downloadWait = 120 * time.Second
 	// toolNoteSite records a fact about a site in its profile.
 	toolNoteSite = "note_site"
+	// LogTabCloseHeld is a task's tab whose page held its close with a beforeunload prompt.
+	LogTabCloseHeld = "tab_close_held"
 )
 
 // Kit is the browser helper: it opens agent tabs and works them with its tools.
@@ -91,6 +95,9 @@ type session struct {
 func New(m *web.Manager, agents *Agents, asDadi func(fn func() error) error, chaaviURL, home string, profiles *sites.Store) *Kit {
 	return &Kit{web: m, agents: agents, asDadi: asDadi, chaavi: vault.New(chaaviURL), home: home, profiles: profiles, sessions: map[string]*session{}}
 }
+
+// Kind is helpers.BrowserKind.
+func (k *Kit) Kind() string { return helpers.BrowserKind }
 
 // Charter is charter.md.
 func (k *Kit) Charter() string { return charter }
@@ -151,24 +158,104 @@ func (k *Kit) Alive(tab string) bool {
 	return err == nil && k.web.IsLive(tab)
 }
 
-// Use counts a steer's start or end as use of tab.
-func (k *Kit) Use(tab string) { k.web.Use(tab) }
+// Wake gives t its tab: the tab where names, which must be an open tab of t's owner (else
+// not_your_tab, or tab_gone when it is not open), else the tab t last held while it is still open
+// and its owner's, else a new blank tab in the owner's workspace, which fails busy when the
+// browser is full.
+func (k *Kit) Wake(t *helpers.Task, where helpers.Where) error {
+	tab := where.Tab
+	switch {
+	case tab != "" && !k.Owns(t.Owner, tab) && k.Alive(tab):
+		return helpers.Error{Status: 403, Code: helpers.CodeNotYourTab, Message: fmt.Sprintf("tab %s is not one of your tabs; steer one of yours, or start without tab to open a new one", tab)}
+	case tab != "" && !k.Owns(t.Owner, tab):
+		return helpers.Error{Status: 404, Code: helpers.CodeTabGone, Message: fmt.Sprintf("tab %s is gone (it expired, was evicted or was closed); start again without tab to open a new one", tab)}
+	case tab == "" && t.Resource != "" && k.Owns(t.Owner, t.Resource):
+		tab = t.Resource
+	case tab == "":
+		ctx, cancel := context.WithTimeout(context.Background(), wakeTimeout)
+		defer cancel()
+		opened, err := k.Open(ctx, t.Owner)
+		if err != nil {
+			return err
+		}
+		tab = opened
+	}
+	if t.Resource != "" && t.Resource != tab {
+		k.Forget(t.Resource)
+	}
+	t.Resource, t.Tab = tab, tab
+	return nil
+}
 
-// Drive shows on tab that run d works on it, or that none does.
-func (k *Kit) Drive(tab string, d *helpers.Driving) {
+// Sleep lets go of t's tab's browser session; the tab itself, gone or not, is the web tree's, and
+// t keeps its id in Resource.
+func (k *Kit) Sleep(t *helpers.Task) error {
+	k.Forget(t.Resource)
+	t.Tab = ""
+	return nil
+}
+
+// Close closes t's tab the way a user does, with its popups, when it is still open, and lets go of
+// its browser session. A page that holds its close with a beforeunload prompt stays open and is
+// logged; the tab then expires an hour after its last use like any other.
+func (k *Kit) Close(t *helpers.Task) error {
+	k.Forget(t.Resource)
+	t.Tab = ""
+	if t.Resource == "" || !k.Alive(t.Resource) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+	defer cancel()
+	closed, err := k.web.Close(ctx, t.Resource)
+	if err != nil {
+		return failure(err)
+	}
+	if !closed {
+		slog.Warn("a task's tab asked to stay open when it was closed", "code", LogTabCloseHeld, "task", "task/browser/"+t.ID, "tab", t.Resource)
+	}
+	return nil
+}
+
+// Interrupt does nothing: the action the helper is in completes, and the runner answers the calls
+// after it as not run.
+func (k *Kit) Interrupt(*helpers.Task) error { return nil }
+
+// Expired reports whether t's tab is gone: an agent tab expires an hour after its last use, which
+// the web tree decides, and Ankur may close it.
+func (k *Kit) Expired(t *helpers.Task, _ time.Duration) bool { return !k.Alive(t.Resource) }
+
+// State is t's tab as the web tree last saw it: its title and address, without reading the page.
+func (k *Kit) State(t *helpers.Task) string {
+	d, err := k.web.Store().Tab(t.Resource)
+	if err != nil {
+		return "Tab " + t.Resource + " is gone."
+	}
+	return fmt.Sprintf("Tab %s: %s (%s)", d.ID, d.Title, d.URL)
+}
+
+// Address is the address of the page t's tab shows, "" when the tab is gone.
+func (k *Kit) Address(t *helpers.Task) string {
+	d, err := k.web.Store().Tab(t.Resource)
+	if err != nil {
+		return ""
+	}
+	return d.URL
+}
+
+// Drive shows on t's tab that loop d works on it, or with nil that none does, and counts it as use
+// of the tab, which restarts its hour.
+func (k *Kit) Drive(t *helpers.Task, d *helpers.Driving) {
 	var driving *web.Driving
 	if d != nil {
 		driving = &web.Driving{Task: d.Task, Since: d.Since, Instruction: d.Instruction}
 	}
-	if err := k.web.SetDriving(tab, driving); err != nil && d != nil {
-		slog.Error("browser run not shown on its tab", "code", "internal_error", "tab", tab, "err", err)
+	if err := k.web.SetDriving(t.Resource, driving); err != nil && d != nil {
+		slog.Error("browser task not shown on its tab", "code", "internal_error", "tab", t.Resource, "err", err)
 	}
+	k.web.Use(t.Resource)
 }
 
-// Outline reports whether a result of tool is a whole page outline.
-func (k *Kit) Outline(tool string) bool { return tool == "look" || tool == "navigate" }
-
-// Forget closes tab's browser, the tab being gone.
+// Forget closes tab's browser session, the tab being gone or let go.
 func (k *Kit) Forget(tab string) {
 	k.mu.Lock()
 	s := k.sessions[tab]
@@ -196,25 +283,8 @@ func (k *Kit) session(tab string) (*session, error) {
 	return s, nil
 }
 
-// Page is the front page of tab: its URL, title and outline.
-func (k *Kit) Page(ctx context.Context, tab string) (string, error) {
-	s, err := k.session(tab)
-	if err != nil {
-		return "", err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, stateTimeout)
-	defer cancel()
-	t, err := s.b.Tab(ctx)
-	if err != nil {
-		return "", err
-	}
-	return t.Look(ctx, "")
-}
-
 // Tools are look, act, extract, screenshot, navigate, vault_find, vault_fill, vault_save,
-// vault_trash, download, note_site and upload. Each acts on the run's tab or a popup it opened,
+// vault_trash, download, note_site and upload. Each acts on the task's tab or a popup it opened,
 // never on another tab, a window or the browser; the tab's end is its expiry or Ankur's close.
 func (k *Kit) Tools() []helpers.ToolSpec {
 	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
@@ -316,9 +386,9 @@ type input struct {
 	Fields    []saveField     `json:"fields"`
 }
 
-// Call runs one tool on tab for the run named runID. A failure is returned as the tool's error and
-// is never retried.
-func (k *Kit) Call(ctx context.Context, tab, runID, name string, raw json.RawMessage) (string, *helpers.Image, error) {
+// Call runs one tool on t's tab. A failure is returned as the tool's error and is never retried.
+func (k *Kit) Call(ctx context.Context, t *helpers.Task, name string, raw json.RawMessage) (string, *helpers.Image, error) {
+	tab, runID := t.Resource, t.ID
 	var in input
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return "", nil, fmt.Errorf("invalid input: %w", err)
@@ -377,11 +447,11 @@ func (s *session) noteHost(address string) {
 	}
 }
 
-// TakeHosts is the host names tab navigated since the last call, in first-visit order, and
+// TakeHosts is the host names t's tab navigated since the last call, in first-visit order, and
 // forgets them.
-func (k *Kit) TakeHosts(tab string) []string {
+func (k *Kit) TakeHosts(t *helpers.Task) []string {
 	k.mu.Lock()
-	s := k.sessions[tab]
+	s := k.sessions[t.Resource]
 	k.mu.Unlock()
 	if s == nil {
 		return nil

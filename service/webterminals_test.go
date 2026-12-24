@@ -50,7 +50,7 @@ func readUntil(t *testing.T, c web.TerminalConn, want string) string {
 
 func TestTmuxConnStreamsInputOutputResizeAndReplay(t *testing.T) {
 	th, _ := testTerminalEnv(t)
-	runner, err := helpers.NewRunner(t.TempDir(), "http://unused", helpers.Workspace{Home: t.TempDir(), AsDadi: func(fn func() error) error { return fn() }}, nil, nil, func(helpers.Report) {})
+	runner, err := helpers.NewRunner(t.TempDir(), "http://unused", helpers.Workspace{Home: t.TempDir(), AsDadi: func(fn func() error) error { return fn() }}, nil, func(helpers.Report) {})
 	if err != nil {
 		t.Fatal(err)
 	}

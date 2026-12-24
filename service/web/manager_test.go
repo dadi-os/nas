@@ -802,7 +802,7 @@ func TestRemovingAnAgentWorkspaceHaltsItsTasksBeforeTheProfileGoes(t *testing.T)
 		t.Fatal(err)
 	}
 	var halted []string
-	g.haltAgent = func(agent string) {
+	g.retireAgent = func(agent string) {
 		halted = append(halted, agent)
 		if _, ok := g.store.Workspace(ws); !ok {
 			t.Error("tasks must be halted while the workspace still exists")

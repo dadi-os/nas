@@ -3,6 +3,7 @@ package browser
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,7 +22,7 @@ func kitOn(t *testing.T, h *harness) *Kit {
 
 func call(t *testing.T, k *Kit, tab, tool, input string) string {
 	t.Helper()
-	out, _, err := k.Call(context.Background(), tab, "run1", tool, json.RawMessage(input))
+	out, _, err := k.Call(context.Background(), &helpers.Task{ID: "run1", Resource: tab}, tool, json.RawMessage(input))
 	if err != nil {
 		t.Fatalf("%s %s: %v", tool, input, err)
 	}
@@ -51,7 +52,7 @@ func TestOpenMakesABlankAgentTabInTheAgentsWorkspaceAndOnlyTheOwnerOwnsIt(t *tes
 	}
 }
 
-func TestDriveShowsTheRunOnTheTabAndUseRestartsItsHour(t *testing.T) {
+func TestDriveShowsTheLoopOnTheTabAndCountsAsUse(t *testing.T) {
 	h := newTree(t, chromiumBin(t))
 	k := kitOn(t, h)
 	tab, err := k.Open(context.Background(), "agent-a")
@@ -59,17 +60,52 @@ func TestDriveShowsTheRunOnTheTabAndUseRestartsItsHour(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := h.store.Tab(tab)
+	task := &helpers.Task{ID: "x", Kind: helpers.BrowserKind, Owner: "agent-a", Resource: tab}
 	since := time.Now().UTC()
-	k.Drive(tab, &helpers.Driving{Task: "task/browser/x", Since: since, Instruction: "log in"})
+	k.Drive(task, &helpers.Driving{Task: "task/browser/x", Since: since, Instruction: "log in"})
 	d, _ := h.store.Tab(tab)
-	if d.Driving == nil || d.Driving.Task != "task/browser/x" || d.Driving.Instruction != "log in" {
-		t.Fatalf("%+v", d.Driving)
-	}
-	k.Drive(tab, nil)
-	k.Use(tab)
-	d, _ = h.store.Tab(tab)
-	if d.Driving != nil || !d.LastUsedAt.After(before.LastUsedAt) {
+	if d.Driving == nil || d.Driving.Task != "task/browser/x" || d.Driving.Instruction != "log in" || !d.LastUsedAt.After(before.LastUsedAt) {
 		t.Fatalf("%+v", d)
+	}
+	used := d.LastUsedAt
+	k.Drive(task, nil)
+	d, _ = h.store.Tab(tab)
+	if d.Driving != nil || !d.LastUsedAt.After(used) {
+		t.Fatalf("%+v", d)
+	}
+}
+
+// TestWakeTakesTheNamedTabOrOpensOneAndCloseClosesIt is a browser task's resource: the named tab
+// when it is the owner's, a refusal when it is another's or gone, a new tab otherwise, and Close
+// closing it.
+func TestWakeTakesTheNamedTabOrOpensOneAndCloseClosesIt(t *testing.T) {
+	h := newTree(t, chromiumBin(t))
+	k := kitOn(t, h)
+	task := &helpers.Task{ID: "aa000001", Kind: helpers.BrowserKind, Owner: "agent-a"}
+	if err := k.Wake(task, helpers.Where{}); err != nil {
+		t.Fatal(err)
+	}
+	if task.Tab == "" || task.Resource != task.Tab || !k.Owns("agent-a", task.Tab) || k.Expired(task, 0) || !strings.Contains(k.State(task), task.Tab) {
+		t.Fatalf("woken %+v, state %q", task, k.State(task))
+	}
+	other := &helpers.Task{ID: "bb000001", Kind: helpers.BrowserKind, Owner: "agent-b"}
+	var e helpers.Error
+	if err := k.Wake(other, helpers.Where{Tab: task.Tab}); !errors.As(err, &e) || e.Code != helpers.CodeNotYourTab {
+		t.Fatalf("another agent's tab: %v", err)
+	}
+	if err := k.Wake(other, helpers.Where{Tab: "t-0000dead"}); !errors.As(err, &e) || e.Code != helpers.CodeTabGone {
+		t.Fatalf("a gone tab: %v", err)
+	}
+	named := &helpers.Task{ID: "aa000002", Kind: helpers.BrowserKind, Owner: "agent-a"}
+	if err := k.Wake(named, helpers.Where{Tab: task.Tab}); err != nil || named.Tab != task.Tab {
+		t.Fatalf("the agent's own tab: %+v %v", named, err)
+	}
+	if err := k.Close(task); err != nil || task.Tab != "" || k.Alive(task.Resource) || !k.Expired(task, 0) {
+		t.Fatalf("closed %+v %v", task, err)
+	}
+	gone := task.Resource
+	if err := k.Wake(task, helpers.Where{}); err != nil || task.Tab == "" || task.Tab == gone {
+		t.Fatalf("a task whose tab is gone wakes in a new one: %+v %v", task, err)
 	}
 }
 
@@ -87,7 +123,7 @@ func TestForgetClosesTheTabsBrowserAndACallOnAGoneTabIsAnError(t *testing.T) {
 	if _, err := h.m.Close(context.Background(), tab); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := k.Call(context.Background(), tab, "r", "look", json.RawMessage(`{}`)); err == nil {
+	if _, _, err := k.Call(context.Background(), &helpers.Task{ID: "r", Resource: tab}, "look", json.RawMessage(`{}`)); err == nil {
 		t.Fatal("a tab that is gone must fail the call")
 	}
 }
@@ -198,7 +234,7 @@ func TestAPopupIsPartOfTheTabsWorldAndNoOtherTabIs(t *testing.T) {
 	if out = call(t, k, tab, "look", `{}`); !strings.Contains(out, "title: Main") {
 		t.Fatalf("the tab stays the page acted on:\n%s", out)
 	}
-	if _, _, err := k.Call(ctx, tab, "run1", "look", json.RawMessage(`{"page":"`+other+`"}`)); err == nil || !strings.Contains(err.Error(), "not your tab") {
+	if _, _, err := k.Call(ctx, &helpers.Task{ID: "run1", Resource: tab}, "look", json.RawMessage(`{"page":"`+other+`"}`)); err == nil || !strings.Contains(err.Error(), "not your tab") {
 		t.Fatalf("another agent's tab is out of reach: %v", err)
 	}
 }

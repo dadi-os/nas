@@ -54,9 +54,9 @@ type ManagerConfig struct {
 	MaxStreams int
 	// Masker passes every snapshot before it is stored; nil stores pictures as they are.
 	Masker Masker
-	// HaltAgent interrupts the browser runs of an agent whose workspace is being removed; nil
-	// interrupts none.
-	HaltAgent func(agent string)
+	// RetireAgent stops every helper task of an agent whose workspace is being removed and closes
+	// their tabs and shells; nil stops none.
+	RetireAgent func(agent string)
 	// ResolveFile turns a box path a file_chooser answer names into the file to attach, or
 	// refuses it. Required.
 	ResolveFile func(path string) (string, error)
@@ -114,7 +114,7 @@ type Manager struct {
 	imuIcons    sync.Mutex
 	iconCalls   map[string]*iconCall
 	iconFailed  map[string]time.Time
-	haltAgent   func(agent string)
+	retireAgent func(agent string)
 	// closing is set when Shutdown begins; no Chromium starts after it.
 	closing atomic.Bool
 	// shell is the terminal and session side, nil until StartShell.
@@ -144,7 +144,7 @@ func NewManager(c ManagerConfig) (*Manager, error) {
 		iconResolve: func(ctx context.Context, host string) ([]net.IP, error) {
 			return net.DefaultResolver.LookupIP(ctx, "ip", host)
 		},
-		iconBackoff: []time.Duration{time.Second, 4 * time.Second}, iconCalls: map[string]*iconCall{}, iconFailed: map[string]time.Time{}, haltAgent: c.HaltAgent}
+		iconBackoff: []time.Duration{time.Second, 4 * time.Second}, iconCalls: map[string]*iconCall{}, iconFailed: map[string]time.Time{}, retireAgent: c.RetireAgent}
 	m.initStreams(c)
 	m.rtc = rtcState{transport: c.RTC, sessions: map[string]*rtcSession{}, perTab: map[string]int{}}
 	c.Store.SetWorkspaceStopper(m.removeWorkspace)
@@ -506,14 +506,15 @@ func (m *Manager) openNew(ctx context.Context, id string) (Tab, error) {
 	return tab, nil
 }
 
-// RemoveAgentWorkspace deletes an agent's workspace: its browser tasks are halted first so none
-// is left driving a profile that goes away, then the workspace, its tabs and its profile folder.
+// RemoveAgentWorkspace deletes an agent's workspace: every helper task of the agent is stopped
+// first, its tabs and shells closed, so none is left working in a profile that goes away; then
+// the workspace, its tabs and its profile folder go.
 func (m *Manager) RemoveAgentWorkspace(agent string) (AgentWorkspaceRemoval, error) {
 	if _, ok := m.store.AgentWorkspace(agent); !ok {
 		return AgentWorkspaceRemoval{}, nil
 	}
-	if m.haltAgent != nil {
-		m.haltAgent(agent)
+	if m.retireAgent != nil {
+		m.retireAgent(agent)
 	}
 	return m.store.RemoveAgentWorkspace(agent)
 }

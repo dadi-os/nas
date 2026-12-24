@@ -75,7 +75,7 @@ func TestARunnerRepairsAPoisonedTaskOnLoadAndSavesIt(t *testing.T) {
 	if err := r.save(task); err != nil {
 		t.Fatal(err)
 	}
-	reloaded, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, nil, func(Report) {})
+	reloaded, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, func(Report) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestARunnerRepairsAPoisonedTaskOnLoadAndSavesIt(t *testing.T) {
 	if historyBreak(got) != -1 {
 		t.Fatal("reloaded history still broken")
 	}
-	again, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, nil, func(Report) {})
+	again, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, func(Report) {})
 	if err != nil {
 		t.Fatal(err)
 	}

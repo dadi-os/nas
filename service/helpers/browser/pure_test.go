@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/dadi-os/nas/service/helpers/vault"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dadi-os/nas/service/helpers"
 	"github.com/dadi-os/nas/service/helpers/sites"
+	"github.com/dadi-os/nas/service/helpers/vault"
 )
 
 func TestSiteOfAndSitesIn(t *testing.T) {
@@ -359,14 +360,14 @@ func TestSiteProfileIsShownOnceForEachHostInATask(t *testing.T) {
 func TestNoteSiteRejectsAnUnknownFieldAndSavesAKnownOne(t *testing.T) {
 	store := testSites(t)
 	k := &Kit{profiles: store}
-	_, _, err := k.Call(context.Background(), "t-1", "r1", "note_site", json.RawMessage(`{"host":"d2l.msu.edu","field":"favourite_colour","value":"blue"}`))
+	_, _, err := k.Call(context.Background(), &helpers.Task{ID: "r1", Resource: "t-1"}, "note_site", json.RawMessage(`{"host":"d2l.msu.edu","field":"favourite_colour","value":"blue"}`))
 	if err == nil || !strings.Contains(err.Error(), "unknown field") {
 		t.Fatalf("unknown field: %v", err)
 	}
 	if _, found, _ := store.Get("d2l.msu.edu"); found {
 		t.Fatal("a rejected note created a profile")
 	}
-	if _, _, err := k.Call(context.Background(), "t-1", "r1", "note_site", json.RawMessage(`{"host":"d2l.msu.edu","field":"sign_in","value":{"method":"passkey","item":"MSU"}}`)); err != nil {
+	if _, _, err := k.Call(context.Background(), &helpers.Task{ID: "r1", Resource: "t-1"}, "note_site", json.RawMessage(`{"host":"d2l.msu.edu","field":"sign_in","value":{"method":"passkey","item":"MSU"}}`)); err != nil {
 		t.Fatal(err)
 	}
 	if p, found, _ := store.Get("d2l.msu.edu"); !found || p.SignIn == nil || p.SignIn.Item != "MSU" {
@@ -382,10 +383,10 @@ func TestHostsAreCollectedOncePerReportInFirstVisitOrder(t *testing.T) {
 	for _, address := range []string{"https://d2l.msu.edu/d2l/home", "https://login.MSU.edu/sso", "https://d2l.msu.edu/d2l/le/1", "about:blank", ""} {
 		s.noteHost(address)
 	}
-	if got := k.TakeHosts("t-1"); !slices.Equal(got, []string{"d2l.msu.edu", "login.msu.edu"}) {
+	if got := k.TakeHosts(&helpers.Task{Resource: "t-1"}); !slices.Equal(got, []string{"d2l.msu.edu", "login.msu.edu"}) {
 		t.Fatalf("hosts %v", got)
 	}
-	if got := k.TakeHosts("t-1"); len(got) != 0 {
+	if got := k.TakeHosts(&helpers.Task{Resource: "t-1"}); len(got) != 0 {
 		t.Fatalf("hosts came back twice: %v", got)
 	}
 }

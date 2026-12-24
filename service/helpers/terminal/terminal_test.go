@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/dadi-os/nas/service/helpers"
 	"github.com/dadi-os/nas/service/web"
@@ -21,6 +23,15 @@ type fakeNas struct {
 	bodies   []map[string]any
 	by       []string
 	exec     func(command string) map[string]any
+}
+
+// tool runs one tool of kit on task; no terminal tool takes a picture.
+func tool(kit *Kit, task *helpers.Task, name string, input json.RawMessage) (string, error) {
+	out, img, err := kit.Call(context.Background(), task, name, input)
+	if img != nil {
+		panic("a terminal tool took a picture")
+	}
+	return out, err
 }
 
 func (f *fakeNas) server(t *testing.T) *httptest.Server {
@@ -72,7 +83,7 @@ func newTestKit(t *testing.T, f *fakeNas) (*Kit, *helpers.Task) {
 		t.Fatal(err)
 	}
 	task := &helpers.Task{ID: "ab12cd34", Kind: "terminal", Memo: map[string]string{}}
-	if err := kit.Wake(task); err != nil {
+	if err := kit.Wake(task, helpers.Where{}); err != nil {
 		t.Fatal(err)
 	}
 	return kit, task
@@ -113,7 +124,7 @@ func TestRunKeepsFullOutputInALogAndReportsTheExitCode(t *testing.T) {
 	if task.Resource != "t3" || task.Cwd != "/var/home/dadi" {
 		t.Fatalf("woke %+v", task)
 	}
-	out, err := kit.Call(task, "run", json.RawMessage(`{"command":"make test","cwd":"/var/home/dadi/projects/x"}`))
+	out, err := tool(kit, task, "run", json.RawMessage(`{"command":"make test","cwd":"/var/home/dadi/projects/x"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,20 +145,20 @@ func TestBackgroundJobsAreFollowedAndStopped(t *testing.T) {
 		return map[string]any{"exit_code": 0, "output": "running\nlistening on :3000"}
 	}}
 	kit, task := newTestKit(t, f)
-	out, err := kit.Call(task, "run", json.RawMessage(`{"command":"npm run dev","background":true}`))
+	out, err := tool(kit, task, "run", json.RawMessage(`{"command":"npm run dev","background":true}`))
 	if err != nil || !strings.Contains(out, "handle 4242") {
 		t.Fatalf("start %q %v", out, err)
 	}
 	if !strings.Contains(kit.State(task), "Background jobs: 4242") {
 		t.Fatalf("state %q", kit.State(task))
 	}
-	if out, err := kit.Call(task, "job", json.RawMessage(`{"handle":"4242"}`)); err != nil || !strings.Contains(out, "listening") {
+	if out, err := tool(kit, task, "job", json.RawMessage(`{"handle":"4242"}`)); err != nil || !strings.Contains(out, "listening") {
 		t.Fatalf("read %q %v", out, err)
 	}
-	if _, err := kit.Call(task, "job", json.RawMessage(`{"handle":"4242","stop":true}`)); err != nil {
+	if _, err := tool(kit, task, "job", json.RawMessage(`{"handle":"4242","stop":true}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := kit.Call(task, "job", json.RawMessage(`{"handle":"4242"}`)); err == nil {
+	if _, err := tool(kit, task, "job", json.RawMessage(`{"handle":"4242"}`)); err == nil {
 		t.Fatal("followed a stopped job")
 	}
 }
@@ -155,7 +166,7 @@ func TestBackgroundJobsAreFollowedAndStopped(t *testing.T) {
 func TestSecretIsStagedLoadedAndScrubbed(t *testing.T) {
 	f := &fakeNas{exec: func(string) map[string]any { return map[string]any{"exit_code": 0, "output": "token=s3cr3t ok"} }}
 	kit, task := newTestKit(t, f)
-	out, err := kit.Call(task, "secret", json.RawMessage(`{"name":"Stripe API key","env":"STRIPE_KEY","command":"curl -u $STRIPE_KEY: https://api"}`))
+	out, err := tool(kit, task, "secret", json.RawMessage(`{"name":"Stripe API key","env":"STRIPE_KEY","command":"curl -u $STRIPE_KEY: https://api"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,20 +182,20 @@ func TestSecretIsStagedLoadedAndScrubbed(t *testing.T) {
 func TestReadRangeAndEditsShowInTheState(t *testing.T) {
 	f := &fakeNas{exec: func(string) map[string]any { return map[string]any{"exit_code": 0, "output": ""} }}
 	kit, task := newTestKit(t, f)
-	if _, err := kit.Call(task, "read", json.RawMessage(`{"path":"/a.go","range":"120-180"}`)); err != nil {
+	if _, err := tool(kit, task, "read", json.RawMessage(`{"path":"/a.go","range":"120-180"}`)); err != nil {
 		t.Fatal(err)
 	}
 	body := f.bodies[len(f.bodies)-1]
 	if body["offset"] != float64(120) || body["limit"] != float64(61) {
 		t.Fatalf("read body %v", body)
 	}
-	if _, err := kit.Call(task, "read", json.RawMessage(`{"path":"/a.go","range":"9-3"}`)); err == nil {
+	if _, err := tool(kit, task, "read", json.RawMessage(`{"path":"/a.go","range":"9-3"}`)); err == nil {
 		t.Fatal("accepted a backwards range")
 	}
-	if _, err := kit.Call(task, "edit", json.RawMessage(`{"path":"/a.go","old":"x","new":"y"}`)); err != nil {
+	if _, err := tool(kit, task, "edit", json.RawMessage(`{"path":"/a.go","old":"x","new":"y"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := kit.Call(task, "write", json.RawMessage(`{"path":"/b.go","content":"hello"}`)); err != nil {
+	if _, err := tool(kit, task, "write", json.RawMessage(`{"path":"/b.go","content":"hello"}`)); err != nil {
 		t.Fatal(err)
 	}
 	if state := kit.State(task); !strings.Contains(state, "Files touched: /a.go, /b.go") {
@@ -204,7 +215,7 @@ func TestKilledCommandIsReportedWithItsTimeout(t *testing.T) {
 		return map[string]any{"exit_code": nil, "output": "partial", "timed_out": true, "killed": true}
 	}}
 	kit, task := newTestKit(t, f)
-	out, err := kit.Call(task, "run", json.RawMessage(`{"command":"sleep 999","timeout":5}`))
+	out, err := tool(kit, task, "run", json.RawMessage(`{"command":"sleep 999","timeout":5}`))
 	if err != nil || !strings.HasPrefix(out, "killed: no completion within 5s") || !strings.HasSuffix(out, "partial") {
 		t.Fatalf("result %q %v", out, err)
 	}
@@ -217,7 +228,7 @@ func TestUnresponsiveShellIsReplacedAndSaidSo(t *testing.T) {
 	kit, task := newTestKit(t, f)
 	task.Note("job:4242", "/tmp/log")
 	task.Resource = "t1"
-	out, err := kit.Call(task, "run", json.RawMessage(`{"command":"sleep 999","timeout":5}`))
+	out, err := tool(kit, task, "run", json.RawMessage(`{"command":"sleep 999","timeout":5}`))
 	if err != nil || !strings.HasPrefix(out, "shell unresponsive: no completion within 5s") {
 		t.Fatalf("result %q %v", out, err)
 	}
@@ -229,7 +240,7 @@ func TestUnresponsiveShellIsReplacedAndSaidSo(t *testing.T) {
 func TestHaltKillsTheShellsProcessTree(t *testing.T) {
 	f := &fakeNas{}
 	kit, task := newTestKit(t, f)
-	if err := kit.Halt(task); err != nil {
+	if err := kit.Close(task); err != nil {
 		t.Fatal(err)
 	}
 	if got := f.requests[len(f.requests)-1]; got != "DELETE /terminals/t3" {
@@ -237,7 +248,7 @@ func TestHaltKillsTheShellsProcessTree(t *testing.T) {
 	}
 	task.Resource = ""
 	before := len(f.requests)
-	if err := kit.Halt(task); err != nil || len(f.requests) != before {
+	if err := kit.Close(task); err != nil || len(f.requests) != before {
 		t.Fatalf("halt with no shell made a request: %v", err)
 	}
 }
@@ -247,7 +258,7 @@ func TestSecretTakesAnyFieldOfAnyItemAndSeveralAtOnce(t *testing.T) {
 		return map[string]any{"exit_code": 0, "output": "card 4242 4242 4242 4242 pw hunter2 code 424242"}
 	}}
 	kit, task := newTestKit(t, f)
-	out, err := kit.Call(task, "secret", json.RawMessage(`{"command":"run","secrets":[{"item":"Visa","field":"number","env":"CARD"},{"item":"AWS","env":"PW"},{"item":"AWS","field":"totp","env":"MFA"}]}`))
+	out, err := tool(kit, task, "secret", json.RawMessage(`{"command":"run","secrets":[{"item":"Visa","field":"number","env":"CARD"},{"item":"AWS","env":"PW"},{"item":"AWS","field":"totp","env":"MFA"}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +278,7 @@ func TestSecretTakesAnyFieldOfAnyItemAndSeveralAtOnce(t *testing.T) {
 
 func TestVaultFindShowsNamesAndNeverSecrets(t *testing.T) {
 	kit, task := newTestKit(t, &fakeNas{exec: func(string) map[string]any { return nil }})
-	out, err := kit.Call(task, "vault_find", json.RawMessage(`{}`))
+	out, err := tool(kit, task, "vault_find", json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,14 +313,14 @@ func TestVaultSaveReadsSecretsFromFilesAndCommandsAndNeverShowsThem(t *testing.T
 		return map[string]any{"exit_code": 0, "output": "sk_live_abcdef123456\n"}
 	}}
 	kit, task := newTestKit(t, f)
-	out, err := kit.Call(task, "vault_save", json.RawMessage(`{"kind":"login","name":"Stripe","folder":"Finance","fields":[{"field":"username","value":"ankur"},{"field":"password","command":"printenv KEY"}]}`))
+	out, err := tool(kit, task, "vault_save", json.RawMessage(`{"kind":"login","name":"Stripe","folder":"Finance","fields":[{"field":"username","value":"ankur"},{"field":"password","command":"printenv KEY"}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(out, "sk_live") || !strings.Contains(out, "password=stored") || !strings.Contains(out, "username=ankur") {
 		t.Fatalf("result %q", out)
 	}
-	if _, err := kit.Call(task, "vault_save", json.RawMessage(`{"kind":"login","name":"Stripe","folder":"Finance","fields":[{"field":"password","value":"sk_live_abcdef123456"}]}`)); err == nil || strings.Contains(err.Error(), "sk_live") {
+	if _, err := tool(kit, task, "vault_save", json.RawMessage(`{"kind":"login","name":"Stripe","folder":"Finance","fields":[{"field":"password","value":"sk_live_abcdef123456"}]}`)); err == nil || strings.Contains(err.Error(), "sk_live") {
 		t.Fatalf("a secret as text: %v", err)
 	}
 }
@@ -325,7 +336,7 @@ func TestVaultSaveCommandSourceTakesSecretsInItsEnvironmentOnly(t *testing.T) {
  {"field":"username","value":"ankur.dev"},
  {"field":"custom:Super User ID","type":"hidden","command":"python3 imap_pick.py","secrets":[{"name":"Gmail App Password","env":"IMAP_PW"}]},
  {"field":"password","command":"printenv PW","secrets":[{"item":"AWS","env":"PW"}]}]}`
-	out, err := kit.Call(task, "vault_save", json.RawMessage(call))
+	out, err := tool(kit, task, "vault_save", json.RawMessage(call))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,17 +374,17 @@ func TestVaultSaveCommandSourceFailuresShowNothing(t *testing.T) {
 	field := func(extra string) json.RawMessage {
 		return json.RawMessage(`{"kind":"login","name":"X","folder":"Finance","fields":[{"field":"password","command":"x","secrets":[{"name":"Gmail App Password","env":"PW"}]` + extra + `}]}`)
 	}
-	if _, err := kit.Call(task, "vault_save", field("")); err == nil || strings.Contains(err.Error(), "s3cr3t") || strings.Contains(err.Error(), "SU-998877") {
+	if _, err := tool(kit, task, "vault_save", field("")); err == nil || strings.Contains(err.Error(), "s3cr3t") || strings.Contains(err.Error(), "SU-998877") {
 		t.Fatalf("a failing command: %v", err)
 	}
 	code, output = 0, " \n\t"
-	if _, err := kit.Call(task, "vault_save", field("")); err == nil || !strings.Contains(err.Error(), "printed nothing") {
+	if _, err := tool(kit, task, "vault_save", field("")); err == nil || !strings.Contains(err.Error(), "printed nothing") {
 		t.Fatalf("empty output: %v", err)
 	}
-	if _, err := kit.Call(task, "vault_save", json.RawMessage(`{"kind":"login","name":"X","folder":"Finance","fields":[{"field":"password","value":"literal-pw-1234"}]}`)); err == nil || strings.Contains(err.Error(), "literal-pw-1234") {
+	if _, err := tool(kit, task, "vault_save", json.RawMessage(`{"kind":"login","name":"X","folder":"Finance","fields":[{"field":"password","value":"literal-pw-1234"}]}`)); err == nil || strings.Contains(err.Error(), "literal-pw-1234") {
 		t.Fatalf("a literal secret: %v", err)
 	}
-	if _, err := kit.Call(task, "vault_save", json.RawMessage(`{"kind":"login","name":"X","folder":"Finance","fields":[{"field":"password","file":"/x","secrets":[{"name":"n","env":"E"}]}]}`)); err == nil {
+	if _, err := tool(kit, task, "vault_save", json.RawMessage(`{"kind":"login","name":"X","folder":"Finance","fields":[{"field":"password","file":"/x","secrets":[{"name":"n","env":"E"}]}]}`)); err == nil {
 		t.Fatal("secrets with a file")
 	}
 }
@@ -407,12 +418,12 @@ func tabbedKit(t *testing.T, f *fakeNas, tabs Tabs) *Kit {
 	return kit
 }
 
-func TestWakeShowsTheShellAsTheTasksTabAndSleepAndHaltTakeItAway(t *testing.T) {
+func TestWakeShowsTheShellAsTheTasksTabAndSleepAndCloseTakeItAway(t *testing.T) {
 	f := &fakeNas{}
 	tabs := &fakeTabs{}
 	kit := tabbedKit(t, f, tabs)
 	task := &helpers.Task{ID: "ab12cd34", Kind: "terminal", Owner: "finance", Purpose: "Reconcile the statement\nthen file it", Memo: map[string]string{}}
-	if err := kit.Wake(task); err != nil {
+	if err := kit.Wake(task, helpers.Where{}); err != nil {
 		t.Fatal(err)
 	}
 	if task.Tab != "t-ab12cd34" || len(tabs.opened) != 1 || tabs.opened[0] != "finance|t-ab12cd34|Reconcile the statement|t3" {
@@ -424,13 +435,13 @@ func TestWakeShowsTheShellAsTheTasksTabAndSleepAndHaltTakeItAway(t *testing.T) {
 	if task.Tab != "" || len(tabs.closed) != 1 || tabs.closed[0] != "t-ab12cd34" {
 		t.Fatalf("tab %q, closed %v", task.Tab, tabs.closed)
 	}
-	if err := kit.Wake(task); err != nil || task.Tab != "t-ab12cd34" {
+	if err := kit.Wake(task, helpers.Where{}); err != nil || task.Tab != "t-ab12cd34" {
 		t.Fatalf("a re-wake gives another link: %q %v", task.Tab, err)
 	}
-	if err := kit.Halt(task); err != nil || task.Tab != "" || tabs.closed[len(tabs.closed)-1] != "t-ab12cd34" {
-		t.Fatalf("halt: tab %q, closed %v, %v", task.Tab, tabs.closed, err)
+	if err := kit.Close(task); err != nil || task.Tab != "" || tabs.closed[len(tabs.closed)-1] != "t-ab12cd34" {
+		t.Fatalf("close: tab %q, closed %v, %v", task.Tab, tabs.closed, err)
 	}
-	if kit.IdleSleep() != web.AgentTabLifetime {
+	if kit.Expired(task, web.AgentTabLifetime) || !kit.Expired(task, web.AgentTabLifetime+time.Second) {
 		t.Fatal("a shell and its tab do not live the agent tab hour")
 	}
 }
@@ -439,7 +450,7 @@ func TestWakeThatCannotShowTheShellEndsItAndFails(t *testing.T) {
 	f := &fakeNas{}
 	kit := tabbedKit(t, f, &fakeTabs{fail: errors.New("tree unavailable")})
 	task := &helpers.Task{ID: "ab12cd34", Kind: "terminal", Owner: "finance", Memo: map[string]string{}}
-	if err := kit.Wake(task); err == nil || task.Tab != "" || task.Resource != "" {
+	if err := kit.Wake(task, helpers.Where{}); err == nil || task.Tab != "" || task.Resource != "" {
 		t.Fatalf("%v %+v", err, task)
 	}
 	if got := f.requests[len(f.requests)-1]; got != "DELETE /terminals/t3" {
