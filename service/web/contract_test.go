@@ -93,6 +93,13 @@ func TestFixturesRoundTrip(t *testing.T) {
 		{"folder_patch.json", &FolderPatch{}},
 		{"tab_create_file.json", &TabCreate{}},
 		{"tab_patch_folder.json", &TabPatch{}},
+		{"tab_create_terminal.json", &TabCreate{}},
+		{"tab_create_session.json", &TabCreate{}},
+		{"tab_patch_title.json", &TabPatch{}},
+		{"event_tab_state_terminal.json", &TabStateEvent{}},
+		{"event_tab_state_session_gone.json", &TabStateEvent{}},
+		{"pty_resize.json", &ptyMessage{}},
+		{"pty_closed.json", &ptyNotice{}},
 	}
 	for _, c := range cases {
 		t.Run(c.file, func(t *testing.T) { assertRoundTrip(t, c.file, c.into) })
@@ -221,7 +228,7 @@ func TestErrorFixtures(t *testing.T) {
 	strictDecode(t, fixture(t, "errors.json"), &all)
 	for _, code := range []string{CodeInvalidRequest, CodeNotFound, CodeConflict, CodeBusy, CodeInternal,
 		CodeFrozen, CodePromptClosed, CodeProfileUnavailable, CodeEncoderUnavailable, CodeRTCFailed, CodeStreamLimit, CodeFaviconNotFound, CodeSystemOwned,
-		CodeTabNotOnBox, CodeTabNotLocal, CodeTabIDConflict, CodeTabNotWeb, CodeFolderIDConflict, CodeFolderNotEmpty, CodeSyncNotFound, CodeSyncConflict, CodeSyncPrecondition, CodeSyncTooLarge, CodeSyncContentType, CodeFaviconTooLarge} {
+		CodeTabNotOnBox, CodeTabNotLocal, CodeTabIDConflict, CodeTabNotWeb, CodeFolderIDConflict, CodeFolderNotEmpty, CodeTabNotTerminal, CodeTerminalGone, CodeTaskNotFound, CodeSyncNotFound, CodeSyncConflict, CodeSyncPrecondition, CodeSyncTooLarge, CodeSyncContentType, CodeFaviconTooLarge} {
 		e, ok := all[code]
 		if !ok {
 			t.Errorf("no error fixture for %s", code)

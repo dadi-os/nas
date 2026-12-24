@@ -40,6 +40,12 @@ const (
 	CodeFolderIDConflict = "folder_id_conflict"
 	// CodeFolderNotEmpty is 409: the folder still holds tabs; move or close them first.
 	CodeFolderNotEmpty = "folder_not_empty"
+	// CodeTabNotTerminal is 409: the route needs a terminal tab.
+	CodeTabNotTerminal = "tab_not_terminal"
+	// CodeTerminalGone is 409: the terminal tab's tmux session no longer exists.
+	CodeTerminalGone = "terminal_gone"
+	// CodeTaskNotFound is 404: the helper task a session tab names does not exist.
+	CodeTaskNotFound = "task_not_found"
 	// CodeSyncNotFound is 404: the workspace has no sync blob.
 	CodeSyncNotFound = "sync_not_found"
 	// CodeSyncConflict is 412: the blob moved on (or exists, or does not); ETag holds the current
@@ -84,6 +90,16 @@ const (
 	LogSyncWritten           = "web_sync_written"
 	LogSyncDeleted           = "web_sync_deleted"
 	LogSyncOrphaned          = "web_sync_orphaned"
+
+	LogTerminalGone       = "web_terminal_gone"
+	LogTerminalOrphan     = "web_terminal_orphan"
+	LogTerminalListFailed = "web_terminal_list_failed"
+	LogTerminalKillFailed = "web_terminal_kill_failed"
+	LogSessionGone        = "web_session_gone"
+	LogSessionLookup      = "web_session_lookup_failed"
+	LogPtyStarted         = "web_pty_started"
+	LogPtyEnded           = "web_pty_ended"
+	LogPtySlow            = "web_pty_slow"
 
 	LogEncoderSelected = "web_encoder_selected"
 	LogEncoderFailed   = "web_encoder_failed"

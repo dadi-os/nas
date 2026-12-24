@@ -16,6 +16,9 @@ const (
 	TabFrozen  TabState = "frozen"
 	TabWaking  TabState = "waking"
 	TabCrashed TabState = "crashed"
+	// TabGone is a terminal or session tab whose tmux session or helper task no longer exists. The
+	// tab stays, so the user sees what vanished and closes it.
+	TabGone TabState = "gone"
 )
 
 // Values of Tab.Kind. A web tab is a page (the browser model, with Where); the other kinds belong
@@ -204,6 +207,26 @@ type Tab struct {
 	TerminalID string         `json:"terminal_id,omitempty"`
 	TaskKind   string         `json:"task_kind,omitempty"`
 	TaskID     string         `json:"task_id,omitempty"`
+	// Terminal and Session are the live state of a terminal and a session tab. They are not stored:
+	// a restart clears them and the next reconcile fills them in.
+	Terminal *TerminalLive `json:"terminal,omitempty"`
+	Session  *SessionLive  `json:"session,omitempty"`
+}
+
+// TerminalLive is what the box knows of a terminal tab's tmux session while it runs: Busy is true
+// while a command, or an exec of an agent, occupies it, and Cwd is the shell's working directory.
+type TerminalLive struct {
+	Alive bool   `json:"alive"`
+	Busy  bool   `json:"busy"`
+	Cwd   string `json:"cwd,omitempty"`
+}
+
+// SessionLive mirrors the helper task a session tab follows: Status is the task's status
+// (working, paused, idle, asking, asleep or stopped) and ReportSeq the Seq of its latest report,
+// 0 before it has made one.
+type SessionLive struct {
+	Status    string `json:"status"`
+	ReportSeq int64  `json:"report_seq"`
 }
 
 // Tree is GET /web/tree. User workspaces come first by Order, then agent workspaces by Order;
@@ -292,7 +315,7 @@ type PromptAnswer struct {
 // Kind is KindWeb when absent. A file, terminal or session tab is box-owned: Where must be absent
 // or box, URL is empty, and its kind's fields are required (Path for a file; TerminalID for a
 // terminal; TaskKind and TaskID, and a FolderID, for a session). FolderID puts the tab in a folder
-// of the same workspace. Creating a terminal or session tab here only records it.
+// of the same workspace. A terminal tab starts its tmux session (see Cwd) and a session tab follows an existing helper task.
 type TabCreate struct {
 	// ID is an id the caller made for the tab: "t-" and 8 lowercase hex digits. The same id again for the same workspace returns the tab
 	// that exists (200), so a retried create makes one tab; in another workspace it is 409 tab_id_conflict. Left out, the box mints one.
@@ -307,11 +330,15 @@ type TabCreate struct {
 	HistoryIndex *int           `json:"history_index,omitempty"`
 	Kind         string         `json:"kind,omitempty"`
 	FolderID     string         `json:"folder_id,omitempty"`
-	Path         string         `json:"path,omitempty"`
-	ViewState    *FileViewState `json:"view_state,omitempty"`
-	TerminalID   string         `json:"terminal_id,omitempty"`
-	TaskKind     string         `json:"task_kind,omitempty"`
-	TaskID       string         `json:"task_id,omitempty"`
+	// Cwd is where a terminal tab's shell starts: an absolute path or a box:// address of an
+	// existing directory. Absent, the folder's bound path is used when it is a directory, else the
+	// box home. A terminal tab's TerminalID is the box's to choose and is refused here.
+	Cwd        string         `json:"cwd,omitempty"`
+	Path       string         `json:"path,omitempty"`
+	ViewState  *FileViewState `json:"view_state,omitempty"`
+	TerminalID string         `json:"terminal_id,omitempty"`
+	TaskKind   string         `json:"task_kind,omitempty"`
+	TaskID     string         `json:"task_id,omitempty"`
 }
 
 // FolderCreate is the body of POST /web/workspaces/{id}/folders. ID is an id the caller made ("f-"
@@ -374,6 +401,8 @@ type TabPatch struct {
 	// After then positions it among the destination's tabs. A file, terminal or session tab never
 	// changes workspace.
 	FolderID *string `json:"folder_id,omitempty"`
+	// Title renames a file, terminal or session tab; a web tab's title is its page's.
+	Title *string `json:"title,omitempty"`
 }
 
 // TabPatched is the response of PATCH /web/tabs/{id}. Reopened is true when the tab moved to

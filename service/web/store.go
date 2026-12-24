@@ -1067,6 +1067,9 @@ func (s *Store) CreateTabOnce(workspace string, req TabCreate, createdBy string)
 				return Error{403, CodeSystemOwned, "workspace " + workspace + " belongs to an agent; it holds only web tabs"}
 			}
 			tab.Kind, tab.Title = kind, title
+			if kind != KindFile {
+				tab.State = TabLive
+			}
 			tab.Path, tab.ViewState, tab.TerminalID, tab.TaskKind, tab.TaskID = req.Path, req.ViewState, req.TerminalID, req.TaskKind, req.TaskID
 		}
 		if req.FolderID != "" {
@@ -1111,7 +1114,7 @@ func (s *Store) Tab(id string) (TabDetail, error) {
 // PatchTab pins, unpins, reorders or moves a tab. Moving to another workspace reopens the tab
 // there: a new id, signed out, frozen until opened.
 func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
-	if req.Pinned == nil && req.After == nil && req.WorkspaceID == nil && req.PinnedURL == nil && req.FolderID == nil {
+	if req.Pinned == nil && req.After == nil && req.WorkspaceID == nil && req.PinnedURL == nil && req.FolderID == nil && req.Title == nil {
 		return TabPatched{}, invalid("nothing to change")
 	}
 	if req.PinnedURL != nil {
@@ -1121,6 +1124,13 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 		}
 		req.PinnedURL = &clean
 	}
+	var title string
+	if req.Title != nil {
+		var err error
+		if title, err = cleanTitle(*req.Title); err != nil {
+			return TabPatched{}, err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out TabPatched
@@ -1129,6 +1139,9 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 		tab := t.tab(id)
 		if tab == nil {
 			return missing("tab", id)
+		}
+		if req.Title != nil && isWebTab(*tab) {
+			return invalid("a web tab's title is its page's; only file, terminal and session tabs are renamed")
 		}
 		now := s.now().UTC()
 		pinned := tab.Pinned
@@ -1206,11 +1219,14 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 			moved = true
 			return nil
 		}
-		if pinned == tab.Pinned && bookmark == tab.PinnedURL && req.After == nil && !movedLocal && folder == tab.FolderID {
+		if pinned == tab.Pinned && bookmark == tab.PinnedURL && req.After == nil && !movedLocal && folder == tab.FolderID && (req.Title == nil || title == tab.Title) {
 			out = TabPatched{Tab: *tab}
 			return errNoChange
 		}
 		tab.PinnedURL = bookmark
+		if req.Title != nil {
+			tab.Title = title
+		}
 		if pinned != tab.Pinned || req.After != nil || movedLocal || folder != tab.FolderID {
 			tab.FolderID = folder
 			after := req.After
@@ -1336,6 +1352,9 @@ type TabUpdate struct {
 	History      *[]HistoryEntry
 	HistoryIndex *int
 	Opened       bool
+	// Terminal and Session replace the live state of a terminal and a session tab.
+	Terminal *TerminalLive
+	Session  *SessionLive
 }
 
 // UpdateTab applies u, publishes a tab_state event and schedules the file write. It does not
@@ -1343,7 +1362,7 @@ type TabUpdate struct {
 func (s *Store) UpdateTab(id string, u TabUpdate) error {
 	if u.State != nil {
 		switch *u.State {
-		case TabLive, TabFrozen, TabWaking, TabCrashed:
+		case TabLive, TabFrozen, TabWaking, TabCrashed, TabGone:
 		default:
 			return invalid("unknown tab state %q", *u.State)
 		}
@@ -1353,6 +1372,9 @@ func (s *Store) UpdateTab(id string, u TabUpdate) error {
 	tab := s.tree.tab(id)
 	if tab == nil {
 		return missing("tab", id)
+	}
+	if u.State != nil && *u.State == TabGone && isWebTab(*tab) {
+		return invalid("only a terminal or session tab can be gone")
 	}
 	s.applyUpdate(tab, u)
 	return nil
@@ -1407,6 +1429,12 @@ func (s *Store) applyUpdate(tab *Tab, u TabUpdate) {
 		now := s.now().UTC()
 		tab.LastOpenedAt, tab.LastUsedAt = &now, now
 	}
+	if u.Terminal != nil {
+		tab.Terminal = u.Terminal
+	}
+	if u.Session != nil {
+		tab.Session = u.Session
+	}
 	s.sendState(*tab)
 	if s.dirty == nil {
 		s.dirty = time.AfterFunc(s.flushIn, s.flush)
@@ -1419,7 +1447,8 @@ func (s *Store) sendState(tab Tab) {
 	s.throttle.send(TabStateEvent{Type: EventTabState, Tab: t.ID, Rev: s.tree.Rev, State: t.State, URL: t.URL, Domain: t.Domain,
 		Title: t.Title, PinnedURL: t.PinnedURL, Loading: t.Loading, CanBack: t.CanBack, CanForward: t.CanForward, FaviconURL: t.FaviconURL,
 		SnapshotVersion: t.SnapshotVersion, CrashReason: t.CrashReason, LastUsedAt: t.LastUsedAt, ExpiresAt: t.ExpiresAt, Driving: t.Driving,
-		LastOpenedAt: t.LastOpenedAt, Scroll: t.Scroll, HistoryLen: len(t.History), HistoryIndex: t.HistoryIndex})
+		LastOpenedAt: t.LastOpenedAt, Scroll: t.Scroll, HistoryLen: len(t.History), HistoryIndex: t.HistoryIndex,
+		Terminal: t.Terminal, Session: t.Session})
 }
 
 // SetDriving says a browser helper is working on the tab (d), or that none is (nil). It is
@@ -1924,4 +1953,27 @@ func (s *Store) DeleteFolder(id string) error {
 		t.Folders = kept
 		return nil
 	})
+}
+
+// ShellTabs returns the terminal and session tabs, which the shell reconciles against the box.
+func (s *Store) ShellTabs() []Tab {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Tab
+	for _, tab := range s.tree.Tabs {
+		if tab.Kind == KindTerminal || tab.Kind == KindSession {
+			out = append(out, tab)
+		}
+	}
+	return out
+}
+
+// Folder returns one folder.
+func (s *Store) Folder(id string) (Folder, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if f := s.tree.folder(id); f != nil {
+		return *f, true
+	}
+	return Folder{}, false
 }

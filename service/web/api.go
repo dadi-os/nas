@@ -266,6 +266,15 @@ func Register(mux *http.ServeMux, m *Manager,
 		}
 		serveStream(w, r, m, r.PathValue("id"), p, fail)
 	})
+	mux.HandleFunc("GET /web/tabs/{id}/pty", func(w http.ResponseWriter, r *http.Request) {
+		cols, rows, err := PTYSize(r)
+		if err == nil {
+			err = m.ServePTY(w, r, r.PathValue("id"), cols, rows)
+		}
+		if err != nil {
+			fail(w, r, err)
+		}
+	})
 	mux.HandleFunc("POST /web/tabs/{id}/rtc/offer", func(w http.ResponseWriter, r *http.Request) {
 		var req RTCOfferRequest
 		if decode(w, r, &req) {

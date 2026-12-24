@@ -246,7 +246,7 @@
    "workspace_id": "w-11111111",
    "pinned": false,
    "where": "box",
-   "state": "frozen",
+   "state": "live",
    "loading": false,
    "url": "",
    "title": "build",
@@ -260,13 +260,14 @@
    "kind": "terminal",
    "folder_id": "f-b0000001",
    "order": 2,
-   "terminal_id": "term-1"
+   "terminal_id": "term-1",
+   "terminal": {"alive": true, "busy": false, "cwd": "/home/dadi/Projects/site"}
   },
   {
    "workspace_id": "w-11111111",
    "pinned": false,
    "where": "box",
-   "state": "frozen",
+   "state": "live",
    "loading": false,
    "url": "",
    "title": "Research helper",
@@ -281,7 +282,8 @@
    "folder_id": "f-b0000001",
    "order": 3,
    "task_kind": "browser",
-   "task_id": "task-42"
+   "task_id": "task-42",
+   "session": {"status": "working", "report_seq": 12}
   },
   {
    "workspace_id": "w-11111111",

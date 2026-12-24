@@ -1461,3 +1461,29 @@ func TestResumeDuringParkWaitsForTheParkAndWakesNothingStale(t *testing.T) {
 		t.Fatal("parked is set on a task that is no longer paused")
 	}
 }
+
+func TestStatusAndHoldsReadATaskWithoutItsResource(t *testing.T) {
+	dir := t.TempDir()
+	saved := fmt.Sprintf(`{"id":"cccc3333","kind":"terminal","status":"idle","resource":"t4","last_activity":%q,"last_report":{"seq":7,"task":"task/terminal/cccc3333"},"memo":{},"history":[],"result_sizes":{},"result_order":[],"cleared":{}}`, time.Now().UTC().Format(time.RFC3339))
+	if err := os.WriteFile(dir+"/terminal-cccc3333.json", []byte(saved), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kit := &fakeKit{}
+	r, err := NewRunner(dir, "http://unused", testWorkspace(t), []Kit{kit}, nil, func(Report) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, seq, err := r.Status("terminal", "cccc3333")
+	if err != nil || status != StatusAsleep || seq != 7 {
+		t.Fatalf("%q %d %v", status, seq, err)
+	}
+	for _, missing := range [][2]string{{"terminal", "nope"}, {"browser", "nope"}, {"unknown", "x"}} {
+		var e Error
+		if _, _, err := r.Status(missing[0], missing[1]); !errors.As(err, &e) || e.Status != http.StatusNotFound {
+			t.Fatalf("%v: %v", missing, err)
+		}
+	}
+	if !r.Holds("terminal", "t4") || r.Holds("terminal", "t5") || r.Holds("terminal", "") || r.Holds("browser", "t4") {
+		t.Fatal("holds")
+	}
+}

@@ -117,6 +117,9 @@ type Manager struct {
 	haltAgent   func(agent string)
 	// closing is set when Shutdown begins; no Chromium starts after it.
 	closing atomic.Bool
+	// shell is the terminal and session side, nil until StartShell.
+	shellMu sync.Mutex
+	shell   *shellState
 	streamState
 }
 
@@ -475,6 +478,16 @@ func (m *Manager) CreateTabBy(ctx context.Context, workspace string, req TabCrea
 
 // CreateTabOnce is CreateTabBy that also says whether the tab was made now: a create repeated with the same client id returns the existing tab and opens nothing.
 func (m *Manager) CreateTabOnce(ctx context.Context, workspace string, req TabCreate, createdBy string) (Tab, bool, error) {
+	switch req.Kind {
+	case KindTerminal:
+		return m.createTerminal(workspace, req, createdBy)
+	case KindSession:
+		if _, err := m.store.Tab(req.ID); req.ID == "" || err != nil {
+			if err := m.checkTask(req); err != nil {
+				return Tab{}, false, err
+			}
+		}
+	}
 	tab, made, err := m.store.CreateTabOnce(workspace, req, createdBy)
 	if err != nil || !made || tab.Where == WhereLocal || !isWebTab(tab) {
 		return tab, made, err
@@ -866,6 +879,9 @@ func (m *Manager) ForceClose(ctx context.Context, id string) error {
 	defer l.Unlock()
 	d, err := m.store.Tab(id)
 	if err != nil {
+		return err
+	}
+	if err := m.closeShellTab(d.Tab); err != nil {
 		return err
 	}
 	return m.removeTab(ctx, id, d.WorkspaceID)

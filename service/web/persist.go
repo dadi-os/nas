@@ -293,7 +293,7 @@ func writeTree(path string, t Tree) error {
 		t.Folders = []Folder{}
 	}
 	for i := range t.Tabs {
-		t.Tabs[i].Driving = nil
+		t.Tabs[i].Driving, t.Tabs[i].Terminal, t.Tabs[i].Session = nil, nil, nil
 	}
 	raw, err := json.MarshalIndent(treeFile{Schema: schemaVersion, Tree: t}, "", "  ")
 	if err != nil {
@@ -431,6 +431,10 @@ func validateTree(t Tree) error {
 		}
 		switch tab.State {
 		case TabLive, TabFrozen, TabWaking, TabCrashed:
+		case TabGone:
+			if tab.Kind != KindTerminal && tab.Kind != KindSession {
+				return fmt.Errorf("tab %s is gone but is not a terminal or session tab", tab.ID)
+			}
 		default:
 			return fmt.Errorf("tab %s has state %q", tab.ID, tab.State)
 		}

@@ -24,5 +24,8 @@
   "sync_precondition_required": {"status": 428, "body": {"error": {"type": "sync_precondition_required", "message": "send If-Match: <version> to replace the blob, or If-None-Match: * for the first write"}}},
   "sync_too_large": {"status": 413, "body": {"error": {"type": "sync_too_large", "message": "the sync blob is over 8388608 bytes"}}},
   "sync_unsupported_media_type": {"status": 415, "body": {"error": {"type": "sync_unsupported_media_type", "message": "the sync blob must be sent as application/octet-stream"}}},
-  "favicon_too_large": {"status": 413, "body": {"error": {"type": "favicon_too_large", "message": "the icon is over 262144 bytes"}}}
+  "favicon_too_large": {"status": 413, "body": {"error": {"type": "favicon_too_large", "message": "the icon is over 262144 bytes"}}},
+  "tab_not_terminal": {"status": 409, "body": {"error": {"type": "tab_not_terminal", "message": "tab t-a0000011 is not a terminal tab"}}},
+  "terminal_gone": {"status": 409, "body": {"error": {"type": "terminal_gone", "message": "tab t-a0000012's terminal session no longer exists"}}},
+  "task_not_found": {"status": 404, "body": {"error": {"type": "task_not_found", "message": "task/terminal/9d41c7a2 does not exist"}}}
 }

@@ -1175,6 +1175,44 @@ func (r *Runner) Get(kind, id string) (View, error) {
 	return r.view(kit, t), nil
 }
 
+// Status returns the status of task kind/id and the Seq of its latest report, 0 before it has
+// made one, or a not_found Error. Unlike Get it does not read the task's resource.
+func (r *Runner) Status(kind, id string) (Status, int64, error) {
+	if kind == BrowserKind {
+		v, err := r.Get(kind, id)
+		return v.Status, reportSeq(v.LastReport), err
+	}
+	if _, err := r.kit(kind); err != nil {
+		return "", 0, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t, ok := r.tasks[kind+"/"+id]
+	if !ok {
+		return "", 0, Error{http.StatusNotFound, "not_found", fmt.Sprintf("task/%s/%s does not exist", kind, id)}
+	}
+	return t.Status, reportSeq(t.LastReport), nil
+}
+
+func reportSeq(rep *Report) int64 {
+	if rep == nil {
+		return 0
+	}
+	return rep.Seq
+}
+
+// Holds reports whether a task of kind works in resource, such as a terminal session id.
+func (r *Runner) Holds(kind, resource string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, t := range r.tasks {
+		if t.Kind == kind && resource != "" && r.holds(t, resource) {
+			return true
+		}
+	}
+	return false
+}
+
 // view is t as GET /tasks shows it. The kit's live read of its resource runs after the runner's
 // lock is released.
 func (r *Runner) view(kit Kit, t *Task) View {

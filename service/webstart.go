@@ -14,6 +14,9 @@ import (
 	"github.com/dadi-os/nas/service/web"
 )
 
+// shellReconcileEvery is how often terminal and session tabs are reconciled with the box.
+const shellReconcileEvery = 2 * time.Second
+
 // webSubsystem is the running browser tree. Every failure to build one is returned, never fatal:
 // Nas keeps serving everything else and /web answers 503 web_unavailable with the cause.
 type webSubsystem struct {
