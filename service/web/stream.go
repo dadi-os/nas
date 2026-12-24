@@ -215,15 +215,34 @@ func (s *tabStream) addViewer(v *StreamViewer) error {
 // removeViewer ends one viewer's stream with reason. The last viewer takes the stream down.
 func (s *tabStream) removeViewer(v *StreamViewer, reason error) {
 	s.mu.Lock()
-	if _, ok := s.viewers[v]; ok {
-		delete(s.viewers, v)
-		if !v.closed {
-			v.closed, v.err = true, reason
-			close(v.ch)
-		}
-		s.signal()
-	}
+	s.leaveLocked(v, reason)
 	s.mu.Unlock()
+}
+
+// leaveLocked ends one viewer's stream with reason. When it was the last, the stream ends at
+// once: the encoder is killed rather than left to finish a frame no one will see, and the
+// capture stops, so a tab no one watches costs nothing. Callers hold mu.
+func (s *tabStream) leaveLocked(v *StreamViewer, reason error) {
+	if _, ok := s.viewers[v]; !ok {
+		return
+	}
+	delete(s.viewers, v)
+	if !v.closed {
+		v.closed, v.err = true, reason
+		close(v.ch)
+	}
+	if len(s.viewers) == 0 && !s.ended {
+		s.ended = true
+		close(s.stop)
+	}
+	s.signal()
+}
+
+// isEnded reports whether the stream has stopped taking viewers.
+func (s *tabStream) isEnded() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ended
 }
 
 // setParams changes what one viewer asks of the stream; the encoder follows at its next
@@ -303,10 +322,7 @@ func (s *tabStream) broadcast(c chunk) {
 		case v.ch <- c:
 		default:
 			slog.Warn("web stream viewer dropped", "code", LogStreamSlow, "tab", s.tab)
-			delete(s.viewers, v)
-			v.closed, v.err = true, errStreamSlow
-			close(v.ch)
-			s.signal()
+			s.leaveLocked(v, errStreamSlow)
 		}
 	}
 }

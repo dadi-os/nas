@@ -24,7 +24,8 @@ var (
 	audPrefix  = []byte{0, 0, 1, nalAUD}
 )
 
-// accessUnit is one encoded picture in Annex B, an access unit delimiter first. A keyframe
+// accessUnit is one encoded picture in Annex B, an access unit delimiter first (serveStream moves
+// it to the end). A keyframe
 // always carries its SPS and PPS in band.
 type accessUnit struct {
 	data []byte
@@ -133,6 +134,23 @@ func nalUnits(b []byte) [][]byte {
 		out = append(out, b[start:])
 	}
 	return out
+}
+
+// trailingAUD is the access unit delimiter a viewer's stream ends each picture with.
+var trailingAUD = []byte{0, 0, 0, 1, nalAUD, 0xf0}
+
+// delimitAfter moves an access unit's leading delimiter to its end, so a viewer reading the
+// bytes over a network knows the picture is whole the moment its last byte arrives: an AUD is
+// always two bytes, so it is complete without waiting for the next start code, where a delimiter
+// in front would leave the picture open until the next one is encoded.
+func delimitAfter(b []byte) []byte {
+	for _, sc := range [][]byte{startCode4, audPrefix[:3]} {
+		if len(b) >= len(sc)+2 && bytes.HasPrefix(b, sc) && b[len(sc)]&0x1f == nalAUD {
+			b = b[len(sc)+2:]
+			break
+		}
+	}
+	return append(append(make([]byte, 0, len(b)+len(trailingAUD)), b...), trailingAUD...)
 }
 
 func hasPicture(b []byte) bool {

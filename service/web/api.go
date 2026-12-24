@@ -297,7 +297,7 @@ func streamParams(r *http.Request) (StreamParams, error) {
 const streamFirstWait = 15 * time.Second
 
 // serveStream sends a tab's H.264 as one chunked response (Annex B, an access unit delimiter
-// before every frame, a keyframe first). The first bytes are awaited before the headers so a
+// after every frame, a keyframe first). The first bytes are awaited before the headers so a
 // capture or encoder failure is still a JSON error. The viewer leaves, and with the last one the
 // encoder exits, when the client disconnects or the stream ends.
 func serveStream(w http.ResponseWriter, r *http.Request, m *Manager, tab string, p StreamParams, fail func(http.ResponseWriter, *http.Request, error)) {
@@ -321,7 +321,7 @@ func serveStream(w http.ResponseWriter, r *http.Request, m *Manager, tab string,
 	w.WriteHeader(http.StatusOK)
 	rc := http.NewResponseController(w)
 	for c := first; ; {
-		if _, err := w.Write(c.data); err != nil {
+		if _, err := w.Write(delimitAfter(c.data)); err != nil {
 			return
 		}
 		if err := rc.Flush(); err != nil {

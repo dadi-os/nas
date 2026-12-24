@@ -62,6 +62,18 @@ func (m *Manager) streamOf(tab string) *tabStream {
 	return m.streams[tab]
 }
 
+// activeStreamsLocked counts the streams that still have viewers; one whose last viewer left
+// is stopping and no longer counts against MaxStreamedTabs. Callers hold smu.
+func (m *Manager) activeStreamsLocked() int {
+	n := 0
+	for _, s := range m.streams {
+		if !s.isEnded() {
+			n++
+		}
+	}
+	return n
+}
+
 func (m *Manager) dropStream(tab string, s *tabStream) {
 	m.smu.Lock()
 	if m.streams[tab] == s {
@@ -99,9 +111,22 @@ func (m *Manager) Subscribe(ctx context.Context, id string, p StreamParams) (*St
 	v := &StreamViewer{params: p, ch: make(chan chunk, viewerBuffer), release: m.Retain(id)}
 	m.smu.Lock()
 	s := m.streams[id]
+	for s != nil && s.isEnded() {
+		// The tab's last viewer just left and its capture and encoder are still stopping: a
+		// viewer that reconnects at once waits for them rather than being refused.
+		m.smu.Unlock()
+		select {
+		case <-s.finished:
+		case <-ctx.Done():
+			v.release()
+			return nil, ctx.Err()
+		}
+		m.smu.Lock()
+		s = m.streams[id]
+	}
 	fresh := s == nil
 	if fresh {
-		if len(m.streams) >= m.maxStreams {
+		if m.activeStreamsLocked() >= m.maxStreams {
 			m.smu.Unlock()
 			v.release()
 			return nil, Error{429, CodeStreamLimit, fmt.Sprintf("%d tabs are already streamed; close one first", m.maxStreams)}

@@ -26,8 +26,9 @@ const (
 	StreamDefaultKbps  = 600
 	StreamMinKbps      = 100
 	StreamMaxKbps      = 8000
-	// keyframeSeconds spaces the keyframes of a running encoder.
-	keyframeSeconds = 5
+	// keyframeSeconds is the longest a running encoder goes between keyframes, in frames at the
+	// stream's rate and in wall-clock seconds (the screencast's frame rate varies with the page).
+	keyframeSeconds = 2
 	probeTimeout    = 20 * time.Second
 	encoderStop     = 2 * time.Second
 )
@@ -79,6 +80,7 @@ func ffmpegArgs(enc Encoder, p StreamParams, width int) []string {
 	args = append(args, "-fps_mode", "passthrough", "-vf", fmt.Sprintf("scale=%d:-2,format=yuv420p", width))
 	args = append(args, enc.Args...)
 	return append(args, "-b:v", strconv.Itoa(p.Kbps)+"k", "-g", strconv.Itoa(p.FPS*keyframeSeconds),
+		"-force_key_frames", fmt.Sprintf("expr:gte(t,n_forced*%d)", keyframeSeconds),
 		"-bsf:v", "h264_metadata=aud=insert", "-flush_packets", "1", "-f", "h264", "pipe:1")
 }
 

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"image"
 	"image/jpeg"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -122,7 +123,7 @@ func TestSelectEncoderProbesInOrder(t *testing.T) {
 
 func TestEncoderCommandShape(t *testing.T) {
 	args := strings.Join(ffmpegArgs(Encoders[0], StreamParams{FPS: 10, Width: 960, Kbps: 600}, 960), " ")
-	for _, want := range []string{"-f mpjpeg", "-c:v libopenh264", "-profile:v constrained_baseline", "scale=960:-2", "-b:v 600k", "-g 50", "h264_metadata=aud=insert", "-f h264 pipe:1"} {
+	for _, want := range []string{"-f mpjpeg", "-c:v libopenh264", "-profile:v constrained_baseline", "scale=960:-2", "-b:v 600k", "-g 20", "-force_key_frames expr:gte(t,n_forced*2)", "h264_metadata=aud=insert", "-f h264 pipe:1"} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("missing %q in %s", want, args)
 		}
@@ -463,13 +464,62 @@ func TestStreamHandlerValidatesAndServesChunkedH264(t *testing.T) {
 	if err != nil || resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "video/h264" {
 		t.Fatalf("%v %v", resp, err)
 	}
-	buf := make([]byte, 6)
-	if _, err := resp.Body.Read(buf); err != nil || !bytes.HasPrefix(buf, []byte{0, 0, 0, 1, 0x09}) {
-		t.Fatalf("%v % x", err, buf)
+	frame := []byte{0, 0, 0, 1, 'e', 'A', 'A', 'A', 'A', 0, 0, 0, 1, 0x09, 0xf0}
+	buf := make([]byte, len(frame))
+	if _, err := io.ReadFull(resp.Body, buf); err != nil || !bytes.Equal(buf, frame) {
+		t.Fatalf("the frame first, its delimiter after it: %v % x", err, buf)
 	}
 	pids := starts(log)
 	cancel()
 	eventually(t, "disconnect tears the encoder down", func() bool { return g.streamOf(tab.ID) == nil && len(pids) == 1 && !alive(pids[0]) })
+}
+
+func TestDelimitAfterMovesTheDelimiterToTheEnd(t *testing.T) {
+	aud := []byte{0, 0, 0, 1, 0x09, 0xf0}
+	idr := []byte{0, 0, 0, 1, 0x65, 1, 2}
+	for _, in := range [][]byte{append(append([]byte{}, aud...), idr...), append([]byte{0, 0, 1, 0x09, 0x10}, idr...), idr} {
+		if out := delimitAfter(in); !bytes.Equal(out, append(append([]byte{}, idr...), aud...)) {
+			t.Fatalf("% x -> % x", in, out)
+		}
+	}
+}
+
+// A viewer that leaves frees the tab's stream at once: the encoder is killed, not left to
+// finish, the slot counts for another tab straight away, and a viewer that reconnects while the
+// old capture is still stopping gets a fresh stream rather than frozen or stream_limit.
+func TestLastViewerLeavingReleasesTheStreamAtOnce(t *testing.T) {
+	g, tab, _, _, log := streamingMgr(t)
+	g.maxStreams = 1
+	p := StreamParams{FPS: 5, Width: 640, Kbps: 600}
+	other := g.tab(t, tab.WorkspaceID, "https://example.org/")
+
+	for round := 0; round < 3; round++ {
+		v, err := g.Subscribe(context.Background(), tab.ID, p)
+		if err != nil {
+			t.Fatalf("round %d: reconnecting right after leaving: %v", round, err)
+		}
+		if _, err := v.next(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		v.Close()
+	}
+	v, err := g.Subscribe(context.Background(), other.ID, p)
+	if err != nil {
+		t.Fatalf("a tab no one watches holds no stream slot: %v", err)
+	}
+	defer v.Close()
+	eventually(t, "only the watched tab's encoder runs", func() bool {
+		running := 0
+		for _, pid := range starts(log) {
+			if alive(pid) {
+				running++
+			}
+		}
+		return running == 1
+	})
+	if s := g.streamOf(tab.ID); s != nil {
+		t.Fatal("the left tab's stream is gone")
+	}
 }
 
 func TestCursorAndFrameMetaArePublishedOnTheEventStream(t *testing.T) {
