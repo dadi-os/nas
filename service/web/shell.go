@@ -257,6 +257,9 @@ func (m *Manager) ReconcileShell() {
 
 func (m *Manager) reconcileTerminal(sh *shellState, tab Tab, sessions map[string]TerminalState) {
 	s, alive := sessions[tab.TerminalID]
+	if tab.State == TabGone {
+		alive = false
+	}
 	state := TabLive
 	if !alive {
 		state = TabGone
@@ -374,8 +377,10 @@ func (m *Manager) closeShellTab(d Tab) error {
 	if err != nil {
 		return err
 	}
-	if err := sh.terminals.Kill(d.TerminalID); err != nil {
-		return internal("kill terminal %s: %v", d.TerminalID, err)
+	if d.State != TabGone {
+		if err := sh.terminals.Kill(d.TerminalID); err != nil {
+			return internal("kill terminal %s: %v", d.TerminalID, err)
+		}
 	}
 	if err := sh.terminals.Forget(d.ID); err != nil {
 		return internal("forget history of tab %s: %v", d.ID, err)

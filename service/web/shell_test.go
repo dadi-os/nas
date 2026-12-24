@@ -325,8 +325,19 @@ func TestReconcileMarksVanishedTerminalsGoneAndReportsStrangersOnce(t *testing.T
 		t.Fatal("a live-state change bumped rev")
 	}
 	s.expectError("GET", "/web/tabs/"+tab.ID+"/pty", "", 409, CodeTerminalGone)
+
+	s.terms.set(tab.TerminalID, TerminalState{Cwd: "/someone-else"})
+	s.h.ReconcileShell()
+	if got := s.tab(tab.ID); got.State != TabGone {
+		t.Fatalf("a later session with the gone tab's id revived it: %+v", got)
+	}
 	if rec := s.call("DELETE", "/web/tabs/"+tab.ID, "", nil); rec.Code != 204 {
 		t.Fatalf("closing a gone tab: %d %s", rec.Code, rec.Body)
+	}
+	for _, id := range s.terms.killed {
+		if id == tab.TerminalID {
+			t.Fatal("closing a gone tab killed the session that now has its old id")
+		}
 	}
 }
 
