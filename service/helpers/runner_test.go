@@ -35,6 +35,8 @@ type fakeKit struct {
 	// sleepGate, when set, holds every Sleep until it is closed; sleeping reports each Sleep that began.
 	sleepGate chan struct{}
 	sleeping  chan struct{}
+	// idle, when set, is IdleSleep; it is a minute otherwise.
+	idle time.Duration
 }
 
 func (k *fakeKit) sleepCount() int { k.mu.Lock(); defer k.mu.Unlock(); return k.sleeps }
@@ -45,8 +47,13 @@ func (k *fakeKit) Charter() string { return "charter" }
 func (k *fakeKit) Tools() []ToolSpec {
 	return []ToolSpec{{Name: "run", InputSchema: map[string]any{"type": "object"}}}
 }
-func (k *fakeKit) IdleSleep() time.Duration { return time.Minute }
-func (k *fakeKit) State(t *Task) string     { return "cwd /home" }
+func (k *fakeKit) IdleSleep() time.Duration {
+	if k.idle != 0 {
+		return k.idle
+	}
+	return time.Minute
+}
+func (k *fakeKit) State(t *Task) string { return "cwd /home" }
 func (k *fakeKit) Wake(t *Task) error {
 	if k.wakeGate != nil {
 		<-k.wakeGate
@@ -861,7 +868,7 @@ func TestPausedIdleTaskStaysPausedAndSaysNothing(t *testing.T) {
 }
 
 func TestPausedWorkingTaskTellsItsAgentOnceAndNothingResumesIt(t *testing.T) {
-	kit := &fakeKit{}
+	kit := &fakeKit{idle: time.Hour}
 	dwar := &fakeDwar{hold: make(chan struct{}), script: [][]Block{
 		{use("u0", "finish", map[string]any{"answer": "dropped: it arrived after the pause"})},
 		{use("u1", "finish", map[string]any{"answer": "after the hand back"})},
@@ -885,11 +892,15 @@ func TestPausedWorkingTaskTellsItsAgentOnceAndNothingResumesIt(t *testing.T) {
 	if rep.State != "needs_input" || rep.AgentID != "agent-a" || !strings.Contains(rep.Text, "paused") {
 		t.Fatalf("notice %+v", rep)
 	}
+	r.Sweep(time.Now().Add(kit.idle - time.Minute))
+	if kit.sleepCount() != 0 {
+		t.Fatal("a paused task keeps its resource for the hour after Ankur's last input")
+	}
 	for deadline := time.Now().Add(2 * time.Second); kit.sleepCount() == 0 && time.Now().Before(deadline); {
-		r.Sweep(time.Now().Add(2 * pauseNoticeAfter))
+		r.Sweep(time.Now().Add(kit.idle + time.Minute))
 		time.Sleep(10 * time.Millisecond)
 	}
-	r.Sweep(time.Now().Add(3 * pauseNoticeAfter))
+	r.Sweep(time.Now().Add(2 * kit.idle))
 	if got, _ := r.Get("terminal", view.ID); got.Status != StatusPaused || len(dwar.requests) != 1 || kit.sleepCount() != 1 {
 		t.Fatalf("after the notice: %s, %d requests, %d sleeps (the resource sleeps once, the task stays paused)", got.Status, len(dwar.requests), kit.sleepCount())
 	}

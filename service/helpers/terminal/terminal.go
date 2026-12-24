@@ -20,14 +20,13 @@ import (
 
 	"github.com/dadi-os/nas/service/helpers"
 	"github.com/dadi-os/nas/service/helpers/vault"
+	"github.com/dadi-os/nas/service/web"
 )
 
 //go:embed charter.md doctrine/*.md
 var charterFiles embed.FS
 
 const (
-	// idleSleep is how long a terminal task may sit idle before its shell is closed.
-	idleSleep = 60 * time.Minute
 	// outputTailBytes is how much of a command's output a result shows; the rest is in its log.
 	outputTailBytes = 16_000
 	// defaultTimeout and maxTimeout bound a foreground command, in seconds.
@@ -75,8 +74,9 @@ func (k *Kit) Kind() string { return "terminal" }
 // Charter is charter.md followed by the doctrine files.
 func (k *Kit) Charter() string { return k.charter }
 
-// IdleSleep is 60 minutes.
-func (k *Kit) IdleSleep() time.Duration { return idleSleep }
+// IdleSleep is an agent tab's lifetime, one hour: a terminal task's shell, like an agent tab,
+// closes an hour after the last action on it by its helper, its agent or Ankur.
+func (k *Kit) IdleSleep() time.Duration { return web.AgentTabLifetime }
 
 // Room is always true: a shell costs next to nothing.
 func (k *Kit) Room() (bool, error) { return true, nil }

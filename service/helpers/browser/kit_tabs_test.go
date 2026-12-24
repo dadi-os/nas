@@ -142,3 +142,63 @@ func TestALongPollDoesNotHoldEveryActionForTheFullCap(t *testing.T) {
 		t.Fatalf("a long poll held the action for %s:\n%s", took, out)
 	}
 }
+
+// TestToolsReachOnlyTheRunsTab pins the helper's world to its tab: no tool opens, lists,
+// switches to or closes another tab, a window or the browser, and only look's page moves
+// between the tab and its popups.
+func TestToolsReachOnlyTheRunsTab(t *testing.T) {
+	want := []string{"look", "act", "extract", "screenshot", "navigate", "vault_find", "vault_fill", "vault_save", "vault_trash", "download", toolNoteSite, "upload"}
+	var got []string
+	for _, tool := range (&Kit{}).Tools() {
+		got = append(got, tool.Name)
+		props, _ := tool.InputSchema["properties"].(map[string]any)
+		for _, banned := range []string{"tab", "tabs", "open", "close", "switch", "window", "workspace"} {
+			if _, ok := props[banned]; ok {
+				t.Errorf("%s takes %s", tool.Name, banned)
+			}
+		}
+		if _, ok := props["page"]; ok && tool.Name != "look" {
+			t.Errorf("%s takes page; only look moves between the tab and its popups", tool.Name)
+		}
+	}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("tools %v, want %v", got, want)
+	}
+}
+
+func TestAPopupIsPartOfTheTabsWorldAndNoOtherTabIs(t *testing.T) {
+	h := newTree(t, chromiumBin(t))
+	k := kitOn(t, h)
+	ctx := testCtx(t)
+	tab, err := k.Open(ctx, "agent-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := k.Open(ctx, "agent-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := serve(t, map[string]string{
+		"/":      `<title>Main</title><button onclick="window.open('/popup')">Open</button>`,
+		"/popup": `<title>Popup</title><p>popup page</p>`,
+	})
+	out := call(t, k, tab, "navigate", `{"url":"`+srv.URL+`/"}`)
+	call(t, k, tab, "act", `{"actions":[{"type":"click","ref":"`+refOn(t, out, "Open")+`"}]}`)
+	deadline := time.Now().Add(10 * time.Second)
+	for out = call(t, k, tab, "look", `{}`); !strings.Contains(out, "title: Popup") && time.Now().Before(deadline); out = call(t, k, tab, "look", `{}`) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !strings.Contains(out, "page: popup ") || !strings.Contains(out, "also open: tab") {
+		t.Fatalf("the popup becomes the page acted on, and says so:\n%s", out)
+	}
+	out = call(t, k, tab, "look", `{"page":"tab"}`)
+	if !strings.Contains(out, "title: Main") || !strings.Contains(out, "page: tab (also open: popup ") {
+		t.Fatalf("page tab goes back to the tab while the popup stays open:\n%s", out)
+	}
+	if out = call(t, k, tab, "look", `{}`); !strings.Contains(out, "title: Main") {
+		t.Fatalf("the tab stays the page acted on:\n%s", out)
+	}
+	if _, _, err := k.Call(ctx, tab, "run1", "look", json.RawMessage(`{"page":"`+other+`"}`)); err == nil || !strings.Contains(err.Error(), "not your tab") {
+		t.Fatalf("another agent's tab is out of reach: %v", err)
+	}
+}

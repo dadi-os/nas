@@ -515,7 +515,7 @@ func (t *Tab) Do(ctx context.Context, a Action) (string, error) {
 // changedLimit is how many new outline lines an act result lists.
 const changedLimit = 60
 
-// Act runs the batch in order on the tab and reports what changed: the new URL, new tabs,
+// Act runs the batch in order on the tab and reports what changed: the new URL, new popups,
 // downloads, an open dialog and the outline lines that are new. It stops at the first action
 // that fails and never repeats it, saying which actions had already run.
 func (t *Tab) Act(ctx context.Context, actions []Action) (string, error) {
@@ -579,7 +579,7 @@ func (t *Tab) Act(ctx context.Context, actions []Action) (string, error) {
 		}
 		for _, tab := range tabsAfter {
 			if !seen[tab.ID] {
-				fmt.Fprintf(&b, "new tab %s: %s\n", tab.ID, tab.URL)
+				fmt.Fprintf(&b, "popup %s opened, now the page you act on: %s\n", tab.ID, tab.URL)
 			}
 		}
 	}

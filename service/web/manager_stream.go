@@ -96,7 +96,8 @@ func (m *Manager) closeStream(tab string, reason error) {
 // Subscribe joins the stream of a live tab, starting its capture and encoder when no one is
 // watching it. frozen when the tab has no page, encoder_unavailable when no encoder opened at
 // start, stream_limit when the tab is not streamed and MaxStreamedTabs others are. The tab is
-// kept from being frozen for the governor's sake until the viewer is closed.
+// kept from being frozen for the governor's sake until the viewer is closed. Opening a view is use
+// of the tab, which restarts its expiry clock; watching it afterwards is not.
 func (m *Manager) Subscribe(ctx context.Context, id string, p StreamParams) (*StreamViewer, error) {
 	if err := m.refuseLocal(id); err != nil {
 		return nil, err
@@ -147,6 +148,7 @@ func (m *Manager) Subscribe(ctx context.Context, id string, p StreamParams) (*St
 	if fresh {
 		go s.run()
 	}
+	m.Use(id)
 	return v, nil
 }
 

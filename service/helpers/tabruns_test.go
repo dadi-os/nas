@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -175,16 +176,23 @@ func TestSteeringALiveTabContinuesWithItsLastResultAndActionsButNotItsHistory(t 
 	}
 }
 
-func TestSteeringADeadTabIsAnOrdinaryErrorAndAnotherAgentsTabIsDead(t *testing.T) {
+func TestSteeringADeadTabIsAnOrdinaryErrorAndAnotherAgentsTabIsRefused(t *testing.T) {
 	kit := newFakeTabKit()
 	r, _ := newTabRunner(t, kit, &fakeDwar{})
 	kit.tabs["t-x"] = "agent-b"
-	for _, tab := range []string{"t-missing", "t-x"} {
-		_, err := r.tabs.Steer(context.Background(), "agent-a", "go", tab)
-		var e Error
-		if !asError(err, &e) || e.Code != CodeTabGone || e.Status != 404 || !strings.Contains(e.Message, "without tab") {
-			t.Fatalf("%s: %v", tab, err)
-		}
+	_, err := r.tabs.Steer(context.Background(), "agent-a", "go", "t-missing")
+	var e Error
+	if !asError(err, &e) || e.Code != CodeTabGone || e.Status != 404 || !strings.Contains(e.Message, "without tab") {
+		t.Fatalf("a dead tab: %v", err)
+	}
+	_, err = r.tabs.Steer(context.Background(), "agent-a", "go", "t-x")
+	if !asError(err, &e) || e.Code != CodeNotYourTab || e.Status != 403 || !strings.Contains(e.Message, "without tab") {
+		t.Fatalf("another agent's tab: %v", err)
+	}
+	kit.mu.Lock()
+	defer kit.mu.Unlock()
+	if slices.Contains(kit.forgot, "t-x") {
+		t.Fatal("a refused steer leaves the other agent's tab and its helper alone")
 	}
 }
 

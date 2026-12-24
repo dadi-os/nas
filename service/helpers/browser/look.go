@@ -135,7 +135,7 @@ func (t *Tab) look(ctx context.Context, scope string, read func(context.Context,
 		return "", err
 	}
 	t.remember(body, scope)
-	head := fmt.Sprintf("url: %s\ntitle: %s\n", t.URL(), title)
+	head := t.b.pagesNote(t.id) + fmt.Sprintf("url: %s\ntitle: %s\n", t.URL(), title)
 	if scope != "" {
 		head += "scope: " + scope + "\n"
 	}

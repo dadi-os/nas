@@ -48,6 +48,9 @@ const (
 const (
 	CodeTabGone    = "tab_gone"
 	CodeTabWorking = "tab_working"
+	// CodeNotYourTab refuses a steer naming an open tab that is not one of the agent's own: a
+	// tab of another agent or of Ankur, or a popup, which belongs to the tab that opened it.
+	CodeNotYourTab = "not_your_tab"
 )
 
 // Driving says which run works on a tab, for the tab view.
@@ -164,6 +167,9 @@ func (b *tabRuns) Steer(ctx context.Context, agent, message, tab string) (Browse
 		}
 		tab = id
 	} else if !b.kit.Owns(agent, tab) {
+		if b.kit.Alive(tab) {
+			return BrowserSteer{}, Error{http.StatusForbidden, CodeNotYourTab, fmt.Sprintf("tab %s is not one of your tabs; steer one of yours, or steer without tab to open a new one", tab)}
+		}
 		b.drop(tab)
 		return BrowserSteer{}, Error{http.StatusNotFound, CodeTabGone, fmt.Sprintf("tab %s is gone (it expired, was evicted or was closed); steer again without tab to open a new one", tab)}
 	}

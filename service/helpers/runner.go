@@ -34,8 +34,9 @@ const (
 	resultsMaxChars = 120_000
 	keptResultChars = 50_000
 	// pauseNoticeAfter is how long a paused task may go without input from Ankur before its
-	// resource is put to sleep, and its agent, if it was working, is told once that it is still
-	// paused. The task stays paused: nothing resumes it but his hand back.
+	// agent, if it was working, is told once that it is still paused. Its resource is put to
+	// sleep later, at its kind's IdleSleep like any other. The task stays paused: nothing resumes
+	// it but his hand back.
 	pauseNoticeAfter = 30 * time.Minute
 	// promptLimitTokens is the ceiling of one model request: Anthropic prices a whole request
 	// at 5x once its prompt passes 100k tokens. When a request would pass promptLimitTokens -
@@ -100,7 +101,9 @@ type Kit interface {
 	Call(t *Task, name string, input json.RawMessage) (string, error)
 	// State is the short state of the work: tabs and their pages, or directory and files touched.
 	State(t *Task) string
-	// IdleSleep is how long a task of this kind may sit idle before it sleeps.
+	// IdleSleep is how long a task of this kind keeps its resource after the last action on it
+	// (a steer, a step of its helper, a report, Ankur's input or hand back) while no step runs:
+	// idle, asking or paused.
 	IdleSleep() time.Duration
 	// Room reports whether there is memory to wake one more task of this kind.
 	Room() (bool, error)
@@ -1011,9 +1014,9 @@ func (r *Runner) sleep(kit Kit, t *Task, reason string) error {
 	return r.save(t)
 }
 
-// Sweep puts tasks idle past their kind's limit to sleep, forgets tasks idle past
-// forgetAfter, and tells the agent of a working task that Ankur has left paused for
-// pauseNoticeAfter that it still is. Failures are logged; the next sweep tries again.
+// Sweep puts tasks idle past their kind's limit to sleep (a paused one keeps its status),
+// forgets tasks idle past forgetAfter, and tells the agent of a working task that Ankur has left
+// paused for pauseNoticeAfter that it still is. Failures are logged; the next sweep tries again.
 func (r *Runner) Sweep(now time.Time) {
 	if r.tabs != nil {
 		r.tabs.Sweep()
@@ -1044,9 +1047,13 @@ func (r *Runner) Sweep(now time.Time) {
 			if err := os.Remove(r.path(t)); err != nil {
 				slog.Error("helper forget failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)
 			}
-		case status == StatusPaused && idle > pauseNoticeAfter:
-			r.noticePaused(t, idle)
-			r.parkPaused(kit, t)
+		case status == StatusPaused:
+			if idle > pauseNoticeAfter {
+				r.noticePaused(t, idle)
+			}
+			if idle > kit.IdleSleep() {
+				r.parkPaused(kit, t)
+			}
 		case (status == StatusIdle || status == StatusAsking) && idle > kit.IdleSleep():
 			if err := r.sleep(kit, t, "idle"); err != nil {
 				slog.Error("helper sleep failed", "code", "internal_error", "task", t.Kind+"/"+t.ID, "err", err)

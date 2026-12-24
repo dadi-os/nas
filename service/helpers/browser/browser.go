@@ -678,6 +678,46 @@ func (b *Browser) Tab(ctx context.Context) (*Tab, error) {
 	return t, nil
 }
 
+// Switch makes page the front page and returns it: "tab" (or the primary tab's id) for the tab
+// the job runs on, else a popup it opened. Any other page is refused; a helper reaches no tab
+// beyond its own and its popups.
+func (b *Browser) Switch(ctx context.Context, page string) (*Tab, error) {
+	if page == "tab" {
+		page = b.primary
+	}
+	if _, ok := b.holds(page); !ok {
+		return nil, fmt.Errorf("%s is not your tab or a popup it opened; use \"tab\" or a popup id from a result", page)
+	}
+	t, err := b.attach(ctx, page)
+	if err != nil {
+		return nil, err
+	}
+	t.Front()
+	return t, nil
+}
+
+// pagesNote says, when the tab has popups open, which page front is and which others there are
+// ("tab" for the tab itself), and is empty otherwise.
+func (b *Browser) pagesNote(front string) string {
+	pages := b.job()
+	if len(pages) < 2 {
+		return ""
+	}
+	name := func(id string) string {
+		if id == b.primary {
+			return "tab"
+		}
+		return "popup " + id
+	}
+	var others []string
+	for _, p := range pages {
+		if p.ID != front {
+			others = append(others, name(p.ID))
+		}
+	}
+	return fmt.Sprintf("page: %s (also open: %s)\n", name(front), strings.Join(others, ", "))
+}
+
 // Front makes the tab the one being driven.
 func (t *Tab) Front() {
 	t.b.mu.Lock()

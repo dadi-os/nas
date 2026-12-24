@@ -268,7 +268,9 @@ func (m *Manager) setState(id string, u TabUpdate) {
 	}
 }
 
-// Use counts an input of Ankur's on the tab as use, which restarts its expiry clock.
+// Use records an action on the tab, which restarts its expiry clock and its popups'. For an
+// agent tab the actions are a helper run's start and end (a working run holds the clock) and
+// Ankur's input, navigation, prompt answer, or opening a view of it; nothing else counts.
 func (m *Manager) Use(id string) {
 	m.setState(id, TabUpdate{Activity: true})
 	for _, t := range m.store.Tree().Tabs {

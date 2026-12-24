@@ -678,3 +678,25 @@ func lastMetrics(f *fakeChromium) map[string]any {
 	_ = json.Unmarshal(calls[len(calls)-1].Params, &p)
 	return p
 }
+
+func TestOpeningAViewIsUseOfTheTabButWatchingIsNot(t *testing.T) {
+	g, tab, _, _, _ := streamingMgr(t)
+	used := g.get(t, tab.ID).LastUsedAt
+	g.clock.advance(10 * time.Minute)
+	v, err := g.Subscribe(context.Background(), tab.ID, StreamParams{FPS: 5, Width: 320, Kbps: 300})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	opened := g.get(t, tab.ID).LastUsedAt
+	if !opened.Equal(used.Add(10 * time.Minute)) {
+		t.Fatalf("opening a view restarts the clock: used %s, after open %s", used, opened)
+	}
+	g.clock.advance(10 * time.Minute)
+	if _, err := v.next(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !g.get(t, tab.ID).LastUsedAt.Equal(opened) {
+		t.Fatal("frames reaching a viewer are not use")
+	}
+}

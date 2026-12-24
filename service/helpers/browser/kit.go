@@ -213,7 +213,9 @@ func (k *Kit) Page(ctx context.Context, tab string) (string, error) {
 	return t.Look(ctx, "")
 }
 
-// Tools are look, act, extract, screenshot, navigate, vault_find, vault_fill, vault_save, vault_trash, download and upload.
+// Tools are look, act, extract, screenshot, navigate, vault_find, vault_fill, vault_save,
+// vault_trash, download, note_site and upload. Each acts on the run's tab or a popup it opened,
+// never on another tab, a window or the browser; the tab's end is its expiry or Ankur's close.
 func (k *Kit) Tools() []helpers.ToolSpec {
 	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
 	obj := func(required []string, props map[string]any) map[string]any {
@@ -238,8 +240,8 @@ func (k *Kit) Tools() []helpers.ToolSpec {
 		},
 	}
 	return []helpers.ToolSpec{
-		{Name: "look", Description: "See a page: its URL, title and a compact outline of interactive elements and landmarks, each with a ref (e12) that stays with its element between looks. Frames and open shadow roots are included. scope (a ref, or text on the page) returns just that region. Never the whole DOM.", InputSchema: obj(nil, map[string]any{"scope": str("A ref or text naming the region to read")})},
-		{Name: "act", Description: "Do a batch of actions in order on a tab (click, type, select, key, scroll, check, upload, wait, dialog), for example a whole form in one call. Each waits for its element to be visible, stable, enabled and uncovered, and scrolls it into view. Returns what changed: the new URL, new tabs, downloads, an open dialog and the new outline lines. It stops at the first action that fails and never repeats it; look before you try again.", InputSchema: obj([]string{"actions"}, map[string]any{"actions": map[string]any{"type": "array", "items": action, "description": "Actions to run in order"}})},
+		{Name: "look", Description: "See a page: its URL, title and a compact outline of interactive elements and landmarks, each with a ref (e12) that stays with its element between looks. Frames and open shadow roots are included. scope (a ref, or text on the page) returns just that region. Never the whole DOM. page moves you between your tab and the popups it opened: \"tab\" for your tab, or a popup's id from a result; the page you look at is the one every tool acts on.", InputSchema: obj(nil, map[string]any{"scope": str("A ref or text naming the region to read"), "page": str("\"tab\", or the id of a popup your tab opened")})},
+		{Name: "act", Description: "Do a batch of actions in order on the page (click, type, select, key, scroll, check, upload, wait, dialog), for example a whole form in one call. Each waits for its element to be visible, stable, enabled and uncovered, and scrolls it into view. Returns what changed: the new URL, popups the page opened, downloads, an open dialog and the new outline lines. It stops at the first action that fails and never repeats it; look before you try again.", InputSchema: obj([]string{"actions"}, map[string]any{"actions": map[string]any{"type": "array", "items": action, "description": "Actions to run in order"}})},
 		{Name: "extract", Description: "Read a table, list or the page's text into rows, following next-page or load-more controls for up to pages pages. format table gives CSV, json an array of objects, text the page text. A result over 8,000 characters is cut with a note; narrow what to read the rest.", InputSchema: obj([]string{"what", "format"}, map[string]any{
 			"what":   str("What to read, such as \"the transactions table\""),
 			"format": map[string]any{"type": "string", "enum": []string{"table", "json", "text"}},
@@ -247,7 +249,7 @@ func (k *Kit) Tools() []helpers.ToolSpec {
 			"next":   str("Text of the next-page or load-more control, when it is not Next or Load more"),
 		})},
 		{Name: "screenshot", Description: "Take a PNG of the tab, or of the element at scope (a ref): the picture comes back in the result for you to look at, and its path with it. Use it for what an outline cannot show: canvas, charts, layout, captchas. Only your newest few screenshots stay in view; older ones read as their path.", InputSchema: obj(nil, map[string]any{"scope": str("A ref to capture just that element")})},
-		{Name: "navigate", Description: "Load a URL in a tab and wait for it (wait: load, domcontentloaded or networkidle). Returns the outline. A URL that turns into a file download returns the download.", InputSchema: obj([]string{"url"}, map[string]any{"url": str("Address to load"), "wait": map[string]any{"type": "string", "enum": []string{"load", "domcontentloaded", "networkidle"}}})},
+		{Name: "navigate", Description: "Load a URL in the page you are on and wait for it (wait: load, domcontentloaded or networkidle). Returns the outline. A URL that turns into a file download returns the download.", InputSchema: obj([]string{"url"}, map[string]any{"url": str("Address to load"), "wait": map[string]any{"type": "string", "enum": []string{"load", "domcontentloaded", "networkidle"}}})},
 		{Name: "vault_find", Description: "List the Chaavi folders and items: name, id, folder (or NO FOLDER), type, a login's username and sites, a card's, identity's, passport's, license's or bank account's non-secret values (name, address, expiry, brand), and the names of its secret fields, which are never shown. query matches names and text, site a login's address, kind an item type (login, card, identity, passport, driversLicense, bankAccount, sshKey, note).", InputSchema: obj(nil, map[string]any{
 			"query": str("Text in the item's name or public values"), "site": str("A login's site, such as amazon.com"),
 			"kind": map[string]any{"type": "string", "enum": []string{"login", "card", "identity", "passport", "driversLicense", "bankAccount", "sshKey", "note"}},
@@ -289,9 +291,7 @@ type input struct {
 	Format    string          `json:"format"`
 	Pages     int             `json:"pages"`
 	Next      string          `json:"next"`
-	Open      string          `json:"open"`
-	Switch    string          `json:"switch"`
-	Close     string          `json:"close"`
+	Page      string          `json:"page"`
 	URL       string          `json:"url"`
 	Wait      string          `json:"wait"`
 	Ref       string          `json:"ref"`
@@ -511,6 +511,11 @@ func (k *Kit) dispatchOnce(ctx context.Context, runID string, s *session, name s
 	tab, err := s.b.Tab(ctx)
 	if err != nil {
 		return "", err
+	}
+	if name == "look" && in.Page != "" {
+		if tab, err = s.b.Switch(ctx, in.Page); err != nil {
+			return "", err
+		}
 	}
 	switch name {
 	case "look":
