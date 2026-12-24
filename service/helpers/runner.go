@@ -5,6 +5,7 @@
 package helpers
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -305,6 +306,12 @@ func NewRunner(dir, dwarURL string, work Workspace, kits []Kit, browser TabKit, 
 		raw, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
 			return nil, fmt.Errorf("read task %s: %w", entry.Name(), err)
+		}
+		if migrated := rewriteRetiredBoxLinks(raw); !bytes.Equal(migrated, raw) {
+			if err := writeFileAtomic(dir, filepath.Join(dir, entry.Name()), migrated); err != nil {
+				return nil, fmt.Errorf("rewrite task %s: %w", entry.Name(), err)
+			}
+			raw = migrated
 		}
 		var t Task
 		if err := json.Unmarshal(raw, &t); err != nil {
@@ -1251,7 +1258,12 @@ func (r *Runner) save(t *Task) error {
 	if err != nil {
 		return fmt.Errorf("encode task: %w", err)
 	}
-	tmp, err := os.CreateTemp(r.dir, "task.tmp.*")
+	return writeFileAtomic(r.dir, r.path(t), raw)
+}
+
+// writeFileAtomic writes raw to path through a temp file in dir and a rename.
+func writeFileAtomic(dir, path string, raw []byte) error {
+	tmp, err := os.CreateTemp(dir, "task.tmp.*")
 	if err != nil {
 		return fmt.Errorf("create task temp: %w", err)
 	}
@@ -1263,10 +1275,17 @@ func (r *Runner) save(t *Task) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close task temp: %w", err)
 	}
-	if err := os.Rename(tmp.Name(), r.path(t)); err != nil {
+	if err := os.Rename(tmp.Name(), path); err != nil {
 		return fmt.Errorf("write task: %w", err)
 	}
 	return nil
+}
+
+// rewriteRetiredBoxLinks replaces the retired Markdown link target "](box://" by "](file://" in a
+// stored task file. BRIDGE: delete it, and its call in NewRunner, once every box has loaded its
+// helper tasks once on a Nas version that has it.
+func rewriteRetiredBoxLinks(raw []byte) []byte {
+	return bytes.ReplaceAll(raw, []byte("](box://"), []byte("](file://"))
 }
 
 var (

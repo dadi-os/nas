@@ -1,6 +1,7 @@
 package helpers
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1533,5 +1534,46 @@ func TestATerminalTasksTabIsInItsViewAndReportsAndGoesWithItsShellAfterTheIdleHo
 	}
 	if rep := waitReport(t, reports); rep.Tab != tab {
 		t.Fatalf("a re-woken task's tab is not the same link: %q", rep.Tab)
+	}
+}
+
+func TestStoredBoxLinksAreRewrittenOnceAtLoad(t *testing.T) {
+	kit := &fakeKit{}
+	dwar := &fakeDwar{script: [][]Block{{use("u1", "finish", map[string]any{"answer": "done"})}}}
+	r, reports, dir := newTestRunner(t, kit, dwar)
+	view, err := r.Start("terminal", "agent-a", "see [a](box:///home/dadi/a.md) and box://prose", Where{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitReport(t, reports)
+	file := filepath.Join(dir, "terminal-"+view.ID+".json")
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte("](box:///home/dadi/a.md)")) {
+		t.Fatalf("setup: no box link stored: %s", raw)
+	}
+	other := filepath.Join(dir, "terminal-plain.json")
+	plain := bytes.ReplaceAll(raw, []byte("](box://"), []byte("] box://"))
+	plain = bytes.ReplaceAll(plain, []byte(view.ID), []byte("plain"))
+	if err := os.WriteFile(other, plain, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, nil, func(Report) {}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(file)
+	if !bytes.Contains(got, []byte("](file:///home/dadi/a.md)")) || bytes.Contains(got, []byte("](box://")) || !bytes.Contains(got, []byte("box://prose")) {
+		t.Fatalf("not rewritten as a link target only: %s", got)
+	}
+	if untouched, _ := os.ReadFile(other); !bytes.Equal(untouched, plain) {
+		t.Fatalf("a file without box links changed: %s", untouched)
+	}
+	if _, err := NewRunner(dir, dwar.server(t).URL, testWorkspace(t), []Kit{kit}, nil, func(Report) {}); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := os.ReadFile(file); !bytes.Equal(again, got) {
+		t.Fatal("a second load changed the file")
 	}
 }
