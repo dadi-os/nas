@@ -23,11 +23,13 @@ import (
 // Process-supervisor limits. Slots 10 to 99 map to loopback ports 9410 to 9499, apart from the
 // old browser pool's 9310 to 9399.
 const (
-	slotMin         = 10
-	slotMax         = 99
-	cdpPortBase     = 9400
-	cdpStartWait    = 30 * time.Second
-	processKill     = 5 * time.Second
+	slotMin      = 10
+	slotMax      = 99
+	cdpPortBase  = 9400
+	cdpStartWait = 30 * time.Second
+	processKill  = 5 * time.Second
+	// processClose is how long Browser.close may take to end the browser before signals do.
+	processClose    = 5 * time.Second
 	browsersSlice   = "dadi-browsers.slice"
 	scopeUnitPrefix = "dadi-browser-"
 	defaultWidth    = 1920
@@ -40,6 +42,7 @@ const (
 	LogProfileCrashed   = "web_profile_crashed"
 	LogProfileRestarted = "web_profile_restarted"
 	LogProfileStopped   = "web_profile_stopped"
+	LogCloseFailed      = "web_close_failed"
 	LogLeftoverKilled   = "web_leftover_killed"
 )
 
@@ -304,6 +307,7 @@ func (s *Supervisor) Stop(ws string) error {
 	if p == nil {
 		return nil
 	}
+	closeBrowser(ws, p.CDPURL, p.pattern)
 	killPattern(p.pattern)
 	if len(findPIDs(p.pattern)) > 0 {
 		return fmt.Errorf("chromium of workspace %s did not exit", ws)
@@ -345,6 +349,30 @@ func (s *Supervisor) KillLeftovers(profilesRoot string) {
 	}
 	slog.Info("closing web browsers left from before this start", "code", LogLeftoverKilled, "processes", len(pids))
 	killPattern(pattern)
+}
+
+// closeBrowser asks the Chromium behind cdpURL to quit through DevTools and waits up to
+// processClose for it to exit. Browser.close is Chromium's own orderly shutdown, which writes the
+// profile's cookies and storage to disk; a signal can end it before that write, which loses a
+// sign-in made moments earlier. What is still running afterwards is ended by killPattern.
+func closeBrowser(ws, cdpURL, pattern string) {
+	ctx, cancel := context.WithTimeout(context.Background(), processClose)
+	defer cancel()
+	c, err := dialCDP(cdpURL, nil)
+	if err == nil {
+		defer c.close()
+		err = c.send(ctx, "", "Browser.close", nil, nil)
+	}
+	if err != nil {
+		slog.Warn("web browser did not take the close request; ending it by signal", "code", LogCloseFailed, "workspace", ws, "err", err)
+		return
+	}
+	for ctx.Err() == nil {
+		if len(findPIDs(pattern)) == 0 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // killPattern sends SIGTERM to the processes matching pattern, waits, then SIGKILL.
