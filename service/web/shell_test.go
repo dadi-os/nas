@@ -510,16 +510,15 @@ func TestPTYDropsAViewerThatFallsBehind(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn := s.terms.conn(tab.TerminalID)
-	done := make(chan int)
-	go func() {
-		n := 0
-		for range fast.frames {
-			n++
-		}
-		done <- n
-	}()
+	seen := 0
 	for i := 0; i < ptyViewerBuffer+10; i++ {
 		conn.out <- []byte("x")
+		select {
+		case <-fast.frames:
+			seen++
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the fast viewer starved after %d frames", seen)
+		}
 	}
 	eventually(t, "slow viewer dropped", func() bool {
 		sh.mu.Lock()
@@ -528,8 +527,8 @@ func TestPTYDropsAViewerThatFallsBehind(t *testing.T) {
 		return !in && len(hub.viewers) == 1
 	})
 	s.h.leavePTY(sh, hub, fast)
-	if n := <-done; n != ptyViewerBuffer+10 {
-		t.Fatalf("the fast viewer saw %d frames", n)
+	if seen != ptyViewerBuffer+10 {
+		t.Fatalf("the fast viewer saw %d frames", seen)
 	}
 	eventually(t, "connection freed", func() bool { return conn.isClosed() })
 }
