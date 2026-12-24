@@ -227,15 +227,3 @@ func (c *tmuxConn) Close() error {
 	})
 	return nil
 }
-
-// shellTasks serves session tabs from the helper runner.
-type shellTasks struct{ runner *helpers.Runner }
-
-func (s shellTasks) Task(kind, id string) (web.TaskInfo, error) {
-	status, seq, err := s.runner.Status(kind, id)
-	var e helpers.Error
-	if errors.As(err, &e) && e.Status == 404 {
-		return web.TaskInfo{}, web.ErrTaskNotFound
-	}
-	return web.TaskInfo{Status: string(status), ReportSeq: seq}, err
-}

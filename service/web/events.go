@@ -66,9 +66,8 @@ type TabStateEvent struct {
 	Scroll       *Scroll    `json:"scroll,omitempty"`
 	HistoryLen   int        `json:"history_len,omitempty"`
 	HistoryIndex *int       `json:"history_index,omitempty"`
-	// Terminal and Session are the live state of a terminal and a session tab.
+	// Terminal is the live state of a terminal tab.
 	Terminal *TerminalLive `json:"terminal,omitempty"`
-	Session  *SessionLive  `json:"session,omitempty"`
 }
 
 // WorkspaceSyncChangedEvent says a workspace's sync blob was written (Version is the new one) or

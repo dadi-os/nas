@@ -169,12 +169,8 @@ func TestTabKindValidation(t *testing.T) {
 	if _, err := h.CreateTab(ws.ID, TabCreate{Kind: KindTerminal, TerminalID: "term-1"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.CreateTab(ws.ID, TabCreate{Kind: KindSession, TaskKind: "browser", TaskID: "x", FolderID: f.ID}); err != nil {
-		t.Fatal(err)
-	}
 	bad := map[string]TabCreate{
-		"session needs folder":  {Kind: KindSession, TaskKind: "browser", TaskID: "x"},
-		"session needs task":    {Kind: KindSession, FolderID: f.ID},
+		"session kind removed":  {Kind: "session", FolderID: f.ID},
 		"file needs path":       {Kind: KindFile},
 		"file with url":         {Kind: KindFile, Path: "/a", URL: "https://a.example"},
 		"file local":            {Kind: KindFile, Path: "/a", Where: WhereLocal},
@@ -201,16 +197,7 @@ func TestTabKindValidation(t *testing.T) {
 	if _, _, err := h.CreateFolder(agentWS, FolderCreate{Name: "n"}); err == nil {
 		t.Error("a folder in an agent workspace")
 	}
-	// A session tab never leaves its folder for the root, and no non-web tab changes workspace.
-	var session Tab
-	for _, tab := range h.Tree().Tabs {
-		if tab.Kind == KindSession {
-			session = tab
-		}
-	}
-	if _, err := h.PatchTab(session.ID, TabPatch{FolderID: new(string)}); err == nil {
-		t.Error("session moved to the root")
-	}
+	// No non-web tab changes workspace.
 	dest := h.workspace(t, "d").ID
 	if _, err := h.PatchTab(file.ID, TabPatch{WorkspaceID: &dest}); err == nil {
 		t.Error("file tab changed workspace")
@@ -304,7 +291,7 @@ func TestDamagedSchema4TreesAreRefused(t *testing.T) {
 	folder := `{"id":"f-00000001","workspace_id":"w-00000001","name":"F","order":0}`
 	cases := map[string]string{
 		"dangling folder":        `{"schema":4,"rev":0,` + good + `,"folders":[],"tabs":[` + tab(`,"kind":"file","path":"/a","folder_id":"f-00000001"`) + `]}`,
-		"session at root":        `{"schema":4,"rev":0,` + good + `,"folders":[],"tabs":[` + tab(`,"kind":"session","task_kind":"browser","task_id":"x"`) + `]}`,
+		"removed session kind":   `{"schema":4,"rev":0,` + good + `,"folders":[],"tabs":[` + tab(`,"kind":"session"`) + `]}`,
 		"duplicate folder order": `{"schema":4,"rev":0,` + good + `,"folders":[` + folder + `,` + strings.Replace(strings.Replace(folder, "f-00000001", "f-00000002", 1), `"F"`, `"G"`, 1) + `],"tabs":[]}`,
 		"web with path":          `{"schema":4,"rev":0,` + good + `,"folders":[],"tabs":[` + tab(`,"path":"/a"`) + `]}`,
 		"unknown tab field":      `{"schema":4,"rev":0,` + good + `,"folders":[],"tabs":[` + tab(`,"nope":1`) + `]}`,

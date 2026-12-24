@@ -163,7 +163,7 @@ func main() {
 	}
 	runnerRef.Store(helperRunner)
 	if webErr == nil {
-		if err := webUp.manager.StartShell(web.ShellConfig{Terminals: shellTerminals{t: terminals, runner: helperRunner, bus: changes}, Tasks: shellTasks{runner: helperRunner}, Every: shellReconcileEvery}, stopWeb); err != nil {
+		if err := webUp.manager.StartShell(web.ShellConfig{Terminals: shellTerminals{t: terminals, runner: helperRunner, bus: changes}, Every: shellReconcileEvery}, stopWeb); err != nil {
 			slog.Error(err.Error(), "code", CodeInternal)
 			os.Exit(1)
 		}
@@ -191,7 +191,6 @@ func main() {
 	terminals.register(mux)
 	files.register(mux)
 	helperRunner.Register(mux, writeError, writeJSON)
-	mux.HandleFunc("GET /tasks/{kind}/{id}/files", handleTaskFiles(changes.feed, helperRunner))
 
 	slog.Info("nas listening", "addr", listen, "state_dir", state.dir, "home", host.homeDir, "runtime", state.runtime)
 	if err := http.ListenAndServe(listen, withRequestLog(withChangePublish(changes, withTakeover(helperRunner, changes, mux)))); err != nil {

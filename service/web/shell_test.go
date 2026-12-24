@@ -144,43 +144,19 @@ func (f *fakeTerminals) set(id string, s TerminalState) {
 	f.sessions[id] = s
 }
 
-type fakeTasks struct {
-	mu    sync.Mutex
-	tasks map[string]TaskInfo
-}
-
-func (f *fakeTasks) Task(kind, id string) (TaskInfo, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if t, ok := f.tasks[kind+"/"+id]; ok {
-		return t, nil
-	}
-	return TaskInfo{}, ErrTaskNotFound
-}
-func (f *fakeTasks) set(key string, t *TaskInfo) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if t == nil {
-		delete(f.tasks, key)
-		return
-	}
-	f.tasks[key] = *t
-}
-
 type shellAPI struct {
 	*api
 	terms *fakeTerminals
-	tasks *fakeTasks
 	home  string
 }
 
 func newShellAPI(t *testing.T) *shellAPI {
 	a := newAPI(t)
-	s := &shellAPI{api: a, terms: newFakeTerminals(t.TempDir()), tasks: &fakeTasks{tasks: map[string]TaskInfo{}}}
+	s := &shellAPI{api: a, terms: newFakeTerminals(t.TempDir())}
 	s.home = s.terms.home
 	stop := make(chan struct{})
 	t.Cleanup(func() { close(stop) })
-	if err := a.h.StartShell(ShellConfig{Terminals: s.terms, Tasks: s.tasks, Every: time.Hour}, stop); err != nil {
+	if err := a.h.StartShell(ShellConfig{Terminals: s.terms, Every: time.Hour}, stop); err != nil {
 		t.Fatal(err)
 	}
 	return s
@@ -324,52 +300,6 @@ func TestReconcileMarksVanishedTerminalsGoneAndReportsStrangersOnce(t *testing.T
 	s.expectError("GET", "/web/tabs/"+tab.ID+"/pty", "", 409, CodeTerminalGone)
 	if rec := s.call("DELETE", "/web/tabs/"+tab.ID, "", nil); rec.Code != 204 {
 		t.Fatalf("closing a gone tab: %d %s", rec.Code, rec.Body)
-	}
-}
-
-func TestSessionTabMirrorsItsTaskAndGoesGoneWhenForgotten(t *testing.T) {
-	s := newShellAPI(t)
-	ws := s.h.workspace(t, "w")
-	folder, _, _ := s.h.store.CreateFolder(ws.ID, FolderCreate{Name: "f"})
-	s.tasks.set("terminal/abc", &TaskInfo{Status: "working", ReportSeq: 3})
-	body := fmt.Sprintf(`{"id":"t-00000002","kind":"session","folder_id":%q,"task_kind":"terminal","task_id":"abc"}`, folder.ID)
-
-	s.expectError("POST", "/web/workspaces/"+ws.ID+"/tabs", fmt.Sprintf(`{"kind":"session","folder_id":%q,"task_kind":"terminal","task_id":"zzz"}`, folder.ID), 404, CodeTaskNotFound)
-	s.expectError("POST", "/web/workspaces/"+ws.ID+"/tabs", `{"kind":"session","task_kind":"terminal","task_id":"abc"}`, 400, CodeInvalidRequest)
-	tab := s.createTerminal(ws.ID, body)
-	if tab.Kind != KindSession || tab.State != TabLive {
-		t.Fatalf("%+v", tab)
-	}
-	s.h.ReconcileShell()
-	eventually(t, "mirrored status", func() bool {
-		e, ok := lastState(s, tab.ID)
-		return ok && e.Session != nil && e.Session.Status == "working" && e.Session.ReportSeq == 3
-	})
-	s.tasks.set("terminal/abc", &TaskInfo{Status: "asking", ReportSeq: 4})
-	s.h.ReconcileShell()
-	eventually(t, "new status", func() bool {
-		e, _ := lastState(s, tab.ID)
-		return e.Session != nil && e.Session.Status == "asking" && e.Session.ReportSeq == 4
-	})
-	if got := s.tab(tab.ID); got.Session == nil || got.Session.Status != "asking" {
-		t.Fatalf("%+v", got)
-	}
-
-	s.tasks.set("terminal/abc", nil)
-	s.h.ReconcileShell()
-	eventually(t, "gone", func() bool {
-		e, _ := lastState(s, tab.ID)
-		return e.State == TabGone
-	})
-	if got := s.tab(tab.ID); got.Kind != KindSession || got.State != TabGone {
-		t.Fatalf("the user's tab was not kept: %+v", got)
-	}
-	var again Tab
-	if rec := s.call("POST", "/web/workspaces/"+ws.ID+"/tabs", body, &again); rec.Code != 200 || again.ID != tab.ID {
-		t.Fatalf("a retried create for a forgotten task: %d %s", rec.Code, rec.Body)
-	}
-	if rec := s.call("DELETE", "/web/tabs/"+tab.ID, "", nil); rec.Code != 204 || len(s.terms.killed) != 0 {
-		t.Fatalf("%d killed %v", rec.Code, s.terms.killed)
 	}
 }
 
@@ -533,7 +463,7 @@ func TestTabGoneIsRefusedOnWebTabs(t *testing.T) {
 		t.Fatal(err)
 	}
 	gone := TabGone
-	if err := h.UpdateTab(tab.ID, TabUpdate{State: &gone}); err == nil || !strings.Contains(err.Error(), "terminal or session") {
+	if err := h.UpdateTab(tab.ID, TabUpdate{State: &gone}); err == nil || !strings.Contains(err.Error(), "only a terminal tab") {
 		t.Fatalf("%v", err)
 	}
 }

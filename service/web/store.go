@@ -1012,13 +1012,13 @@ func (s *Store) CreateTabOnce(workspace string, req TabCreate, createdBy string)
 			return Tab{}, false, err
 		}
 		candidate := Tab{ID: "(new)", Kind: kind, FolderID: req.FolderID, Path: req.Path, ViewState: req.ViewState,
-			TerminalID: req.TerminalID, TaskKind: req.TaskKind, TaskID: req.TaskID}
+			TerminalID: req.TerminalID}
 		if err := validateKind(candidate, false); err != nil {
 			return Tab{}, false, invalid("%v", err)
 		}
 	} else {
-		if req.Path != "" || req.ViewState != nil || req.TerminalID != "" || req.TaskKind != "" || req.TaskID != "" {
-			return Tab{}, false, invalid("path, view_state, terminal_id, task_kind and task_id are for file, terminal and session tabs")
+		if req.Path != "" || req.ViewState != nil || req.TerminalID != "" {
+			return Tab{}, false, invalid("path, view_state and terminal_id are for file and terminal tabs")
 		}
 		if _, err := cleanURL(req.URL); err != nil {
 			return Tab{}, false, err
@@ -1070,7 +1070,7 @@ func (s *Store) CreateTabOnce(workspace string, req TabCreate, createdBy string)
 			if kind != KindFile {
 				tab.State = TabLive
 			}
-			tab.Path, tab.ViewState, tab.TerminalID, tab.TaskKind, tab.TaskID = req.Path, req.ViewState, req.TerminalID, req.TaskKind, req.TaskID
+			tab.Path, tab.ViewState, tab.TerminalID = req.Path, req.ViewState, req.TerminalID
 		}
 		if req.FolderID != "" {
 			if f := t.folder(req.FolderID); f == nil || f.WorkspaceID != workspace {
@@ -1141,7 +1141,7 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 			return missing("tab", id)
 		}
 		if req.Title != nil && isWebTab(*tab) {
-			return invalid("a web tab's title is its page's; only file, terminal and session tabs are renamed")
+			return invalid("a web tab's title is its page's; only file and terminal tabs are renamed")
 		}
 		now := s.now().UTC()
 		pinned := tab.Pinned
@@ -1177,9 +1177,6 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 			if f := t.folder(folder); f == nil || f.WorkspaceID != destination {
 				return invalid("folder %s is not a folder of workspace %s", folder, destination)
 			}
-		}
-		if tab.Kind == KindSession && folder == "" {
-			return invalid("a session tab always sits in a folder")
 		}
 		if destination != tab.WorkspaceID && !isWebTab(*tab) {
 			return invalid("a %s tab does not change workspace", tab.Kind)
@@ -1352,9 +1349,8 @@ type TabUpdate struct {
 	History      *[]HistoryEntry
 	HistoryIndex *int
 	Opened       bool
-	// Terminal and Session replace the live state of a terminal and a session tab.
+	// Terminal replaces the live state of a terminal tab.
 	Terminal *TerminalLive
-	Session  *SessionLive
 }
 
 // UpdateTab applies u, publishes a tab_state event and schedules the file write. It does not
@@ -1374,7 +1370,7 @@ func (s *Store) UpdateTab(id string, u TabUpdate) error {
 		return missing("tab", id)
 	}
 	if u.State != nil && *u.State == TabGone && isWebTab(*tab) {
-		return invalid("only a terminal or session tab can be gone")
+		return invalid("only a terminal tab can be gone")
 	}
 	s.applyUpdate(tab, u)
 	return nil
@@ -1432,9 +1428,6 @@ func (s *Store) applyUpdate(tab *Tab, u TabUpdate) {
 	if u.Terminal != nil {
 		tab.Terminal = u.Terminal
 	}
-	if u.Session != nil {
-		tab.Session = u.Session
-	}
 	s.sendState(*tab)
 	if s.dirty == nil {
 		s.dirty = time.AfterFunc(s.flushIn, s.flush)
@@ -1448,7 +1441,7 @@ func (s *Store) sendState(tab Tab) {
 		Title: t.Title, PinnedURL: t.PinnedURL, Loading: t.Loading, CanBack: t.CanBack, CanForward: t.CanForward, FaviconURL: t.FaviconURL,
 		SnapshotVersion: t.SnapshotVersion, CrashReason: t.CrashReason, LastUsedAt: t.LastUsedAt, ExpiresAt: t.ExpiresAt, Driving: t.Driving,
 		LastOpenedAt: t.LastOpenedAt, Scroll: t.Scroll, HistoryLen: len(t.History), HistoryIndex: t.HistoryIndex,
-		Terminal: t.Terminal, Session: t.Session})
+		Terminal: t.Terminal})
 }
 
 // SetDriving says a browser helper is working on the tab (d), or that none is (nil). It is
@@ -1941,13 +1934,13 @@ func (s *Store) DeleteFolder(id string) error {
 	})
 }
 
-// ShellTabs returns the terminal and session tabs, which the shell reconciles against the box.
+// ShellTabs returns the terminal tabs, which the shell reconciles against the box.
 func (s *Store) ShellTabs() []Tab {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []Tab
 	for _, tab := range s.tree.Tabs {
-		if tab.Kind == KindTerminal || tab.Kind == KindSession {
+		if tab.Kind == KindTerminal {
 			out = append(out, tab)
 		}
 	}

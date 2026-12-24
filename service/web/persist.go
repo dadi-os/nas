@@ -294,7 +294,7 @@ func writeTree(path string, t Tree) error {
 		t.Folders = []Folder{}
 	}
 	for i := range t.Tabs {
-		t.Tabs[i].Driving, t.Tabs[i].Terminal, t.Tabs[i].Session = nil, nil, nil
+		t.Tabs[i].Driving, t.Tabs[i].Terminal = nil, nil
 	}
 	raw, err := json.MarshalIndent(treeFile{Schema: schemaVersion, Tree: t}, "", "  ")
 	if err != nil {
@@ -430,8 +430,8 @@ func validateTree(t Tree) error {
 		switch tab.State {
 		case TabLive, TabFrozen, TabWaking, TabCrashed:
 		case TabGone:
-			if tab.Kind != KindTerminal && tab.Kind != KindSession {
-				return fmt.Errorf("tab %s is gone but is not a terminal or session tab", tab.ID)
+			if tab.Kind != KindTerminal {
+				return fmt.Errorf("tab %s is gone but is not a terminal tab", tab.ID)
 			}
 		default:
 			return fmt.Errorf("tab %s has state %q", tab.ID, tab.State)
@@ -470,17 +470,17 @@ func validateTree(t Tree) error {
 }
 
 // validateKind checks the fields a tab's kind owns: a web tab has none of the other kinds', and a
-// file, terminal or session tab is box-owned, has no page and carries exactly its own fields. Only
+// file or terminal tab is box-owned, has no page and carries exactly its own fields. Only
 // a terminal tab an agent's helper made may belong to an agent, in that agent's workspace.
 func validateKind(tab Tab, agentWorkspace bool) error {
-	other := tab.Path != "" || tab.ViewState != nil || tab.TerminalID != "" || tab.TaskKind != "" || tab.TaskID != ""
+	other := tab.Path != "" || tab.ViewState != nil || tab.TerminalID != ""
 	switch tab.Kind {
 	case "", KindWeb:
 		if other {
 			return fmt.Errorf("web tab %s has fields of another kind", tab.ID)
 		}
 		return nil
-	case KindFile, KindTerminal, KindSession:
+	case KindFile, KindTerminal:
 	default:
 		return fmt.Errorf("tab %s has kind %q", tab.ID, tab.Kind)
 	}
@@ -494,9 +494,8 @@ func validateKind(tab Tab, agentWorkspace bool) error {
 		return fmt.Errorf("%s tab %s has a url", tab.Kind, tab.ID)
 	}
 	own := map[string]bool{
-		KindFile:     tab.Path != "" && tab.TerminalID == "" && tab.TaskKind == "" && tab.TaskID == "",
-		KindTerminal: tab.TerminalID != "" && tab.Path == "" && tab.ViewState == nil && tab.TaskKind == "" && tab.TaskID == "",
-		KindSession:  tab.TaskKind != "" && tab.TaskID != "" && tab.Path == "" && tab.ViewState == nil && tab.TerminalID == "",
+		KindFile:     tab.Path != "" && tab.TerminalID == "",
+		KindTerminal: tab.TerminalID != "" && tab.Path == "" && tab.ViewState == nil,
 	}
 	if !own[tab.Kind] {
 		return fmt.Errorf("%s tab %s has missing or foreign kind fields", tab.Kind, tab.ID)
@@ -510,9 +509,6 @@ func validateKind(tab Tab, agentWorkspace bool) error {
 				return fmt.Errorf("file tab %s: %w", tab.ID, err)
 			}
 		}
-	}
-	if tab.Kind == KindSession && tab.FolderID == "" {
-		return fmt.Errorf("session tab %s has no folder", tab.ID)
 	}
 	return nil
 }

@@ -16,20 +16,18 @@ const (
 	TabFrozen  TabState = "frozen"
 	TabWaking  TabState = "waking"
 	TabCrashed TabState = "crashed"
-	// TabGone is a terminal or session tab whose tmux session or helper task no longer exists. The
+	// TabGone is a terminal tab whose tmux session no longer exists. The
 	// tab stays, so the user sees what vanished and closes it.
 	TabGone TabState = "gone"
 )
 
 // Values of Tab.Kind. A web tab is a page (the browser model, with Where); the other kinds belong
-// to the workspace shell. file is a pointer to a box file, terminal a pointer to a Nas terminal and
-// session a pointer to a helper task. They are box-owned by construction, hold no live state and
-// never use WhereLocal.
+// to the workspace shell. file is a pointer to a box file and terminal a pointer to a Nas terminal.
+// They are box-owned by construction and never use WhereLocal.
 const (
 	KindWeb      = "web"
 	KindFile     = "file"
 	KindTerminal = "terminal"
-	KindSession  = "session"
 )
 
 // Values of FileViewState.Mode.
@@ -197,17 +195,14 @@ type Tab struct {
 	Scroll       *Scroll        `json:"scroll,omitempty"`
 	History      []HistoryEntry `json:"history,omitempty"`
 	HistoryIndex *int           `json:"history_index,omitempty"`
-	// Path and ViewState belong to a file tab, TerminalID to a terminal tab, TaskKind and TaskID
-	// to a session tab. Such a tab has an empty URL and no page state.
+	// Path and ViewState belong to a file tab, TerminalID to a terminal tab. Such a tab has an empty
+	// URL and no page state.
 	Path       string         `json:"path,omitempty"`
 	ViewState  *FileViewState `json:"view_state,omitempty"`
 	TerminalID string         `json:"terminal_id,omitempty"`
-	TaskKind   string         `json:"task_kind,omitempty"`
-	TaskID     string         `json:"task_id,omitempty"`
-	// Terminal and Session are the live state of a terminal and a session tab. They are not stored:
-	// a restart clears them and the next reconcile fills them in.
+	// Terminal is the live state of a terminal tab. It is not stored: a restart clears it and the
+	// next reconcile fills it in.
 	Terminal *TerminalLive `json:"terminal,omitempty"`
-	Session  *SessionLive  `json:"session,omitempty"`
 }
 
 // TerminalLive is what the box knows of a terminal tab's tmux session while it runs: Busy is true
@@ -219,14 +214,6 @@ type TerminalLive struct {
 	Busy   bool   `json:"busy"`
 	Cwd    string `json:"cwd,omitempty"`
 	Helper string `json:"helper,omitempty"`
-}
-
-// SessionLive mirrors the helper task a session tab follows: Status is the task's status
-// (working, paused, idle, asking, asleep or stopped) and ReportSeq the Seq of its latest report,
-// 0 before it has made one.
-type SessionLive struct {
-	Status    string `json:"status"`
-	ReportSeq int64  `json:"report_seq"`
 }
 
 // Tree is GET /web/tree. User workspaces come first by Order, then agent workspaces by Order;
@@ -312,10 +299,10 @@ type PromptAnswer struct {
 // Where is WhereBox when absent. A local tab is only a record: nothing opens on the box. Title,
 // Scroll, History and HistoryIndex may seed it (an import does); they are invalid on a box tab.
 //
-// Kind is KindWeb when absent. A file, terminal or session tab is box-owned: Where must be absent
-// or box, URL is empty, and its kind's fields are required (Path for a file; TerminalID for a
-// terminal; TaskKind and TaskID, and a FolderID, for a session). FolderID puts the tab in a folder
-// of the same workspace. A terminal tab starts its tmux session (see Cwd) and a session tab follows an existing helper task.
+// Kind is KindWeb when absent. A file or terminal tab is box-owned: Where must be absent or box,
+// URL is empty, and its kind's fields are required (Path for a file; TerminalID for a terminal).
+// FolderID puts the tab in a folder of the same workspace. A terminal tab starts its tmux session
+// (see Cwd).
 type TabCreate struct {
 	// ID is an id the caller made for the tab: "t-" and 8 lowercase hex digits. The same id again for the same workspace returns the tab
 	// that exists (200), so a retried create makes one tab; in another workspace it is 409 tab_id_conflict. Left out, the box mints one.
@@ -336,8 +323,6 @@ type TabCreate struct {
 	Path       string         `json:"path,omitempty"`
 	ViewState  *FileViewState `json:"view_state,omitempty"`
 	TerminalID string         `json:"terminal_id,omitempty"`
-	TaskKind   string         `json:"task_kind,omitempty"`
-	TaskID     string         `json:"task_id,omitempty"`
 }
 
 // FolderCreate is the body of POST /web/workspaces/{id}/folders. ID is an id the caller made ("f-"
@@ -394,11 +379,11 @@ type TabPatch struct {
 	WorkspaceID *string `json:"workspace_id,omitempty"`
 	PinnedURL   *string `json:"pinned_url,omitempty"`
 	// FolderID moves the tab into a folder of its workspace (of the destination workspace when
-	// WorkspaceID is also given); "" moves it to the workspace root, which a session tab refuses.
-	// After then positions it among the destination's tabs. A file, terminal or session tab never
+	// WorkspaceID is also given); "" moves it to the workspace root.
+	// After then positions it among the destination's tabs. A file or terminal tab never
 	// changes workspace.
 	FolderID *string `json:"folder_id,omitempty"`
-	// Title renames a file, terminal or session tab; a web tab's title is its page's.
+	// Title renames a file or terminal tab; a web tab's title is its page's.
 	Title *string `json:"title,omitempty"`
 }
 

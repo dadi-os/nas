@@ -481,12 +481,6 @@ func (m *Manager) CreateTabOnce(ctx context.Context, workspace string, req TabCr
 	switch req.Kind {
 	case KindTerminal:
 		return m.createTerminal(workspace, req, createdBy)
-	case KindSession:
-		if _, err := m.store.Tab(req.ID); req.ID == "" || err != nil {
-			if err := m.checkTask(req); err != nil {
-				return Tab{}, false, err
-			}
-		}
 	}
 	tab, made, err := m.store.CreateTabOnce(workspace, req, createdBy)
 	if err != nil || !made || tab.Where == WhereLocal || !isWebTab(tab) {
@@ -560,13 +554,13 @@ func (m *Manager) Wake(ctx context.Context, id string) (Tab, error) {
 	return m.wakeTab(ctx, id)
 }
 
-// notWeb is tab_not_web: the route needs a page and the tab is a file, terminal or session tab.
+// notWeb is tab_not_web: the route needs a page and the tab is a file or terminal tab.
 func notWeb(d Tab) error {
 	return Error{409, CodeTabNotWeb, "tab " + d.ID + " is a " + d.Kind + " tab, not a web tab"}
 }
 
 // refusePage is the refusal of a page route for a tab with no page on the box: a file, terminal or
-// session tab (tab_not_web) or a local pointer (tab_not_on_box).
+// file or terminal tab (tab_not_web) or a local pointer (tab_not_on_box).
 func refusePage(d Tab) error {
 	switch {
 	case !isWebTab(d):

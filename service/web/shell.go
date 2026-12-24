@@ -2,7 +2,6 @@ package web
 
 import (
 	"errors"
-	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -11,9 +10,6 @@ import (
 
 // ErrTerminalGone is what Terminals.Attach returns for a session that no longer exists.
 var ErrTerminalGone = errors.New("terminal session is gone")
-
-// ErrTaskNotFound is what Tasks.Task returns for a task that does not exist.
-var ErrTaskNotFound = errors.New("helper task does not exist")
 
 // TerminalState is one tmux session as the host reports it.
 type TerminalState struct {
@@ -56,29 +52,16 @@ type TerminalConn interface {
 	Close() error
 }
 
-// TaskInfo is a helper task as a session tab mirrors it.
-type TaskInfo struct {
-	Status    string
-	ReportSeq int64
-}
-
-// Tasks looks up helper tasks. Task returns ErrTaskNotFound for one that does not exist.
-type Tasks interface {
-	Task(kind, id string) (TaskInfo, error)
-}
-
-// ShellConfig is what terminal and session tabs run on; both are required.
+// ShellConfig is what terminal tabs run on.
 type ShellConfig struct {
 	Terminals Terminals
-	Tasks     Tasks
 	// Every is the reconcile interval.
 	Every time.Duration
 }
 
-// shellState is the terminal and session side of a Manager.
+// shellState is the terminal side of a Manager.
 type shellState struct {
 	terminals Terminals
-	tasks     Tasks
 	mu        sync.Mutex
 	ptys      map[string]*ptyHub
 	// orphans counts the reconciles that saw each stray session, which is logged on the second so a
@@ -86,14 +69,14 @@ type shellState struct {
 	orphans map[string]int
 }
 
-// StartShell enables terminal and session tabs, reconciles them with the box once, and keeps doing
-// so every c.Every until stop closes. Before it is called such tabs answer web_unavailable.
+// StartShell enables terminal tabs, reconciles them with the box once, and keeps doing
+// so every c.Every until stop closes. Before it is called they answer web_unavailable.
 func (m *Manager) StartShell(c ShellConfig, stop <-chan struct{}) error {
-	if c.Terminals == nil || c.Tasks == nil || c.Every <= 0 {
-		return errors.New("the shell needs terminals, tasks and a reconcile interval")
+	if c.Terminals == nil || c.Every <= 0 {
+		return errors.New("the shell needs terminals and a reconcile interval")
 	}
 	m.shellMu.Lock()
-	m.shell = &shellState{terminals: c.Terminals, tasks: c.Tasks, ptys: map[string]*ptyHub{}, orphans: map[string]int{}}
+	m.shell = &shellState{terminals: c.Terminals, ptys: map[string]*ptyHub{}, orphans: map[string]int{}}
 	m.shellMu.Unlock()
 	m.ReconcileShell()
 	go func() {
@@ -115,7 +98,7 @@ func (m *Manager) shellOf() (*shellState, error) {
 	m.shellMu.Lock()
 	defer m.shellMu.Unlock()
 	if m.shell == nil {
-		return nil, Error{503, CodeWebUnavailable, "terminals and sessions are not available yet"}
+		return nil, Error{503, CodeWebUnavailable, "terminals are not available yet"}
 	}
 	return m.shell, nil
 }
@@ -212,30 +195,8 @@ func (m *Manager) killTerminal(sh *shellState, id string) {
 	}
 }
 
-// checkTask refuses a session tab for a helper task that does not exist.
-func (m *Manager) checkTask(req TabCreate) error {
-	if req.TaskKind == "" || req.TaskID == "" {
-		return nil
-	}
-	sh, err := m.shellOf()
-	if err != nil {
-		return err
-	}
-	if _, err := sh.tasks.Task(req.TaskKind, req.TaskID); err != nil {
-		return taskError(req.TaskKind, req.TaskID, err)
-	}
-	return nil
-}
-
-func taskError(kind, id string, err error) error {
-	if errors.Is(err, ErrTaskNotFound) {
-		return Error{404, CodeTaskNotFound, fmt.Sprintf("task/%s/%s does not exist", kind, id)}
-	}
-	return internal("task/%s/%s: %v", kind, id, err)
-}
-
-// ReconcileShell makes terminal and session tabs true to the box: a tab whose tmux session or
-// helper task vanished becomes gone, the rest carry their live state, and a tmux session that no
+// ReconcileShell makes terminal tabs true to the box: a tab whose tmux session vanished becomes
+// gone, the rest carry their live state, and a tmux session that no
 // tab and no helper owns is logged once and left alone.
 func (m *Manager) ReconcileShell() {
 	sh, err := m.shellOf()
@@ -249,14 +210,9 @@ func (m *Manager) ReconcileShell() {
 	}
 	known := map[string]bool{}
 	for _, tab := range tabs {
-		switch tab.Kind {
-		case KindTerminal:
-			known[tab.TerminalID] = true
-			if listErr == nil {
-				m.reconcileTerminal(sh, tab, sessions)
-			}
-		case KindSession:
-			m.reconcileSession(sh, tab)
+		known[tab.TerminalID] = true
+		if listErr == nil {
+			m.reconcileTerminal(sh, tab, sessions)
 		}
 	}
 	if listErr != nil {
@@ -297,32 +253,6 @@ func (m *Manager) reconcileTerminal(sh *shellState, tab Tab, sessions map[string
 	}
 	if err := m.store.UpdateTab(tab.ID, TabUpdate{State: &state, Terminal: &live}); err != nil && !isMissing(err) {
 		slog.Error("update terminal tab failed", "code", CodeInternal, "tab", tab.ID, "err", err)
-	}
-}
-
-func (m *Manager) reconcileSession(sh *shellState, tab Tab) {
-	info, err := sh.tasks.Task(tab.TaskKind, tab.TaskID)
-	if errors.Is(err, ErrTaskNotFound) {
-		if tab.State != TabGone {
-			slog.Warn("session tab lost its task", "code", LogSessionGone, "tab", tab.ID, "task", tab.TaskKind+"/"+tab.TaskID)
-			gone := TabGone
-			if err := m.store.UpdateTab(tab.ID, TabUpdate{State: &gone, Session: &SessionLive{Status: "gone"}}); err != nil && !isMissing(err) {
-				slog.Error("update session tab failed", "code", CodeInternal, "tab", tab.ID, "err", err)
-			}
-		}
-		return
-	}
-	if err != nil {
-		slog.Error("look up session task failed", "code", LogSessionLookup, "tab", tab.ID, "err", err)
-		return
-	}
-	live := SessionLive{Status: info.Status, ReportSeq: info.ReportSeq}
-	if tab.State == TabLive && tab.Session != nil && *tab.Session == live {
-		return
-	}
-	state := TabLive
-	if err := m.store.UpdateTab(tab.ID, TabUpdate{State: &state, Session: &live}); err != nil && !isMissing(err) {
-		slog.Error("update session tab failed", "code", CodeInternal, "tab", tab.ID, "err", err)
 	}
 }
 

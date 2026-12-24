@@ -31,11 +31,10 @@ type changeBus struct {
 	web     map[chan struct{}]struct{}
 	webRev  int64
 	webAt   time.Time
-	feed    *fileFeed
 }
 
 func newChangeBus() *changeBus {
-	return &changeBus{subs: map[chan struct{}]struct{}{}, reports: map[chan []byte]struct{}{}, web: map[chan struct{}]struct{}{}, feed: newFileFeed()}
+	return &changeBus{subs: map[chan struct{}]struct{}{}, reports: map[chan []byte]struct{}{}, web: map[chan struct{}]struct{}{}}
 }
 
 // publishReport sends a helper's report to every subscriber as a helper_report event, and
@@ -69,9 +68,6 @@ type FSChangedEvent struct {
 // publishFS sends an fs_changed event to every subscriber without blocking.
 func (b *changeBus) publishFS(path string, mtime int64, by string) {
 	at := time.Now().UTC()
-	if task, ok := strings.CutPrefix(by, "helper:"); ok {
-		b.feed.record(task, path, at)
-	}
 	raw, err := json.Marshal(FSChangedEvent{Type: "fs_changed", Path: path, Mtime: mtime, By: by, At: at})
 	if err != nil {
 		slog.Error("encode fs_changed failed", "code", CodeInternal, "err", err)

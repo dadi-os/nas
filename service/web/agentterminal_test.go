@@ -53,7 +53,7 @@ func TestAgentTerminalTabIsMadeOnceInTheAgentsWorkspaceAndStartsNoSession(t *tes
 	}
 }
 
-func TestUserCannotMakeTerminalOrSessionTabsInAnAgentWorkspace(t *testing.T) {
+func TestUserCannotMakeTerminalOrFileTabsInAnAgentWorkspace(t *testing.T) {
 	s := newShellAPI(t)
 	agentTerminalTab(t, s, "researcher", "t-0000abcd", "t5")
 	ws, _ := s.h.store.AgentWorkspace("researcher")
@@ -89,9 +89,6 @@ func TestAgentTerminalTabValidation(t *testing.T) {
 	elsewhere := base
 	elsewhere.WorkspaceID = userWS.ID
 	check("agent terminal in a user workspace", elsewhere, false)
-	session := base
-	session.Kind, session.TerminalID, session.TaskKind, session.TaskID = KindSession, "", "terminal", "ab12cd34"
-	check("agent session", session, false)
 }
 
 func TestAgentTerminalTabCloseRemovesOnlyTheTabAndIsRepeatable(t *testing.T) {
