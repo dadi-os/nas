@@ -61,7 +61,7 @@ func (s shellTerminals) Helper(id string) (web.HelperState, bool) {
 func (s shellTerminals) List() (map[string]web.TerminalState, error) {
 	sessions := map[string]web.TerminalState{}
 	for _, t := range []*terminalHost{s.user, s.helpers} {
-		out, err := t.tmuxCmd("list-panes", "-a", "-F", "#{session_name}\t#{pane_current_command}\t#{pane_current_path}").CombinedOutput()
+		out, err := t.tmuxCmd("list-panes", "-a", "-F", "#{session_name}\t#{pane_pid}\t#{pane_current_path}").CombinedOutput()
 		if err != nil {
 			if isTmuxIdleError(err, out) {
 				continue
@@ -74,8 +74,18 @@ func (s shellTerminals) List() (map[string]web.TerminalState, error) {
 			if len(f) != 3 || !t.names.MatchString(f[0]) {
 				continue
 			}
+			pid, err := strconv.Atoi(f[1])
+			if err != nil {
+				t.mu.Unlock()
+				return nil, fmt.Errorf("tmux list-panes: pane pid %q: %w", f[1], err)
+			}
+			fg, own, err := shellGroups(pid)
+			if err != nil {
+				t.mu.Unlock()
+				return nil, err
+			}
 			_, execBusy := t.busy[f[0]]
-			sessions[f[0]] = web.TerminalState{Busy: execBusy || (f[1] != "" && f[1] != t.host.idleShell), Cwd: f[2]}
+			sessions[f[0]] = web.TerminalState{Busy: execBusy || (fg > 0 && fg != own), Cwd: f[2]}
 		}
 		t.mu.Unlock()
 	}

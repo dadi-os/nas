@@ -57,7 +57,6 @@ type hostRuntime struct {
 	switchUser     bool
 	dadiUID        int
 	dadiGID        int
-	idleShell      string
 }
 
 // newHostRuntime builds the host agent surface over the state dir and boxDir, the box tree
@@ -93,14 +92,8 @@ func newHostRuntime(state stateConfig, boxDir string) (*hostRuntime, error) {
 		browsersDir: filepath.Join(stateDir, "browsers"),
 		runtime:     state.runtime,
 		switchUser:  state.runtime == "podman",
-		idleShell:   "bash",
 		dadiUID:     -1,
 		dadiGID:     -1,
-	}
-	if !h.switchUser {
-		if shell := os.Getenv("SHELL"); shell != "" {
-			h.idleShell = filepath.Base(shell)
-		}
 	}
 	if h.switchUser {
 		if h.agent, err = lookupAccount(dadiUsername); err != nil {

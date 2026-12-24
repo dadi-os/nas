@@ -777,6 +777,7 @@ func TestInterruptKillsTheProcessGroupOfACommandThatIgnoresCtrlC(t *testing.T) {
 	th, mux := testTerminalEnv(t)
 	th.killGrace = time.Second
 	id := newTerminalID(t, mux)
+	settle(t, mux, id)
 	keys := "/terminals/" + id + "/keys"
 	doJSON(t, mux, http.MethodPost, keys, map[string]any{"keys": []string{"trap '' INT; sleep 60"}, "literal": true})
 	doJSON(t, mux, http.MethodPost, keys, map[string]any{"keys": []string{"Enter"}})
@@ -893,4 +894,29 @@ func TestTerminalsExecKeepsItsOutputWhateverWidthTheEchoFills(t *testing.T) {
 			t.Fatalf("pad %d: %+v", pad, r)
 		}
 	}
+}
+
+func TestInterruptSeesACommandRunByAShellNamedLikeTheIdleShell(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("needs bash")
+	}
+	t.Setenv("SHELL", bash)
+	th, mux := testTerminalEnv(t)
+	id := newTerminalID(t, mux)
+	settle(t, mux, id)
+	if busy, err := th.isPaneBusy(id); err != nil || busy {
+		t.Fatalf("an idle prompt is not busy: %v %v", busy, err)
+	}
+	if code, body := doJSON(t, mux, http.MethodPost, "/terminals/"+id+"/interrupt", nil); code != http.StatusOK || !strings.Contains(string(body), `"interrupted":false`) {
+		t.Fatalf("nothing to interrupt %d %s", code, body)
+	}
+	keys := "/terminals/" + id + "/keys"
+	doJSON(t, mux, http.MethodPost, keys, map[string]any{"keys": []string{"bash -c 'sleep 60; true'"}, "literal": true})
+	doJSON(t, mux, http.MethodPost, keys, map[string]any{"keys": []string{"Enter"}})
+	pollUntil(t, func() bool { busy, _ := th.isPaneBusy(id); return busy })
+	if code, body := doJSON(t, mux, http.MethodPost, "/terminals/"+id+"/interrupt", nil); code != http.StatusOK || !strings.Contains(string(body), `"interrupted":true`) {
+		t.Fatalf("a script run by bash is a running command: %d %s", code, body)
+	}
+	pollUntil(t, func() bool { busy, _ := th.isPaneBusy(id); return !busy })
 }

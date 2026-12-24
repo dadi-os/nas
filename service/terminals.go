@@ -138,22 +138,40 @@ func (t *terminalHost) requireSession(w http.ResponseWriter, r *http.Request, id
 	return true
 }
 
-// paneCommand returns the foreground command in session id's pane.
-func (t *terminalHost) paneCommand(id string) (string, error) {
-	out, err := t.tmuxOutput("display-message", "-p", "-t", id, "#{pane_current_command}")
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(out), nil
-}
-
-// isPaneBusy reports whether session id's pane runs something other than the idle shell.
+// isPaneBusy reports whether session id's pane runs a command: a process group other than the
+// shell's own holds its terminal. It is the one meaning of busy that exec, interrupt and the
+// listings share; the name of the pane's command cannot give it, since a shell script run
+// with the idle shell's name looks idle.
 func (t *terminalHost) isPaneBusy(id string) (bool, error) {
-	cmd, err := t.paneCommand(id)
+	pid, err := t.panePID(id)
 	if err != nil {
 		return false, err
 	}
-	return cmd != "" && cmd != t.host.idleShell, nil
+	fg, own, err := shellGroups(pid)
+	return fg > 0 && fg != own, err
+}
+
+// shellGroups returns the foreground process group of the terminal of the shell with pid, and the
+// shell's own group. A shell that has ended has neither.
+func shellGroups(pid int) (fg, own int, err error) {
+	out, err := exec.Command("ps", "-o", "tpgid=,pgid=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && len(strings.TrimSpace(string(out))) == 0 {
+			return 0, 0, nil
+		}
+		return 0, 0, fmt.Errorf("ps %d: %w", pid, err)
+	}
+	f := strings.Fields(string(out))
+	if len(f) != 2 {
+		return 0, 0, fmt.Errorf("ps %d: unreadable row %q", pid, strings.TrimSpace(string(out)))
+	}
+	fg, err1 := strconv.Atoi(f[0])
+	own, err2 := strconv.Atoi(f[1])
+	if err1 != nil || err2 != nil {
+		return 0, 0, fmt.Errorf("ps %d: unreadable row %q", pid, strings.TrimSpace(string(out)))
+	}
+	return fg, own, nil
 }
 
 // listSessionNames returns the tmux session names. No running tmux server means no sessions.
@@ -348,14 +366,13 @@ func (t *terminalHost) sessionInfo(id string) (terminalInfo, error) {
 	if err != nil {
 		return terminalInfo{}, err
 	}
-	paneCmd, err := t.tmuxOutput("display-message", "-p", "-t", id, "#{pane_current_command}")
+	paneBusy, err := t.isPaneBusy(id)
 	if err != nil {
 		return terminalInfo{}, err
 	}
 	createdUnix, _ := strconv.ParseInt(strings.TrimSpace(createdRaw), 10, 64)
-	paneCmd = strings.TrimSpace(paneCmd)
 	_, execBusy := t.busy[id]
-	busy := execBusy || (paneCmd != "" && paneCmd != t.host.idleShell)
+	busy := execBusy || paneBusy
 	return terminalInfo{
 		ID:        id,
 		Cwd:       strings.TrimSpace(cwd),
@@ -614,18 +631,9 @@ func (t *terminalHost) killForeground(id string) error {
 	if err != nil {
 		return err
 	}
-	out, err := exec.Command("ps", "-o", "tpgid=,pgid=", "-p", strconv.Itoa(pid)).Output()
+	fg, own, err := shellGroups(pid)
 	if err != nil {
-		return fmt.Errorf("ps %d: %w", pid, err)
-	}
-	f := strings.Fields(string(out))
-	if len(f) != 2 {
-		return fmt.Errorf("ps %d: unreadable row %q", pid, strings.TrimSpace(string(out)))
-	}
-	fg, err1 := strconv.Atoi(f[0])
-	own, err2 := strconv.Atoi(f[1])
-	if err1 != nil || err2 != nil {
-		return fmt.Errorf("ps %d: unreadable row %q", pid, strings.TrimSpace(string(out)))
+		return err
 	}
 	if fg <= 0 || fg == own {
 		return nil
