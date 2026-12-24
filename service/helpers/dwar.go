@@ -10,10 +10,10 @@ import (
 )
 
 // WorkDir is where the helpers keep the files they make (command logs, extracts, screenshots),
-// under the dadi home.
+// under the box tree.
 const WorkDir = ".cache/dadi-helpers"
 
-// DownloadsDir is where the browser helper's downloads land, under the dadi home.
+// DownloadsDir is where the browser helper's downloads land, under the box tree.
 const DownloadsDir = "Inbox/Downloads"
 
 // dwarTimeout bounds one model call; Dwar retries transient provider failures itself.

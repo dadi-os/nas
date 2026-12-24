@@ -189,7 +189,7 @@ type Driving struct {
 }
 
 // Where says where a new task works: a terminal in Cwd, a browser task on Tab, an open tab of
-// the agent's own. An empty field takes the kit's default (the dadi home, a new tab).
+// the agent's own. An empty field takes the kit's default (the box tree, a new tab).
 type Where struct {
 	Cwd string
 	Tab string
@@ -339,7 +339,7 @@ type Runner struct {
 	journal *journal
 }
 
-// Workspace is the dadi home a finish's detail is written under, and how to write there as the
+// Workspace is the box tree a finish's detail is written under, and how to write there as the
 // user the helpers' shells run as.
 type Workspace struct {
 	Home   string
@@ -1463,7 +1463,7 @@ func readFinish(input map[string]any) finishCall {
 	return f
 }
 
-// writeDetail saves a report's detail under the task's folder in the dadi home and returns its
+// writeDetail saves a report's detail under the task's folder in the box tree and returns its
 // path; with no detail it returns "".
 func (r *Runner) writeDetail(id, detail string) (string, error) {
 	if strings.TrimSpace(detail) == "" {
