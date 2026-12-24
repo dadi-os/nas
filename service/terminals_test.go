@@ -744,6 +744,7 @@ func TestInterruptEndsARunningExecAndLeavesTheShellUsable(t *testing.T) {
 func TestInterruptSendsCtrlCToATypedCommandAndIsQuietWhenIdle(t *testing.T) {
 	th, mux := testTerminalEnv(t)
 	id := newTerminalID(t, mux)
+	settle(t, mux, id)
 	code, body := doJSON(t, mux, http.MethodPost, "/terminals/"+id+"/interrupt", nil)
 	if code != http.StatusOK || !strings.Contains(string(body), `"interrupted":false`) {
 		t.Fatalf("idle interrupt %d %s", code, body)
