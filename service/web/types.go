@@ -127,12 +127,19 @@ type FileViewState struct {
 	Mode   string  `json:"mode,omitempty"`
 }
 
-// Folder groups the tabs of one workspace. Folders are flat: one level, no nesting.
+// Folder groups the tabs of one workspace. Folders are flat: one level, no nesting. At the top of
+// a workspace a folder is an item like a root tab: folders and root tabs share one ordered list per
+// pinned tier.
 type Folder struct {
 	ID          string `json:"id"`
 	WorkspaceID string `json:"workspace_id"`
 	Name        string `json:"name"`
-	// Order is the zero-based position among the folders of the workspace.
+	// Pinned is the tier the folder sits in, above the temporary tier when true. It decides
+	// placement only: the tabs inside a folder keep their own pinned flag, which means expiry and
+	// bookmark, and are ordered in one list whatever it is.
+	Pinned bool `json:"pinned"`
+	// Order is the zero-based position among the root tabs and folders of the workspace with the
+	// same Pinned.
 	Order int `json:"order"`
 }
 
@@ -144,7 +151,8 @@ type Tab struct {
 	Kind string `json:"kind,omitempty"`
 	// FolderID is the folder the tab sits in; absent at the workspace root.
 	FolderID string `json:"folder_id,omitempty"`
-	// Order is the zero-based position among the tabs of the same workspace, folder and pinned flag.
+	// Order is the zero-based position among the root tabs and folders of the same workspace and
+	// pinned flag, or, for a tab in a folder, among the tabs of that folder whatever their pinned flag.
 	Order  int  `json:"order"`
 	Pinned bool `json:"pinned"`
 	// PinnedURL is the bookmark address of a pinned tab, meaningful only while Pinned: where the
@@ -295,8 +303,8 @@ type PromptAnswer struct {
 	Cancel   bool     `json:"cancel,omitempty"`
 }
 
-// TabCreate is the body of POST /web/workspaces/{id}/tabs. After is the id of the tab to
-// follow within the pinned partition the tab lands in; "" puts it first and absent puts it last.
+// TabCreate is the body of POST /web/workspaces/{id}/tabs. After is the id of the tab, or at the
+// root the folder, to follow within the partition the tab lands in (see Tab.Order); "" puts it first and absent puts it last.
 //
 // Where is WhereBox when absent. A local tab is only a record: nothing opens on the box. Title,
 // Scroll, History and HistoryIndex may seed it (an import does); they are invalid on a box tab.
@@ -329,19 +337,27 @@ type TabCreate struct {
 
 // FolderCreate is the body of POST /web/workspaces/{id}/folders. ID is an id the caller made ("f-"
 // and 8 lowercase hex digits); the same id again for the same workspace returns the folder that
-// exists (200), in another workspace it is 409 folder_id_conflict. After is the id of the folder to
-// follow: "" puts it first and absent puts it last.
+// exists (200), in another workspace it is 409 folder_id_conflict. Pinned puts the folder in the
+// pinned tier. After is the id of the root tab or folder of that tier to follow: "" puts it first
+// and absent puts it last.
 type FolderCreate struct {
-	ID    string  `json:"id,omitempty"`
-	Name  string  `json:"name"`
-	After *string `json:"after,omitempty"`
+	ID     string  `json:"id,omitempty"`
+	Name   string  `json:"name"`
+	Pinned bool    `json:"pinned,omitempty"`
+	After  *string `json:"after,omitempty"`
 }
 
 // FolderPatch is the body of PATCH /web/folders/{id}; absent fields are unchanged. Order is the new
-// zero-based position among the workspace's folders.
+// zero-based position among the root tabs and folders of the folder's tier, After the id of the
+// root tab or folder of that tier to follow ("" for first); the two are alternatives. Pinned moves
+// the folder to the other tier: pinning places it last among the pinned and unpinning first among
+// the unpinned, unless After or Order says where; Order and After name positions in the
+// destination tier.
 type FolderPatch struct {
-	Name  *string `json:"name,omitempty"`
-	Order *int    `json:"order,omitempty"`
+	Name   *string `json:"name,omitempty"`
+	Order  *int    `json:"order,omitempty"`
+	Pinned *bool   `json:"pinned,omitempty"`
+	After  *string `json:"after,omitempty"`
 }
 
 // LocalPatch is the body of PATCH /web/tabs/{id}/local: what a device reports about the page it

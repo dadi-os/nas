@@ -409,7 +409,7 @@ func validateTree(t Tree) error {
 		if err := validateName(f.Name); err != nil {
 			return fmt.Errorf("folder %s: %w", f.ID, err)
 		}
-		if err := place("folders:"+f.WorkspaceID, f.Order); err != nil {
+		if err := place(fmt.Sprintf("root:%s:%t", f.WorkspaceID, f.Pinned), f.Order); err != nil {
 			return err
 		}
 		folderWorkspace[f.ID] = f.WorkspaceID
@@ -462,7 +462,11 @@ func validateTree(t Tree) error {
 		if tab.CreatedBy == "" {
 			return fmt.Errorf("tab %s has no created_by", tab.ID)
 		}
-		if err := place(fmt.Sprintf("tabs:%s:%s:%t", tab.WorkspaceID, tab.FolderID, tab.Pinned), tab.Order); err != nil {
+		partition := fmt.Sprintf("tabs:%s:%s", tab.WorkspaceID, tab.FolderID)
+		if tab.FolderID == "" {
+			partition = fmt.Sprintf("root:%s:%t", tab.WorkspaceID, tab.Pinned)
+		}
+		if err := place(partition, tab.Order); err != nil {
 			return err
 		}
 	}

@@ -122,3 +122,28 @@ func TestFileTabViewStatePatchIsPublishedWithoutANewRev(t *testing.T) {
 	s.expectError("PATCH", "/web/tabs/"+file.ID, `{"view_state":{"mode":"view"},"title":"t"}`, 400, CodeInvalidRequest)
 	s.expectError("PATCH", "/web/tabs/"+web.ID, body, 400, CodeInvalidRequest)
 }
+
+func TestSchema3RenumbersRootTabsThatShareAnOrderWithFolders(t *testing.T) {
+	h := newHarness(t)
+	ws := h.workspace(t, "w")
+	a := h.tab(t, ws.ID, "https://a.example")
+	f, _, _ := h.CreateFolder(ws.ID, FolderCreate{Name: "f", After: &a.ID})
+	b, _ := h.CreateTab(ws.ID, TabCreate{URL: "https://b.example", After: &f.ID})
+	inside, _ := h.CreateTab(ws.ID, TabCreate{URL: "https://c.example", FolderID: f.ID})
+	pf, _, _ := h.CreateFolder(ws.ID, FolderCreate{Name: "p", Pinned: true})
+	pinned, _ := h.CreateTab(ws.ID, TabCreate{URL: "https://p.example", Pinned: true, After: &pf.ID})
+	old := h.Tree().Schema3()
+	got := map[string]int{}
+	for _, tab := range old.Tabs {
+		got[tab.ID] = tab.Order
+	}
+	want := map[string]int{pinned.ID: 0, a.ID: 0, b.ID: 1, inside.ID: 2}
+	if len(got) != len(want) {
+		t.Fatalf("tabs %v", got)
+	}
+	for id, order := range want {
+		if got[id] != order {
+			t.Fatalf("orders %v, want %v", got, want)
+		}
+	}
+}

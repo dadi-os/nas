@@ -91,7 +91,7 @@
   {
    "id": "t-a0000003",
    "workspace_id": "w-11111111",
-   "order": 1,
+   "order": 2,
    "pinned": false,
    "where": "box",
    "state": "frozen",
@@ -279,7 +279,7 @@
    "last_used_at": "2026-12-16T13:00:00Z",
    "id": "t-a0000014",
    "kind": "file",
-   "order": 2,
+   "order": 3,
    "path": "/home/dadi/Documents/todo.txt"
   },
   {
@@ -313,12 +313,14 @@
    "id": "f-b0000001",
    "workspace_id": "w-11111111",
    "name": "Course project",
-   "order": 0
+   "pinned": true,
+   "order": 1
   },
   {
    "id": "f-b0000002",
    "workspace_id": "w-11111111",
    "name": "Scratch",
+   "pinned": false,
    "order": 1
   }
  ]

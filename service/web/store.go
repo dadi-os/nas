@@ -303,28 +303,70 @@ func (t *Tree) siblingWorkspaces(agents bool, skip string) []*Workspace {
 	return out
 }
 
-// siblingFolders is the folders of workspace in order.
-func (t *Tree) siblingFolders(workspace, skip string) []*Folder {
-	var out []*Folder
-	for i := range t.Folders {
-		if f := &t.Folders[i]; f.ID != skip && f.WorkspaceID == workspace {
-			out = append(out, f)
+// item is a tab or a folder in one ordered set, so both can be numbered and placed together.
+type item struct {
+	tab    *Tab
+	folder *Folder
+}
+
+func (i *item) id() string {
+	if i.tab != nil {
+		return i.tab.ID
+	}
+	return i.folder.ID
+}
+
+func (i *item) order() int {
+	if i.tab != nil {
+		return i.tab.Order
+	}
+	return i.folder.Order
+}
+
+func setItemOrder(i *item, n int) {
+	if i.tab != nil {
+		i.tab.Order = n
+		return
+	}
+	i.folder.Order = n
+}
+
+// siblings is the ordered set a tab or folder of workspace sits in, leaving out skip. At the root
+// ("" folder) it is the tabs and the folders of one pinned tier, which share one order space; in a
+// folder it is that folder's tabs, whatever their pinned flag.
+func (t *Tree) siblings(workspace, folder string, pinned bool, skip string) []*item {
+	var out []*item
+	for i := range t.Tabs {
+		if tab := &t.Tabs[i]; tab.ID != skip && tab.WorkspaceID == workspace && tab.FolderID == folder && (folder != "" || tab.Pinned == pinned) {
+			out = append(out, &item{tab: tab})
 		}
 	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Order < out[j].Order })
+	if folder == "" {
+		for i := range t.Folders {
+			if f := &t.Folders[i]; f.ID != skip && f.WorkspaceID == workspace && f.Pinned == pinned {
+				out = append(out, &item{folder: f})
+			}
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].order() < out[j].order() })
 	return out
 }
 
-// siblingTabs is the tabs of one workspace, folder ("" is the root) and pinned flag in order.
-func (t *Tree) siblingTabs(workspace, folder string, pinned bool, skip string) []*Tab {
-	var out []*Tab
-	for i := range t.Tabs {
-		if tab := &t.Tabs[i]; tab.ID != skip && tab.WorkspaceID == workspace && tab.FolderID == folder && tab.Pinned == pinned {
-			out = append(out, tab)
+// placeAfter is the index in sibs at which an item goes to follow the sibling after names: the end
+// when after is nil, the start when it is "".
+func placeAfter(sibs []*item, after *string) (int, error) {
+	if after == nil {
+		return len(sibs), nil
+	}
+	if *after == "" {
+		return 0, nil
+	}
+	for i, s := range sibs {
+		if s.id() == *after {
+			return i + 1, nil
 		}
 	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Order < out[j].Order })
-	return out
+	return 0, invalid("after %s is not a sibling in the same workspace, folder and pinned tier", *after)
 }
 
 // insertAt numbers item and its siblings so item sits at index (clamped to the end).
@@ -347,8 +389,6 @@ func insertAt[T any](siblings []*T, item *T, index int, setOrder func(*T, int)) 
 }
 
 func setWorkspaceOrder(w *Workspace, n int) { w.Order = n }
-func setTabOrder(t *Tab, n int)             { t.Order = n }
-func setFolderOrder(f *Folder, n int)       { f.Order = n }
 
 // normalize renumbers every sibling set 0..n-1 in its current order.
 func normalize(t *Tree) {
@@ -358,9 +398,6 @@ func normalize(t *Tree) {
 		}
 	}
 	for _, w := range t.Workspaces {
-		for i, f := range t.siblingFolders(w.ID, "") {
-			f.Order = i
-		}
 		folders := []string{""}
 		for _, f := range t.Folders {
 			if f.WorkspaceID == w.ID {
@@ -369,8 +406,8 @@ func normalize(t *Tree) {
 		}
 		for _, folder := range folders {
 			for _, pinned := range []bool{true, false} {
-				for i, s := range t.siblingTabs(w.ID, folder, pinned, "") {
-					s.Order = i
+				for i, s := range t.siblings(w.ID, folder, pinned, "") {
+					setItemOrder(s, i)
 				}
 			}
 		}
@@ -396,6 +433,9 @@ func (s *Store) view(t Tree) Tree {
 		if a.WorkspaceID != b.WorkspaceID {
 			return wsPos[a.WorkspaceID] < wsPos[b.WorkspaceID]
 		}
+		if a.Pinned != b.Pinned {
+			return a.Pinned
+		}
 		return a.Order < b.Order
 	})
 	folderPos := map[string]int{}
@@ -410,7 +450,7 @@ func (s *Store) view(t Tree) Tree {
 		if a.FolderID != b.FolderID {
 			return folderPos[a.FolderID] < folderPos[b.FolderID]
 		}
-		if a.Pinned != b.Pinned {
+		if a.FolderID == "" && a.Pinned != b.Pinned {
 			return a.Pinned
 		}
 		return a.Order < b.Order
@@ -844,7 +884,7 @@ func localInAgentWorkspace(what string) error {
 
 // newTab builds a tab, last in its pinned partition of workspace.
 func (s *Store) newTab(t *Tree, workspace, rawURL string, pinned bool, now time.Time) Tab {
-	return Tab{ID: newID("t", t.hasID), WorkspaceID: workspace, Kind: KindWeb, Order: len(t.siblingTabs(workspace, "", pinned, "")),
+	return Tab{ID: newID("t", t.hasID), WorkspaceID: workspace, Kind: KindWeb, Order: len(t.siblings(workspace, "", pinned, "")),
 		Pinned: pinned, PinnedURL: pinnedURLOf(pinned, rawURL), Where: WhereBox, State: TabFrozen, URL: rawURL, CreatedBy: "user", CreatedAt: now, LastUsedAt: now}
 }
 
@@ -948,34 +988,16 @@ func (s *Store) Workspace(id string) (Workspace, bool) {
 	return *w, true
 }
 
-// place puts tab in its pinned partition: last when after is nil, first when it is "", else
-// after the named sibling.
+// placeTab puts tab in its partition (see Tree.siblings): last when after is nil, first when it is
+// "", else after the named sibling, a tab or, at the root, a folder.
 func placeTab(t *Tree, tab *Tab, after *string) error {
-	sibs := t.siblingTabs(tab.WorkspaceID, tab.FolderID, tab.Pinned, tab.ID)
-	index := len(sibs)
-	if after != nil {
-		index = 0
-		if *after != "" {
-			index = -1
-			for i, s := range sibs {
-				if s.ID == *after {
-					index = i + 1
-				}
-			}
-			if index < 0 {
-				return invalid("after %s is not a %s tab of the same workspace", *after, pinnedWord(tab.Pinned))
-			}
-		}
+	sibs := t.siblings(tab.WorkspaceID, tab.FolderID, tab.Pinned, tab.ID)
+	index, err := placeAfter(sibs, after)
+	if err != nil {
+		return err
 	}
-	insertAt(sibs, tab, index, setTabOrder)
+	insertAt(sibs, &item{tab: tab}, index, setItemOrder)
 	return nil
-}
-
-func pinnedWord(p bool) string {
-	if p {
-		return "pinned"
-	}
-	return "unpinned"
 }
 
 // CreateTab adds a tab, frozen until a browser exists to open it, to a workspace.
@@ -1232,6 +1254,7 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 			tab.Title = title
 		}
 		if pinned != tab.Pinned || req.After != nil || movedLocal || folder != tab.FolderID {
+			oldFolder := tab.FolderID
 			tab.FolderID = folder
 			after := req.After
 			if pinned != tab.Pinned {
@@ -1247,8 +1270,10 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 					}
 				}
 			}
-			if err := placeTab(t, tab, after); err != nil {
-				return err
+			if folder == "" || req.After != nil || movedLocal || folder != oldFolder {
+				if err := placeTab(t, tab, after); err != nil {
+					return err
+				}
 			}
 		}
 		out = TabPatched{Tab: *tab}
@@ -1342,8 +1367,8 @@ func (s *Store) AdoptTab(workspace string, seed TabSeed, after string) (Tab, err
 		t.Tabs = append(t.Tabs, tab)
 		added := &t.Tabs[len(t.Tabs)-1]
 		var anchor *string
-		for _, sib := range t.siblingTabs(workspace, "", false, tab.ID) {
-			if sib.ID == after {
+		for _, sib := range t.siblings(workspace, "", false, tab.ID) {
+			if sib.id() == after {
 				anchor = &after
 			}
 		}
@@ -1866,29 +1891,16 @@ func (s *Store) CreateFolder(workspace string, req FolderCreate) (Folder, bool, 
 		if err := s.refuseDeleting(workspace); err != nil {
 			return err
 		}
-		f := Folder{ID: req.ID, WorkspaceID: workspace, Name: name}
+		f := Folder{ID: req.ID, WorkspaceID: workspace, Name: name, Pinned: req.Pinned}
 		if f.ID == "" {
 			f.ID = newID("f", t.hasID)
 		}
-		sibs := t.siblingFolders(workspace, "")
-		index := len(sibs)
-		if req.After != nil {
-			index = 0
-			if *req.After != "" {
-				index = -1
-				for i, sib := range sibs {
-					if sib.ID == *req.After {
-						index = i + 1
-					}
-				}
-				if index < 0 {
-					return invalid("after %s is not a folder of the same workspace", *req.After)
-				}
-			}
+		index, err := placeAfter(t.siblings(workspace, "", f.Pinned, ""), req.After)
+		if err != nil {
+			return err
 		}
 		t.Folders = append(t.Folders, f)
-		sibs = t.siblingFolders(workspace, f.ID)
-		insertAt(sibs, t.folder(f.ID), index, setFolderOrder)
+		insertAt(t.siblings(workspace, "", f.Pinned, f.ID), &item{folder: t.folder(f.ID)}, index, setItemOrder)
 		id = f.ID
 		return nil
 	})
@@ -1901,8 +1913,11 @@ func (s *Store) CreateFolder(workspace string, req FolderCreate) (Folder, bool, 
 // UpdateFolder renames or reorders a folder. A request that changes nothing commits
 // nothing and does not bump rev.
 func (s *Store) UpdateFolder(id string, req FolderPatch) (Folder, error) {
-	if req.Name == nil && req.Order == nil {
+	if req.Name == nil && req.Order == nil && req.Pinned == nil && req.After == nil {
 		return Folder{}, invalid("nothing to change")
+	}
+	if req.Order != nil && req.After != nil {
+		return Folder{}, invalid("order and after are alternatives")
 	}
 	var name string
 	var err error
@@ -1922,15 +1937,30 @@ func (s *Store) UpdateFolder(id string, req FolderPatch) (Folder, error) {
 			return err
 		}
 		before := slices.Clone(t.Folders)
+		pinnedBefore := f.Pinned
 		if req.Name != nil {
 			f.Name = name
 		}
-		if req.Order != nil {
-			sibs := t.siblingFolders(f.WorkspaceID, id)
-			if *req.Order < 0 || *req.Order > len(sibs) {
-				return invalid("order must be between 0 and %d", len(sibs))
+		after := req.After
+		if req.Pinned != nil && *req.Pinned != f.Pinned {
+			f.Pinned = *req.Pinned
+			if after == nil && req.Order == nil && !f.Pinned {
+				empty := ""
+				after = &empty
 			}
-			insertAt(sibs, f, *req.Order, setFolderOrder)
+		}
+		if req.Order != nil || req.After != nil || f.Pinned != pinnedBefore {
+			sibs := t.siblings(f.WorkspaceID, "", f.Pinned, id)
+			index := len(sibs)
+			if req.Order != nil {
+				index = *req.Order
+				if index < 0 || index > len(sibs) {
+					return invalid("order must be between 0 and %d", len(sibs))
+				}
+			} else if index, err = placeAfter(sibs, after); err != nil {
+				return err
+			}
+			insertAt(sibs, &item{folder: f}, index, setItemOrder)
 		}
 		if slices.Equal(before, t.Folders) {
 			return errNoChange

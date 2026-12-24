@@ -141,8 +141,8 @@ func TestPatchEventsOfOneCommitAreNumberedInApplyOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	events := h.patches()
-	if len(events) != 1 || events[0].header().Type != EventFolderRemove || events[0].header().Part != 1 || events[0].header().Parts != 1 || events[0].header().Rev != h.Tree().Rev {
-		t.Fatalf("%+v", events)
+	if len(events) != 2 || events[0].header().Type != EventTabUpsert || events[1].header().Type != EventFolderRemove || events[1].header().Part != 2 || events[1].header().Parts != 2 || events[1].header().Rev != h.Tree().Rev {
+		t.Fatalf("a removed folder renumbers the root tab behind it: %+v", events)
 	}
 	h.sink.events = nil
 	if err := h.DeleteWorkspace(ws.ID); err != nil {
