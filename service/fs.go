@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -382,7 +383,7 @@ func (f *fsHost) handleWrite(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o775); err != nil {
 		writePathError(w, r, err)
 		return
 	}
@@ -474,7 +475,7 @@ type pathMtime struct {
 	isDir bool
 }
 
-// handleGlob is POST /fs/glob: doublestar matches under cwd (the dadi home when omitted),
+// handleGlob is POST /fs/glob: doublestar matches under cwd (the box tree when omitted),
 // newest first, up to limit. Each match is in paths and, with is_dir, in entries.
 func (f *fsHost) handleGlob(w http.ResponseWriter, r *http.Request) {
 	var req globRequest
@@ -560,7 +561,7 @@ type grepResponse struct {
 	Truncated bool        `json:"truncated"`
 }
 
-// handleGrep is POST /fs/grep: ripgrep matches under cwd (the dadi home when omitted),
+// handleGrep is POST /fs/grep: ripgrep matches under cwd (the box tree when omitted),
 // bounded by limit and max_bytes. ripgrep's output is streamed and ripgrep is stopped once a
 // bound is hit, so a broad pattern costs only the matches returned.
 func (f *fsHost) handleGrep(w http.ResponseWriter, r *http.Request) {
@@ -696,9 +697,9 @@ func fsCaller(w http.ResponseWriter, r *http.Request) (string, bool) {
 }
 
 // changed publishes an fs_changed event for path, which a mutation has just written, created,
-// moved or removed. Only paths in the dadi home are announced. A path that is gone has mtime 0.
+// moved or removed. Only paths in the box tree are announced. A path that is gone has mtime 0.
 func (f *fsHost) changed(path, by string) {
-	if f.bus == nil || !pathUnderPrefix(path, f.host.homeDir) {
+	if f.bus == nil || !pathUnderPrefix(path, f.host.boxDir) {
 		return
 	}
 	var mtime int64
@@ -758,7 +759,8 @@ func (f *fsHost) replaceFile(path, ifMatch string, edit func(old []byte) ([]byte
 // writeFileAtomic replaces path with body through a temporary file in the same folder: written,
 // synced and renamed over the target, so a crash or failure leaves the old content (or no file)
 // and never a half-written one. The mode and owner of the file it replaces (prior, nil for a new
-// file, which gets 0644) carry over; an owner that cannot be kept is logged.
+// file, which gets 0664) carry over. In the shared box tree the writer usually cannot give the file
+// back to another account; then only the group is kept, and a group that cannot be kept is logged.
 func writeFileAtomic(path string, body []byte, prior fs.FileInfo) error {
 	if real, err := filepath.EvalSymlinks(path); err == nil {
 		path = real
@@ -768,7 +770,7 @@ func writeFileAtomic(path string, body []byte, prior fs.FileInfo) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	mode := fs.FileMode(0o644)
+	mode := fs.FileMode(0o664)
 	if prior != nil {
 		mode = prior.Mode().Perm()
 	}
@@ -782,8 +784,10 @@ func writeFileAtomic(path string, body []byte, prior fs.FileInfo) error {
 	}
 	if prior != nil {
 		if st, ok := prior.Sys().(*syscall.Stat_t); ok {
-			if err := tmp.Chown(int(st.Uid), int(st.Gid)); err != nil {
-				slog.Warn("write keeps a different owner than the file it replaced", "code", CodeInternal, "path", path, "err", err)
+			if tmp.Chown(int(st.Uid), int(st.Gid)) != nil {
+				if err := tmp.Chown(-1, int(st.Gid)); err != nil {
+					slog.Warn("write keeps a different group than the file it replaced", "code", CodeInternal, "path", path, "err", err)
+				}
 			}
 		}
 	}
@@ -797,32 +801,53 @@ func writeFileAtomic(path string, body []byte, prior fs.FileInfo) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-// register mounts the /fs routes on mux, each run with dadi's filesystem identity.
+// register mounts the /fs routes on mux, each run as the account its caller names (asCaller).
 func (f *fsHost) register(mux *http.ServeMux) {
-	mux.HandleFunc("POST /fs/read", f.asDadi(f.handleRead))
-	mux.HandleFunc("POST /fs/read_bytes", f.asDadi(f.handleReadBytes))
-	mux.HandleFunc("POST /fs/write", f.asDadi(f.handleWrite))
-	mux.HandleFunc("POST /fs/edit", f.asDadi(f.handleEdit))
-	mux.HandleFunc("POST /fs/glob", f.asDadi(f.handleGlob))
-	mux.HandleFunc("POST /fs/grep", f.asDadi(f.handleGrep))
-	mux.HandleFunc("GET /fs/list", f.asDadi(f.handleList))
-	mux.HandleFunc("GET /fs/stat", f.asDadi(f.handleStat))
-	mux.HandleFunc("GET /fs/raw", f.asDadi(f.handleRaw))
-	mux.HandleFunc("POST /fs/upload", f.asDadi(f.handleUpload))
-	mux.HandleFunc("POST /fs/mkdir", f.asDadi(f.handleMkdir))
-	mux.HandleFunc("POST /fs/move", f.asDadi(f.handleMove))
-	mux.HandleFunc("POST /fs/trash", f.asDadi(f.handleTrash))
+	mux.HandleFunc("POST /fs/read", f.asCaller(f.handleRead))
+	mux.HandleFunc("POST /fs/read_bytes", f.asCaller(f.handleReadBytes))
+	mux.HandleFunc("POST /fs/write", f.asCaller(f.handleWrite))
+	mux.HandleFunc("POST /fs/edit", f.asCaller(f.handleEdit))
+	mux.HandleFunc("POST /fs/glob", f.asCaller(f.handleGlob))
+	mux.HandleFunc("POST /fs/grep", f.asCaller(f.handleGrep))
+	mux.HandleFunc("GET /fs/list", f.asCaller(f.handleList))
+	mux.HandleFunc("GET /fs/stat", f.asCaller(f.handleStat))
+	mux.HandleFunc("GET /fs/raw", f.asCaller(f.handleRaw))
+	mux.HandleFunc("POST /fs/upload", f.asCaller(f.handleUpload))
+	mux.HandleFunc("POST /fs/mkdir", f.asCaller(f.handleMkdir))
+	mux.HandleFunc("POST /fs/move", f.asCaller(f.handleMove))
+	mux.HandleFunc("POST /fs/trash", f.asCaller(f.handleTrash))
 }
 
-// asDadi serves h with dadi's filesystem identity on the appliance, so agents read and
-// write with dadi's permissions and everything they create belongs to dadi, as it does
-// from their terminals.
-func (f *fsHost) asDadi(h http.HandlerFunc) http.HandlerFunc {
+// accountKey carries the account asCaller chose in a request's context.
+type accountKey struct{}
+
+// callerAccount is the account asCaller put in ctx, else the agent account.
+func (h *hostRuntime) callerAccount(ctx context.Context) account {
+	if a, ok := ctx.Value(accountKey{}).(account); ok {
+		return a
+	}
+	return h.agent
+}
+
+// asCaller serves h with the filesystem identity of the account the request's X-Dadi-By names
+// (hostRuntime.accountFor): the owner for "user" on the box tree, dadi otherwise, so a write
+// belongs to whoever made it, as from their own terminal. A missing owner is 503 owner_missing.
+func (f *fsHost) asCaller(h http.HandlerFunc) http.HandlerFunc {
 	if !f.host.switchUser {
 		return h
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		if err := asFSUser(f.host.dadiUID, f.host.dadiGID, func() { h(w, r) }); err != nil {
+		a, err := f.host.accountFor(r.Header.Get(headerBy))
+		if errors.Is(err, errOwnerMissing) {
+			writeError(w, r, http.StatusServiceUnavailable, CodeOwnerMissing, err.Error())
+			return
+		}
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, CodeInternal, err.Error())
+			return
+		}
+		r = r.WithContext(context.WithValue(r.Context(), accountKey{}, a))
+		if err := f.host.asAccount(a, func() error { h(w, r); return nil }); err != nil {
 			writeError(w, r, http.StatusInternalServerError, CodeInternal, err.Error())
 		}
 	}

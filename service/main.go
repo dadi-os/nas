@@ -71,7 +71,7 @@ func main() {
 		slog.Error(err.Error(), "code", CodeConfigMissing)
 		os.Exit(1)
 	}
-	home, err := requireEnv("DADI_HOME")
+	box, err := requireEnv("DADI_BOX")
 	if err != nil {
 		slog.Error(err.Error(), "code", CodeConfigMissing)
 		os.Exit(1)
@@ -86,7 +86,7 @@ func main() {
 		slog.Error(err.Error(), "code", CodeConfigMissing)
 		os.Exit(1)
 	}
-	host, err := newHostRuntime(state, home)
+	host, err := newHostRuntime(state, box)
 	if err != nil {
 		slog.Error(err.Error(), "code", CodeConfigMissing)
 		os.Exit(1)
@@ -150,13 +150,13 @@ func main() {
 		kits = append(kits, webUp.kit(host, chaaviURL, siteProfiles))
 		terminalTabs = webUp.manager
 	}
-	terminalKit, err := terminal.New(selfURL(listen), chaaviURL, host.homeDir, terminalTabs)
+	terminalKit, err := terminal.New(selfURL(listen), chaaviURL, host.boxDir, terminalTabs)
 	if err != nil {
 		slog.Error(err.Error(), "code", CodeInternal)
 		os.Exit(1)
 	}
 	kits = append(kits, terminalKit)
-	helperRunner, err := helpers.NewRunner(filepath.Join(state.dir, "helpers"), dwarURL, helpers.Workspace{Home: host.homeDir, AsDadi: host.asDadi}, kits, changes.publishReport)
+	helperRunner, err := helpers.NewRunner(filepath.Join(state.dir, "helpers"), dwarURL, helpers.Workspace{Home: host.boxDir, AsDadi: host.asDadi}, kits, changes.publishReport)
 	if err != nil {
 		slog.Error(err.Error(), "code", CodeInternal)
 		os.Exit(1)
@@ -193,7 +193,7 @@ func main() {
 	newGitHost(files).register(mux)
 	helperRunner.Register(mux, writeError, writeJSON)
 
-	slog.Info("nas listening", "addr", listen, "state_dir", state.dir, "home", host.homeDir, "runtime", state.runtime)
+	slog.Info("nas listening", "addr", listen, "state_dir", state.dir, "box", host.boxDir, "box_shared", host.shared, "runtime", state.runtime)
 	if err := http.ListenAndServe(listen, withRequestLog(withChangePublish(changes, mux))); err != nil {
 		slog.Error("listen failed", "code", CodeInternal, "err", err)
 		os.Exit(1)

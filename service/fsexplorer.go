@@ -20,7 +20,7 @@ import (
 // uploadMaxBytes is the largest file POST /fs/upload accepts.
 const uploadMaxBytes = 200 << 20
 
-// trashDir is the dadi-home folder POST /fs/trash moves into, one subfolder per day.
+// trashDir is the box-tree folder POST /fs/trash moves into, one subfolder per day.
 const trashDir = ".trash"
 
 type fsEntry struct {
@@ -58,20 +58,20 @@ type fsMoveRequest struct {
 	To   string `json:"to"`
 }
 
-// resolveHomePath is resolveHostPath that also refuses any result outside the dadi home.
+// resolveHomePath is resolveHostPath that also refuses any result outside the box tree.
 func (h *hostRuntime) resolveHomePath(path string, mustExist, forWrite bool) (string, error) {
 	resolved, err := h.resolveHostPath(strings.TrimSpace(path), mustExist, forWrite)
 	if err != nil {
 		return "", err
 	}
-	if !pathUnderPrefix(resolved, h.homeDir) {
+	if !pathUnderPrefix(resolved, h.boxDir) {
 		return "", errForbidden
 	}
 	return resolved, nil
 }
 
 // resolveUploadFile resolves a box path a viewer chose for a page's file chooser: an existing
-// regular file inside the dadi home.
+// regular file inside the box tree.
 func (h *hostRuntime) resolveUploadFile(path string) (string, error) {
 	resolved, err := h.resolveHomePath(path, true, false)
 	if err != nil {
@@ -87,14 +87,14 @@ func (h *hostRuntime) resolveUploadFile(path string) (string, error) {
 	return resolved, nil
 }
 
-// resolveHomeEntry resolves the directory holding path inside the dadi home but not path
+// resolveHomeEntry resolves the directory holding path inside the box tree but not path
 // itself, so a symlink is addressed as the link and not its target. The parent must exist.
 func (h *hostRuntime) resolveHomeEntry(path string, forWrite bool) (string, error) {
 	if !filepathIsAbs(strings.TrimSpace(path)) {
 		return "", fmt.Errorf("%w: path must be absolute", errInvalidPath)
 	}
 	clean := filepath.Clean(strings.TrimSpace(path))
-	if clean == h.homeDir {
+	if clean == h.boxDir {
 		return clean, nil
 	}
 	parent, err := h.resolveHomePath(filepath.Dir(clean), true, forWrite)
@@ -135,7 +135,7 @@ func suffixedName(name string, n int) string {
 	return fmt.Sprintf("%s (%d)%s", strings.TrimSuffix(name, ext), n, ext)
 }
 
-// handleList is GET /fs/list?path=&hidden=: the entries of a folder in the dadi home,
+// handleList is GET /fs/list?path=&hidden=: the entries of a folder in the box tree,
 // folders first and then by name, without dotfiles unless hidden=1. A missing path is
 // not_found and a path that is not a folder is invalid_request.
 func (f *fsHost) handleList(w http.ResponseWriter, r *http.Request) {
@@ -184,7 +184,7 @@ func (f *fsHost) handleList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, fsListResponse{Path: dir, Entries: entries})
 }
 
-// handleStat is GET /fs/stat?path=: one entry in the dadi home, or not_found. A symlink is
+// handleStat is GET /fs/stat?path=: one entry in the box tree, or not_found. A symlink is
 // reported as itself.
 func (f *fsHost) handleStat(w http.ResponseWriter, r *http.Request) {
 	path, err := f.host.resolveHomeEntry(r.URL.Query().Get("path"), false)
@@ -200,7 +200,7 @@ func (f *fsHost) handleStat(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, newFSEntry(path, info))
 }
 
-// handleRaw is GET /fs/raw?path=: a file in the dadi home streamed inline with its
+// handleRaw is GET /fs/raw?path=: a file in the box tree streamed inline with its
 // Content-Type (by extension, else sniffed), Content-Length and Range support, whatever its size.
 // Its ETag is the quoted etag /fs/stat and /fs/read return, and If-None-Match gets 304.
 func (f *fsHost) handleRaw(w http.ResponseWriter, r *http.Request) {
@@ -287,7 +287,7 @@ func (f *fsHost) handleUpload(w http.ResponseWriter, r *http.Request) {
 			writePathError(w, r, fmt.Errorf("%w: target is not a directory", errInvalidPath))
 			return
 		}
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o775); err != nil {
 			writePathError(w, r, err)
 			return
 		}
@@ -301,7 +301,7 @@ func (f *fsHost) handleUpload(w http.ResponseWriter, r *http.Request) {
 				candidate = suffixedName(name, n)
 			}
 			final = filepath.Join(dir, candidate)
-			out, err = os.OpenFile(final, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+			out, err = os.OpenFile(final, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o664)
 			if err == nil {
 				break
 			}
@@ -330,7 +330,7 @@ func (f *fsHost) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleMkdir is POST /fs/mkdir: creates a folder and any missing parents in the dadi home.
+// handleMkdir is POST /fs/mkdir: creates a folder and any missing parents in the box tree.
 // An existing folder is fine; a path that exists as a file is a conflict.
 func (f *fsHost) handleMkdir(w http.ResponseWriter, r *http.Request) {
 	by, ok := fsCaller(w, r)
@@ -351,7 +351,7 @@ func (f *fsHost) handleMkdir(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusConflict, CodeConflict, "a file exists at that path")
 		return
 	}
-	if err := os.MkdirAll(path, 0o755); err != nil {
+	if err := os.MkdirAll(path, 0o775); err != nil {
 		writePathError(w, r, err)
 		return
 	}
@@ -359,7 +359,7 @@ func (f *fsHost) handleMkdir(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, fsPathResponse{Path: path})
 }
 
-// handleMove is POST /fs/move: renames or moves from to to, both in the dadi home. It never
+// handleMove is POST /fs/move: renames or moves from to to, both in the box tree. It never
 // overwrites (conflict when to exists), never moves the home, and never moves a folder into
 // itself. The parent of to must exist.
 func (f *fsHost) handleMove(w http.ResponseWriter, r *http.Request) {
@@ -382,7 +382,7 @@ func (f *fsHost) handleMove(w http.ResponseWriter, r *http.Request) {
 		writePathError(w, r, err)
 		return
 	}
-	if from == f.host.homeDir || to == f.host.homeDir {
+	if from == f.host.boxDir || to == f.host.boxDir {
 		writePathError(w, r, errForbidden)
 		return
 	}
@@ -411,7 +411,7 @@ func (f *fsHost) handleMove(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, fsPathResponse{Path: to})
 }
 
-// handleTrash is POST /fs/trash: moves a file or folder in the dadi home to
+// handleTrash is POST /fs/trash: moves a file or folder in the box tree to
 // ~/.trash/<yyyy-mm-dd>/<name>, adding " (2)" style suffixes on a clash. Nothing is deleted.
 func (f *fsHost) handleTrash(w http.ResponseWriter, r *http.Request) {
 	by, ok := fsCaller(w, r)
@@ -428,7 +428,7 @@ func (f *fsHost) handleTrash(w http.ResponseWriter, r *http.Request) {
 		writePathError(w, r, err)
 		return
 	}
-	if path == f.host.homeDir {
+	if path == f.host.boxDir {
 		writePathError(w, r, errForbidden)
 		return
 	}
@@ -436,13 +436,13 @@ func (f *fsHost) handleTrash(w http.ResponseWriter, r *http.Request) {
 		writePathError(w, r, err)
 		return
 	}
-	trashRoot := filepath.Join(f.host.homeDir, trashDir)
+	trashRoot := filepath.Join(f.host.boxDir, trashDir)
 	if pathUnderPrefix(path, trashRoot) {
 		writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, "already in the trash")
 		return
 	}
 	day := filepath.Join(trashRoot, time.Now().Format("2006-01-02"))
-	if err := os.MkdirAll(day, 0o755); err != nil {
+	if err := os.MkdirAll(day, 0o775); err != nil {
 		writePathError(w, r, err)
 		return
 	}

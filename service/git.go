@@ -34,7 +34,7 @@ var (
 	hunkHeader    = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
 )
 
-// gitHost serves the read-only /git routes over the real git CLI, run as dadi like /fs and terminals.
+// gitHost serves the read-only /git routes over the real git CLI, run as the caller's account like /fs.
 type gitHost struct {
 	fs      *fsHost
 	mu      sync.Mutex
@@ -49,7 +49,9 @@ type gitRepo struct {
 }
 
 type gitFlight struct {
-	gen  uint64
+	gen uint64
+	// who is the account the run is made as; only a request as the same account joins it.
+	who  string
 	done chan struct{}
 	res  *gitStatus
 	err  error
@@ -120,15 +122,15 @@ func newGitHost(f *fsHost) *gitHost {
 	return g
 }
 
-// register mounts the /git routes on mux, each run with dadi's filesystem identity.
+// register mounts the /git routes on mux, each run as the account its caller names (asCaller).
 func (g *gitHost) register(mux *http.ServeMux) {
-	mux.HandleFunc("GET /git/status", g.fs.asDadi(g.handleStatus))
-	mux.HandleFunc("GET /git/hunks", g.fs.asDadi(g.handleHunks))
-	mux.HandleFunc("GET /git/diff", g.fs.asDadi(g.handleDiff))
-	mux.HandleFunc("GET /git/show", g.fs.asDadi(g.handleShow))
+	mux.HandleFunc("GET /git/status", g.fs.asCaller(g.handleStatus))
+	mux.HandleFunc("GET /git/hunks", g.fs.asCaller(g.handleHunks))
+	mux.HandleFunc("GET /git/diff", g.fs.asCaller(g.handleDiff))
+	mux.HandleFunc("GET /git/show", g.fs.asCaller(g.handleShow))
 }
 
-// locate resolves raw (an absolute path or file:/// URL) inside the dadi home and walks up to the
+// locate resolves raw (an absolute path or file:/// URL) inside the box tree and walks up to the
 // directory holding .git. root is "" when the path is in no repository, which costs no process.
 func (g *gitHost) locate(raw string) (abs, root string, err error) {
 	raw = strings.TrimSpace(raw)
@@ -147,11 +149,11 @@ func (g *gitHost) locate(raw string) (abs, root string, err error) {
 	if info, serr := os.Stat(abs); serr != nil || !info.IsDir() {
 		dir = filepath.Dir(abs)
 	}
-	for pathUnderPrefix(dir, g.fs.host.homeDir) {
+	for pathUnderPrefix(dir, g.fs.host.boxDir) {
 		if _, serr := os.Lstat(filepath.Join(dir, ".git")); serr == nil {
 			return abs, dir, nil
 		}
-		if dir == g.fs.host.homeDir {
+		if dir == g.fs.host.boxDir {
 			break
 		}
 		dir = filepath.Dir(dir)
@@ -201,10 +203,10 @@ func (l *limitBuffer) Write(p []byte) (int, error) {
 
 var gitURLSecret = regexp.MustCompile(`://[^/@\s]+@`)
 
-// runGit runs a read-only git command in root as dadi and returns stdout; output past max is
-// errGitTooBig. Hooks, fsmonitor and optional locks are off, paths are literal, and the process
-// group is killed on timeout. safe.directory names root alone, per invocation, so a repository dadi
-// does not own can be read without editing any git config.
+// runGit runs a read-only git command in root as the account in ctx (callerAccount) and returns
+// stdout; output past max is errGitTooBig. Hooks, fsmonitor and optional locks are off, paths are
+// literal, and the process group is killed on timeout. safe.directory names root, per invocation,
+// so a repository another account owns can be read without editing any git config.
 func (g *gitHost) runGit(ctx context.Context, root string, max int, args ...string) ([]byte, error) {
 	full := append([]string{
 		"--no-optional-locks", "--literal-pathspecs",
@@ -230,7 +232,7 @@ func (g *gitHost) runGit(ctx context.Context, root string, max int, args ...stri
 func (g *gitHost) runGitOnce(ctx context.Context, root string, max int, args []string) ([]byte, error) {
 	cmd := g.fs.host.command("git", args...)
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "HOME="+g.fs.host.homeDir, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=0", "LC_ALL=C")
+	cmd.Env = append(os.Environ(), "HOME="+g.fs.host.boxDir, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=0", "LC_ALL=C")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	kill := func() {
 		if cmd.Process != nil {
@@ -304,16 +306,18 @@ func (g *gitHost) invalidate(root string) {
 	}
 }
 
-// status returns root's status, sharing one git run among requests made while no change was seen.
+// status returns root's status, sharing one git run among requests made as one account while no
+// change was seen.
 func (g *gitHost) status(ctx context.Context, root string) (*gitStatus, error) {
 	rp := g.repo(root)
+	a := g.fs.host.callerAccount(ctx)
 	g.mu.Lock()
 	f := rp.flight
-	if f == nil || f.gen != rp.gen {
-		f = &gitFlight{gen: rp.gen, done: make(chan struct{})}
+	if f == nil || f.gen != rp.gen || f.who != a.name {
+		f = &gitFlight{gen: rp.gen, who: a.name, done: make(chan struct{})}
 		rp.flight = f
 		go func() {
-			rctx, cancel := context.WithTimeout(context.Background(), gitReadTimeout)
+			rctx, cancel := context.WithTimeout(context.WithValue(context.Background(), accountKey{}, a), gitReadTimeout)
 			defer cancel()
 			f.res, f.err = g.readStatus(rctx, root)
 			close(f.done)

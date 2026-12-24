@@ -52,7 +52,7 @@ func (b *changeBus) publishReport(report helpers.Report) {
 	b.publish()
 }
 
-// FSChangedEvent is the event for one changed path in the dadi home: a file written, edited,
+// FSChangedEvent is the event for one changed path in the box tree: a file written, edited,
 // uploaded, moved (once for each end), trashed or a folder made. Mtime is the path's modification
 // time in nanoseconds, 0 when the path is gone; By is user, helper:<task_id> or unknown. Events
 // are not replayed and may be dropped for a slow subscriber: a client refetches what it has open

@@ -56,10 +56,15 @@ type stateConfig struct {
 	dir        string
 	runtime    string // "podman" | "compose"
 	composeDir string // required when runtime=compose
+	// owner is DADI_OWNER, the admin account user-attributed work runs as; required when runtime=podman.
+	owner string
+	// legacyHome is DADI_HOME. BRIDGE: the tree served while the box tree does not exist yet; removal
+	// step in README Host user.
+	legacyHome string
 }
 
-// loadStateConfig reads DADI_STATE_DIR, DADI_RUNTIME (podman or compose) and, under compose,
-// DADI_COMPOSE_DIR. Each is required.
+// loadStateConfig reads DADI_STATE_DIR, DADI_RUNTIME (podman or compose), DADI_OWNER under
+// podman and DADI_COMPOSE_DIR under compose, each required, and the optional DADI_HOME (BRIDGE).
 func loadStateConfig() (stateConfig, error) {
 	dir := os.Getenv("DADI_STATE_DIR")
 	if dir == "" {
@@ -69,9 +74,13 @@ func loadStateConfig() (stateConfig, error) {
 	if runtime == "" {
 		return stateConfig{}, fmt.Errorf("DADI_RUNTIME is required (podman or compose)")
 	}
-	cfg := stateConfig{dir: dir, runtime: runtime}
+	cfg := stateConfig{dir: dir, runtime: runtime, legacyHome: os.Getenv("DADI_HOME")}
 	switch runtime {
 	case "podman":
+		cfg.owner = os.Getenv("DADI_OWNER")
+		if cfg.owner == "" {
+			return stateConfig{}, fmt.Errorf("DADI_OWNER is required when DADI_RUNTIME=podman")
+		}
 	case "compose":
 		cfg.composeDir = os.Getenv("DADI_COMPOSE_DIR")
 		if cfg.composeDir == "" {

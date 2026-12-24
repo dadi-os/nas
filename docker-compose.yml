@@ -341,7 +341,7 @@ services:
       WEB_RTC_INTERFACES: eth0
       TERMINAL_KILL_GRACE_SECONDS: "10"
       DADI_STATE_DIR: /var/lib/dadi
-      DADI_HOME: /home/dadi
+      DADI_BOX: /home/box
       DADI_RUNTIME: compose
       DADI_COMPOSE_DIR: /nas
       CHROMIUM_BIN: chromium
@@ -355,7 +355,7 @@ services:
       - ../chaavi/.env:/var/lib/dadi/modules/chaavi/.env
       - headscale_control_url:/var/lib/dadi/headscale
       - browsers_data:/var/lib/dadi/browsers
-      - dadi_home:/home/dadi
+      - dadi_home:/home/box
       - chaavi_tls:/var/lib/dadi/caddy/tls
       - .:/nas:ro
       - /var/run/docker.sock:/var/run/docker.sock

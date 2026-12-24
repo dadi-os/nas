@@ -37,7 +37,7 @@ func TestAsFSUserChecksAndOwnsAsTheUser(t *testing.T) {
 	}
 
 	var made, denied error
-	err = asFSUser(nobody, nobody, func() {
+	err = asFSUser(nobody, nobody, nil, func() {
 		made = os.MkdirAll(filepath.Join(open, "a", "b"), 0o755)
 		denied = os.WriteFile(filepath.Join(closed, "x"), []byte("x"), 0o644)
 	})
@@ -60,6 +60,59 @@ func TestAsFSUserChecksAndOwnsAsTheUser(t *testing.T) {
 		t.Fatalf("write into root-only dir: got %v, want permission denied", denied)
 	}
 	if err := os.WriteFile(filepath.Join(closed, "root"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("caller lost root after asFSUser: %v", err)
+	}
+}
+
+func TestAsFSUserWritesThroughItsSupplementaryGroup(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("switching filesystem ids needs root")
+	}
+	const nobody, shared = 65534, 4242
+	dir, err := os.MkdirTemp("", "fsgroup-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tree := filepath.Join(dir, "box")
+	if err := os.Mkdir(tree, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(tree, 0, shared); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(tree, 0o2770); err != nil {
+		t.Fatal(err)
+	}
+
+	var member, outsider error
+	if err := asFSUser(nobody, nobody, []int{shared}, func() {
+		member = os.WriteFile(filepath.Join(tree, "in"), []byte("x"), 0o664)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := asFSUser(nobody, nobody, nil, func() {
+		outsider = os.WriteFile(filepath.Join(tree, "out"), []byte("x"), 0o664)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if member != nil {
+		t.Fatalf("member of the tree's group could not write: %v", member)
+	}
+	if !errors.Is(outsider, fs.ErrPermission) {
+		t.Fatalf("account outside the group: got %v, want permission denied", outsider)
+	}
+	fi, err := os.Stat(filepath.Join(tree, "in"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := fi.Sys().(*syscall.Stat_t); st.Uid != nobody || st.Gid != shared {
+		t.Fatalf("file owned %d:%d, want %d:%d (setgid folder)", st.Uid, st.Gid, nobody, shared)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "root-after"), []byte("x"), 0o600); err != nil {
 		t.Fatalf("caller lost root after asFSUser: %v", err)
 	}
 }

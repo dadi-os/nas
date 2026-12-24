@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"github.com/dadi-os/nas/service/helpers"
 	"io/fs"
+	"log/slog"
 	"os"
 	"os/exec"
 	"os/user"
@@ -11,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -19,9 +22,30 @@ const (
 	tmuxSocketName = "tmux.sock"
 )
 
+// errOwnerMissing is user-attributed work on a box whose DADI_OWNER account does not exist yet.
+var errOwnerMissing = errors.New("owner account missing")
+
+// account is a box login Nas acts as: its ids, its supplementary groups and its own home (its
+// dotfiles, not the box tree). The zero account, off the appliance, is the process's own user.
+type account struct {
+	name   string
+	uid    int
+	gid    int
+	groups []int
+	home   string
+}
+
 type hostRuntime struct {
 	stateDir string
-	homeDir  string
+	// boxDir is the tree Nas serves: $DADI_BOX, or under the BRIDGE in newHostRuntime the legacy dadi home.
+	boxDir string
+	// shared is true when boxDir is the box tree, so user-attributed work runs as the owner. Under the
+	// BRIDGE layout everything runs as the agent account, as before the box tree.
+	shared bool
+	// owner is the account name user-attributed work runs as on the appliance (DADI_OWNER).
+	owner string
+	// agent is the dadi account: helpers, agents, Chromium and unattributed work run as it.
+	agent account
 	// browsersDir holds the old per-agent Chromium folders; BRIDGE: dropped with browser.MigrateLegacyProfiles.
 	browsersDir string
 	runDir      string
@@ -33,27 +57,36 @@ type hostRuntime struct {
 	idleShell   string
 }
 
-// newHostRuntime builds the host agent surface over the state dir and homeDir, the
-// dadi user's home ($DADI_HOME), which must already exist.
-func newHostRuntime(state stateConfig, homeDir string) (*hostRuntime, error) {
+// newHostRuntime builds the host agent surface over the state dir and boxDir, the box tree
+// ($DADI_BOX), which must exist. BRIDGE: when boxDir does not exist and state names a legacy
+// home (DADI_HOME), that home is served instead with everything run as dadi, logged
+// box_tree_missing; removal step in README Host user.
+func newHostRuntime(state stateConfig, boxDir string) (*hostRuntime, error) {
 	stateDir := state.dir
 	if resolved, err := filepath.EvalSymlinks(stateDir); err == nil {
 		stateDir = resolved
 	}
-	homeDir, err := filepath.EvalSymlinks(homeDir)
-	if err != nil {
-		return nil, fmt.Errorf("DADI_HOME: %w", err)
+	shared := true
+	if _, err := os.Stat(boxDir); errors.Is(err, fs.ErrNotExist) && state.legacyHome != "" {
+		slog.Warn("box tree missing; serving the legacy dadi home as dadi until the live move", "code", LogBoxTreeMissing, "box", boxDir, "legacy", state.legacyHome)
+		boxDir, shared = state.legacyHome, false
 	}
-	fi, err := os.Stat(homeDir)
+	boxDir, err := filepath.EvalSymlinks(boxDir)
 	if err != nil {
-		return nil, fmt.Errorf("DADI_HOME: %w", err)
+		return nil, fmt.Errorf("DADI_BOX: %w", err)
+	}
+	fi, err := os.Stat(boxDir)
+	if err != nil {
+		return nil, fmt.Errorf("DADI_BOX: %w", err)
 	}
 	if !fi.IsDir() {
-		return nil, fmt.Errorf("DADI_HOME %s is not a directory", homeDir)
+		return nil, fmt.Errorf("DADI_BOX %s is not a directory", boxDir)
 	}
 	h := &hostRuntime{
 		stateDir:    stateDir,
-		homeDir:     homeDir,
+		boxDir:      boxDir,
+		shared:      shared,
+		owner:       state.owner,
 		browsersDir: filepath.Join(stateDir, "browsers"),
 		runtime:     state.runtime,
 		switchUser:  state.runtime == "podman",
@@ -67,25 +100,60 @@ func newHostRuntime(state stateConfig, homeDir string) (*hostRuntime, error) {
 		}
 	}
 	if h.switchUser {
-		u, err := user.Lookup(dadiUsername)
-		if err != nil {
-			return nil, fmt.Errorf("lookup %s: %w", dadiUsername, err)
+		if h.agent, err = lookupAccount(dadiUsername); err != nil {
+			return nil, err
 		}
-		uid, err := strconv.Atoi(u.Uid)
-		if err != nil {
-			return nil, fmt.Errorf("parse uid: %w", err)
-		}
-		gid, err := strconv.Atoi(u.Gid)
-		if err != nil {
-			return nil, fmt.Errorf("parse gid: %w", err)
-		}
-		h.dadiUID = uid
-		h.dadiGID = gid
+		h.dadiUID, h.dadiGID = h.agent.uid, h.agent.gid
 	}
 	if err := h.ensureDirs(); err != nil {
 		return nil, err
 	}
 	return h, nil
+}
+
+// lookupAccount reads name's ids, groups and home from the account database.
+func lookupAccount(name string) (account, error) {
+	u, err := user.Lookup(name)
+	if err != nil {
+		return account{}, fmt.Errorf("lookup %s: %w", name, err)
+	}
+	a := account{name: name, home: u.HomeDir}
+	if a.uid, err = strconv.Atoi(u.Uid); err != nil {
+		return account{}, fmt.Errorf("parse uid of %s: %w", name, err)
+	}
+	if a.gid, err = strconv.Atoi(u.Gid); err != nil {
+		return account{}, fmt.Errorf("parse gid of %s: %w", name, err)
+	}
+	ids, err := u.GroupIds()
+	if err != nil {
+		return account{}, fmt.Errorf("groups of %s: %w", name, err)
+	}
+	for _, id := range ids {
+		gid, err := strconv.Atoi(id)
+		if err != nil {
+			return account{}, fmt.Errorf("parse group %s of %s: %w", id, name, err)
+		}
+		a.groups = append(a.groups, gid)
+	}
+	return a, nil
+}
+
+// accountFor is the account work attributed to by (the X-Dadi-By value) runs as: the owner for
+// "user" on the shared box tree, the agent account for helpers, anything unattributed and the
+// BRIDGE layout. Off the appliance it is the zero account. A missing owner is errOwnerMissing.
+func (h *hostRuntime) accountFor(by string) (account, error) {
+	if !h.switchUser {
+		return account{}, nil
+	}
+	if by != "user" || !h.shared {
+		return h.agent, nil
+	}
+	a, err := lookupAccount(h.owner)
+	var unknown user.UnknownUserError
+	if errors.As(err, &unknown) {
+		return account{}, fmt.Errorf("%w: %s", errOwnerMissing, h.owner)
+	}
+	return a, err
 }
 
 // ensureDirs creates the run dir (tmux socket) and browsers dir and gives both to dadi on
@@ -113,21 +181,28 @@ func (h *hostRuntime) ensureDirs() error {
 			return fmt.Errorf("chown run dir: %w", err)
 		}
 	}
-	return h.ensureHomeDirs()
+	return h.ensureBoxDirs()
 }
 
-// ensureHomeDirs makes, as dadi, the folders in the dadi home that Nas and its helpers write
+// ensureBoxDirs makes, as dadi, the folders in the box tree that Nas and its helpers write
 // to: downloads and the helpers' output. What earlier builds made there as root goes to dadi,
-// since the terminal helper's shell runs as dadi and could not use it.
-func (h *hostRuntime) ensureHomeDirs() error {
+// since the terminal helper's shell runs as dadi and could not use it; other owners are kept.
+func (h *hostRuntime) ensureBoxDirs() error {
 	for _, name := range []string{helpers.DownloadsDir, helpers.WorkDir} {
-		dir := filepath.Join(h.homeDir, name)
-		if err := h.asDadi(func() error { return os.MkdirAll(dir, 0o755) }); err != nil {
+		dir := filepath.Join(h.boxDir, name)
+		if err := h.asDadi(func() error { return os.MkdirAll(dir, 0o775) }); err != nil {
 			return fmt.Errorf("mkdir %s: %w", dir, err)
 		}
-		err := filepath.WalkDir(dir, func(p string, _ fs.DirEntry, err error) error {
+		err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
+			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Uid != 0 {
+				return nil
 			}
 			return h.chownDadi(p)
 		})
@@ -138,30 +213,41 @@ func (h *hostRuntime) ensureHomeDirs() error {
 	return nil
 }
 
-// chownDadi gives path to dadi on the appliance and does nothing elsewhere.
+// chownDadi gives path to dadi on the appliance and does nothing elsewhere. In the shared box
+// tree the group stays as it is (box, from the tree's setgid folders).
 func (h *hostRuntime) chownDadi(path string) error {
 	if !h.switchUser {
 		return nil
 	}
-	return os.Chown(path, h.dadiUID, h.dadiGID)
+	gid := h.dadiGID
+	if h.shared && pathUnderPrefix(path, h.boxDir) {
+		gid = -1
+	}
+	return os.Lchown(path, h.dadiUID, gid)
 }
 
 // asDadi runs fn with dadi's filesystem identity on the appliance, so what it creates is
 // dadi's, and runs it as the process user elsewhere.
 func (h *hostRuntime) asDadi(fn func() error) error {
+	return h.asAccount(h.agent, fn)
+}
+
+// asAccount runs fn with a's filesystem uid, gid and supplementary groups on the appliance,
+// so the kernel checks and owns what fn touches as a, and runs it as the process user elsewhere.
+func (h *hostRuntime) asAccount(a account, fn func() error) error {
 	if !h.switchUser {
 		return fn()
 	}
 	var fnErr error
-	if err := asFSUser(h.dadiUID, h.dadiGID, func() { fnErr = fn() }); err != nil {
+	if err := asFSUser(a.uid, a.gid, a.groups, func() { fnErr = fn() }); err != nil {
 		return err
 	}
 	return fnErr
 }
 
-// defaultCwd is used when terminal / glob / grep omit cwd (the dadi home).
+// defaultCwd is used when terminal / glob / grep omit cwd (the box tree).
 func (h *hostRuntime) defaultCwd() string {
-	return h.homeDir
+	return h.boxDir
 }
 
 // writeProtectedPrefixes are OS trees and the whole dadiOS state dir, which agents
@@ -212,8 +298,14 @@ func (h *hostRuntime) isWriteProtected(path string) bool {
 
 // command returns an *exec.Cmd that runs as dadi on the appliance.
 func (h *hostRuntime) command(name string, args ...string) *exec.Cmd {
+	return h.commandAs(h.agent, name, args...)
+}
+
+// commandAs returns an *exec.Cmd that runs as a on the appliance (runuser, which also sets a's
+// groups) and as the process user elsewhere.
+func (h *hostRuntime) commandAs(a account, name string, args ...string) *exec.Cmd {
 	if h.switchUser {
-		full := append([]string{"-u", dadiUsername, "--", name}, args...)
+		full := append([]string{"-u", a.name, "--", name}, args...)
 		return exec.Command("runuser", full...)
 	}
 	return exec.Command(name, args...)

@@ -24,6 +24,10 @@ const (
 	CodeShellUnresponsive    = "shell_unresponsive"
 	CodeCommandInterrupted   = "command_interrupted"
 	CodeInterruptEscalated   = "interrupt_escalated"
+	// CodeOwnerMissing is user-attributed work while the DADI_OWNER account does not exist (503).
+	CodeOwnerMissing = "owner_missing"
+	// LogBoxTreeMissing is the BRIDGE start on the legacy dadi home because DADI_BOX does not exist.
+	LogBoxTreeMissing = "box_tree_missing"
 )
 
 // Git read API codes (GET /git/*) and log events.
