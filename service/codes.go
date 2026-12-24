@@ -25,3 +25,14 @@ const (
 	CodeCommandInterrupted   = "command_interrupted"
 	CodeInterruptEscalated   = "interrupt_escalated"
 )
+
+// Git read API codes (GET /git/*) and log events.
+const (
+	CodeNotARepo     = "not_a_repo"
+	CodeGitBusy      = "git_busy"
+	CodeDiffTooLarge = "diff_too_large"
+
+	LogGitWatchStarted = "git_watch_started"
+	LogGitWatchStopped = "git_watch_stopped"
+	LogGitWatchPartial = "git_watch_partial"
+)

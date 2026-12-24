@@ -147,6 +147,9 @@ HTTP errors use `{ "error": { "type": "<code>", "message": "..." } }` where `typ
 | `busy` | Terminal pane already running a command / in-flight exec |
 | `binary_file` | Filesystem read of a binary file (415) |
 | `conflict` | FS edit matched 0 or many times; device provision name already taken |
+| `not_a_repo` | `/git/*` path is in no git repository (404; `/git/status` answers `{"repo": null}` instead) |
+| `git_busy` | A git `.lock` file is held (409) |
+| `diff_too_large` | Diff over 1 MiB (413) |
 | `file_conflict` | FS write or edit with an `if_match` that no longer names the file (409) |
 | `internal_error` | Unexpected server failure |
 
@@ -348,6 +351,15 @@ The explorer endpoints below serve file managers (Thaali, Khisso). Unlike the ca
 **Atomic writes, etags and attribution (2026-12-24).** `/fs/write` and `/fs/edit` replace a file through a temporary file in the same folder (written, synced, renamed over the target), so a failure or crash leaves the old content and no stray temp file; the mode and, where permitted, the owner of the file it replaces carry over (a new file is 0644). A file's **etag** is `<mtime ns>-<size>`, opaque to clients, returned by `/fs/stat` and `/fs/list` entries (files only), `/fs/read`, `/fs/write` and `/fs/edit`. Sending it back as `if_match` makes the write conditional: when the file changed, was replaced or is gone, nothing is written and the answer is `409 file_conflict` (the message names the current etag); without `if_match` the write is unconditional as before. The check and the rename are one step under a lock inside Nas, so two conditional writes cannot both win. Every mutation (`write`, `edit`, `upload`, `mkdir`, `move`, `trash`) accepts the optional header `X-Dadi-By: user` or `X-Dadi-By: helper:<task_id>` (anything else is `400 invalid_request`); absent is recorded as `unknown`. The terminal helper kit sends `helper:<task id>` on its writes and edits.
 
 **`fs_changed` events.** Each mutation also publishes `{ "type": "fs_changed", "path", "mtime", "by", "at" }` on `GET /events` for each path it changed that lies in the dadi home: `mtime` is the path's modification time in nanoseconds, `0` when it is gone (so a move sends one event for the source, mtime 0, and one for the destination, and a trash likewise), `by` is the attribution above, `at` the publish time. Events share the helper-report buffer: they are not replayed, a slow subscriber loses them (logged `web_event_dropped`), and a client must refetch the files it has open (compare etags) when it reconnects. Nas does not watch the disk: a file changed by a command in a terminal is announced only by a later API write. The global `changed` signal is unchanged and still carries no folder, so a client refetches the open folder after its own writes.
+
+### Git (read-only)
+
+`GET /git/status|hunks|diff|show` (contract and fixtures: `service/testdata/git/contract.md`) give the IDE tree marks, gutter markers and diff views over the real `git` CLI. Nothing mutates a repository: staging, commits, branches and remotes stay in the terminal.
+
+- **Paths** are absolute or `file:///` inside the dadi home and go through the same resolution as `/fs` (symlinks resolved, outside the home `forbidden`). The repository is the nearest ancestor with `.git`, found by walking up in Go; a path in no repository answers `200 {"repo": null}` from `/git/status` (no process started, no error logged) and `404 not_a_repo` elsewhere.
+- **Runs as `dadi`** (`runuser` on the appliance, like terminals) with `HOME` set to the dadi home, `GIT_TERMINAL_PROMPT=0`, no controlling terminal. Every invocation passes `--no-optional-locks` (status never rewrites the index, so it cannot trigger its own `git_changed`), `--literal-pathspecs`, `-c core.hooksPath=/dev/null`, `-c core.fsmonitor=false`, `-c safe.directory=<root>` and `--no-ext-diff --no-textconv`; global git config is never edited. `safe.directory` is per invocation so a repository owned by another user is readable; since hooks, fsmonitor and external diff are off, reading it runs none of its code. Argv only, paths after `--`, timeouts of 20 s kill the process group, output is capped (status 8 MiB / 5000 entries, diff 1 MiB `diff_too_large`, show 1 MiB). A held `index.lock` is retried twice, then `git_busy`.
+- **Status** requests made while nothing changed share one git run; a change seen by the watcher starts a new one.
+- **`git_changed {root}`** on `GET /events` is debounced to one per 300 ms. A recursive-free inotify watcher per repository (started by the first status, stopped after 15 min idle, at most 8 repositories, least recently used evicted) covers the directories of tracked and not-ignored files (at most 4096; beyond that or past `fs.inotify.max_user_watches` status reports `watch_partial`), the git directory (`HEAD`, `index`, refs, merge/rebase markers) and new directories (skipped when `node_modules` or git-ignored). It sees changes from terminals, helpers and `/fs`. Cost: one inotify watch per watched directory and one `git ls-files` at start; on a very large repository expect `watch_partial`.
 
 ### Home layout
 

@@ -1,0 +1,1 @@
+{"path":"src/main.go","against":"head","diff":"diff --git a/src/main.go b/src/main.go\n--- a/src/main.go\n+++ b/src/main.go\n@@ -1 +1 @@\n-a\n+b\n"}

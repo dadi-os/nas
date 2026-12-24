@@ -190,6 +190,7 @@ func main() {
 	registerAccessRoutes(mux, state)
 	terminals.register(mux)
 	files.register(mux)
+	newGitHost(files).register(mux)
 	helperRunner.Register(mux, writeError, writeJSON)
 
 	slog.Info("nas listening", "addr", listen, "state_dir", state.dir, "home", host.homeDir, "runtime", state.runtime)

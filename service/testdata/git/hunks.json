@@ -1,0 +1,1 @@
+{"path":"src/main.go","hunks":[{"kind":"added","start":10,"count":2,"old_start":9,"old_count":0},{"kind":"modified","start":20,"count":1,"old_start":19,"old_count":2,"removed":["old a","old b"]},{"kind":"deleted","start":30,"count":0,"old_start":31,"old_count":1,"removed":["gone"]}]}
