@@ -229,7 +229,7 @@
    "kind": "file",
    "folder_id": "f-b0000001",
    "order": 1,
-   "path": "box://Projects/course/notes.md",
+   "path": "file:///var/home/dadi/Projects/course/notes.md",
    "view_state": {
     "scroll": {
      "x": 0,
@@ -336,7 +336,7 @@
    "workspace_id": "w-11111111",
    "name": "Course project",
    "order": 0,
-   "path": "box://Projects/course"
+   "path": "file:///var/home/dadi/Projects/course"
   },
   {
    "id": "f-b0000002",

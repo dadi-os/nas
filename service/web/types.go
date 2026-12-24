@@ -130,7 +130,7 @@ type FileViewState struct {
 }
 
 // Folder groups the tabs of one workspace. Folders are flat: one level, no nesting. Path, when set,
-// binds the folder to a box location (box://... or an absolute path) that clients derive a file
+// binds the folder to a box location (a file:// URL or an absolute path) that clients derive a file
 // tree and default working directories from.
 type Folder struct {
 	ID          string `json:"id"`
@@ -333,7 +333,7 @@ type TabCreate struct {
 	HistoryIndex *int           `json:"history_index,omitempty"`
 	Kind         string         `json:"kind,omitempty"`
 	FolderID     string         `json:"folder_id,omitempty"`
-	// Cwd is where a terminal tab's shell starts: an absolute path or a box:// address of an
+	// Cwd is where a terminal tab's shell starts: an absolute path or a file:// URL of an
 	// existing directory. Absent, the folder's bound path is used when it is a directory, else the
 	// box home. A terminal tab's TerminalID is the box's to choose and is refused here.
 	Cwd        string         `json:"cwd,omitempty"`

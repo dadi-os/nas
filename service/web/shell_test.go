@@ -265,18 +265,18 @@ func TestTerminalTabLifecycleIsIdempotentAndKillsItsSession(t *testing.T) {
 	s.expectError("GET", "/web/tabs/"+tab.ID, "", 404, CodeNotFound)
 }
 
-func TestTerminalCwdFromBoxAddressHomeAndUnresolvableFolder(t *testing.T) {
+func TestTerminalCwdFromFileURLHomeAndUnresolvableFolder(t *testing.T) {
 	s := newShellAPI(t)
 	ws := s.h.workspace(t, "w")
 	if err := os.Mkdir(filepath.Join(s.home, "Projects"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	box, _, _ := s.h.store.CreateFolder(ws.ID, FolderCreate{Name: "b", Path: "box://Projects"})
-	missing, _, _ := s.h.store.CreateFolder(ws.ID, FolderCreate{Name: "m", Path: "box://Nope"})
+	box, _, _ := s.h.store.CreateFolder(ws.ID, FolderCreate{Name: "b", Path: "file://" + filepath.Join(s.home, "Projects")})
+	missing, _, _ := s.h.store.CreateFolder(ws.ID, FolderCreate{Name: "m", Path: "file://" + filepath.Join(s.home, "Nope")})
 	s.createTerminal(ws.ID, `{"kind":"terminal","folder_id":"`+box.ID+`"}`)
 	s.createTerminal(ws.ID, `{"kind":"terminal","folder_id":"`+missing.ID+`"}`)
 	s.createTerminal(ws.ID, `{"kind":"terminal"}`)
-	s.createTerminal(ws.ID, `{"kind":"terminal","cwd":"box://Projects"}`)
+	s.createTerminal(ws.ID, `{"kind":"terminal","cwd":"file://`+filepath.Join(s.home, "Projects")+`"}`)
 	want := []string{filepath.Join(s.home, "Projects"), "", "", filepath.Join(s.home, "Projects")}
 	for i, w := range want {
 		if s.terms.cwds[i] != w {

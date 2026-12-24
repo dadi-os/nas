@@ -53,7 +53,7 @@ func TestFolderCrudAndIdempotentCreate(t *testing.T) {
 	h := newHarness(t)
 	ws := h.workspace(t, "w")
 	other := h.workspace(t, "o")
-	a, made, err := h.CreateFolder(ws.ID, FolderCreate{ID: "f-00000001", Name: "A", Path: "box://Projects/a"})
+	a, made, err := h.CreateFolder(ws.ID, FolderCreate{ID: "f-00000001", Name: "A", Path: "file:///var/home/dadi/Projects/a"})
 	if err != nil || !made || a.Order != 0 {
 		t.Fatalf("%+v %v %v", a, made, err)
 	}
@@ -78,7 +78,7 @@ func TestFolderCrudAndIdempotentCreate(t *testing.T) {
 	if tree := h.Tree(); tree.Folders[0].ID != b.ID {
 		t.Fatalf("%+v", tree.Folders)
 	}
-	for _, bad := range []FolderCreate{{Name: ""}, {Name: "x", Path: "relative"}, {Name: "x", Path: "box://a/../b"}, {ID: "f-xyz", Name: "x"}} {
+	for _, bad := range []FolderCreate{{Name: ""}, {Name: "x", Path: "relative"}, {Name: "x", Path: "file:///a/../b"}, {ID: "f-xyz", Name: "x"}} {
 		if _, _, err := h.CreateFolder(ws.ID, bad); err == nil {
 			t.Fatalf("accepted %+v", bad)
 		}
@@ -161,7 +161,7 @@ func TestTabKindValidation(t *testing.T) {
 	h := newHarness(t)
 	ws := h.workspace(t, "w")
 	f := h.folder(t, ws.ID, "f")
-	file, err := h.CreateTab(ws.ID, TabCreate{Kind: KindFile, Path: "box://Projects/a.md", FolderID: f.ID, Title: "a.md",
+	file, err := h.CreateTab(ws.ID, TabCreate{Kind: KindFile, Path: "file:///var/home/dadi/Projects/a.md", FolderID: f.ID, Title: "a.md",
 		ViewState: &FileViewState{Mode: ModeEdit, Cursor: &Cursor{Line: 2, Col: 1}}})
 	if err != nil || file.Kind != KindFile || file.Where != WhereBox || file.ExpiresAt != nil || file.URL != "" {
 		t.Fatalf("%+v %v", file, err)
@@ -266,7 +266,7 @@ func TestFolderAndKindRoutes(t *testing.T) {
 	a.call("POST", "/web/workspaces", `{"name":"W"}`, &created)
 	ws := created.Workspace.ID
 	var f Folder
-	if rec := a.call("POST", "/web/workspaces/"+ws+"/folders", `{"id":"f-0000000a","name":"Code","path":"box://Projects"}`, &f); rec.Code != 201 || f.Order != 0 {
+	if rec := a.call("POST", "/web/workspaces/"+ws+"/folders", `{"id":"f-0000000a","name":"Code","path":"file:///var/home/dadi/Projects"}`, &f); rec.Code != 201 || f.Order != 0 {
 		t.Fatalf("%d %+v", rec.Code, f)
 	}
 	if rec := a.call("POST", "/web/workspaces/"+ws+"/folders", `{"id":"f-0000000a","name":"Code"}`, &f); rec.Code != 200 {
@@ -274,7 +274,7 @@ func TestFolderAndKindRoutes(t *testing.T) {
 	}
 	a.expectError("POST", "/web/workspaces/"+ws+"/folders", `{"name":"x","parent_id":"f-0000000a"}`, 400, CodeInvalidRequest)
 	var tab Tab
-	if rec := a.call("POST", "/web/workspaces/"+ws+"/tabs", `{"kind":"file","path":"box://Projects/a.go","folder_id":"f-0000000a"}`, &tab); rec.Code != 201 || tab.Kind != KindFile {
+	if rec := a.call("POST", "/web/workspaces/"+ws+"/tabs", `{"kind":"file","path":"file:///var/home/dadi/Projects/a.go","folder_id":"f-0000000a"}`, &tab); rec.Code != 201 || tab.Kind != KindFile {
 		t.Fatalf("%d %+v", rec.Code, tab)
 	}
 	a.expectError("POST", "/web/tabs/"+tab.ID+"/navigate", `{"url":"https://a.example/"}`, 409, CodeTabNotWeb)

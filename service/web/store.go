@@ -1763,22 +1763,19 @@ var clientFolderID = regexp.MustCompile(`^f-[0-9a-f]{8}$`)
 // maxPathBytes bounds a folder's or file tab's path.
 const maxPathBytes = 4096
 
-// validateBoxPath accepts "" (none), a box:// address or an absolute path, spelled canonically: no
+// validateFilePath accepts "" (none), a file:// URL or an absolute path, spelled canonically: no
 // empty, "." or ".." segments and no trailing slash. Nas does not resolve it here; the file API
 // decides what the path may reach.
-func validateBoxPath(p string) error {
+func validateFilePath(p string) error {
 	if p == "" {
 		return nil
 	}
 	if len(p) > maxPathBytes || strings.ContainsRune(p, 0) {
 		return invalid("path is longer than %d bytes or holds a NUL", maxPathBytes)
 	}
-	rest := p
-	if r, ok := strings.CutPrefix(p, "box://"); ok {
-		rest = "/" + r
-	}
+	rest := strings.TrimPrefix(p, "file://")
 	if !strings.HasPrefix(rest, "/") {
-		return invalid("path must be a box:// address or an absolute path")
+		return invalid("path must be a file:// URL or an absolute path")
 	}
 	if rest == "/" {
 		return nil
@@ -1818,7 +1815,7 @@ func (s *Store) CreateFolder(workspace string, req FolderCreate) (Folder, bool, 
 	if err != nil {
 		return Folder{}, false, err
 	}
-	if err := validateBoxPath(req.Path); err != nil {
+	if err := validateFilePath(req.Path); err != nil {
 		return Folder{}, false, err
 	}
 	s.mu.Lock()
@@ -1887,7 +1884,7 @@ func (s *Store) UpdateFolder(id string, req FolderPatch) (Folder, error) {
 		}
 	}
 	if req.Path != nil {
-		if err := validateBoxPath(*req.Path); err != nil {
+		if err := validateFilePath(*req.Path); err != nil {
 			return Folder{}, err
 		}
 	}

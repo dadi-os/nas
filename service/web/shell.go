@@ -194,25 +194,22 @@ func (m *Manager) CloseAgentTerminal(id string) error {
 // path when it is a directory, else "" for the box home.
 func (m *Manager) terminalCwd(sh *shellState, workspace string, req TabCreate) (string, error) {
 	if req.Cwd != "" {
-		if err := validateBoxPath(req.Cwd); err != nil {
+		if err := validateFilePath(req.Cwd); err != nil {
 			return "", err
 		}
-		return boxDir(sh.terminals.Home(), req.Cwd), nil
+		return fileDir(req.Cwd), nil
 	}
 	if f, ok := m.store.Folder(req.FolderID); ok && f.WorkspaceID == workspace && f.Path != "" {
-		if dir := boxDir(sh.terminals.Home(), f.Path); isDir(dir) {
+		if dir := fileDir(f.Path); isDir(dir) {
 			return dir, nil
 		}
 	}
 	return "", nil
 }
 
-// boxDir turns a box:// address into a path under home and leaves an absolute path as it is.
-func boxDir(home, p string) string {
-	if rest, ok := strings.CutPrefix(p, "box://"); ok {
-		return strings.TrimSuffix(home, "/") + "/" + rest
-	}
-	return p
+// fileDir is the absolute path a file:// URL or an absolute path names.
+func fileDir(p string) string {
+	return strings.TrimPrefix(p, "file://")
 }
 
 func isDir(p string) bool {

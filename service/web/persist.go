@@ -409,7 +409,7 @@ func validateTree(t Tree) error {
 		if err := validateName(f.Name); err != nil {
 			return fmt.Errorf("folder %s: %w", f.ID, err)
 		}
-		if err := validateBoxPath(f.Path); err != nil {
+		if err := validateFilePath(f.Path); err != nil {
 			return fmt.Errorf("folder %s: %w", f.ID, err)
 		}
 		if err := place("folders:"+f.WorkspaceID, f.Order); err != nil {
@@ -505,7 +505,7 @@ func validateKind(tab Tab, agentWorkspace bool) error {
 		return fmt.Errorf("%s tab %s has missing or foreign kind fields", tab.Kind, tab.ID)
 	}
 	if tab.Kind == KindFile {
-		if err := validateBoxPath(tab.Path); err != nil {
+		if err := validateFilePath(tab.Path); err != nil {
 			return fmt.Errorf("file tab %s: %w", tab.ID, err)
 		}
 		if tab.ViewState != nil {
