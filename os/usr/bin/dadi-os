@@ -5,6 +5,7 @@
 #        dadi-os check      after boot, health-check a freshly staged image; roll back and reboot on failure
 #                           (dadi-os-health.service)
 #        dadi-os rollback   carry operator /etc state into the previous deployment and make it the next boot
+#        dadi-os ssh-check  print the failing SSH and sudo access checks of the owner (part of check); empty is healthy
 #
 # State in /var/lib/dadi/os-update (survives rollback): pending.json is the image staged and not yet checked,
 # rejected lists image digests that failed their check and are never staged again.
@@ -14,6 +15,7 @@ state=/var/lib/dadi/os-update
 pending="$state/pending.json"
 rejected="$state/rejected"
 check_minutes=15
+owner_env="${DADI_OWNER_ENV:-/etc/dadi/owner.env}"
 
 # Operator state kept in /etc (relative paths, prefix match). ostree gives each deployment its own /etc, so a
 # rollback boots the old deployment's copy unless these are carried over first.
@@ -70,8 +72,77 @@ stage() {
   log info os_update_staged "OS image staged for next boot" "from=$(booted_digest)" "to=$staged"
 }
 
+# key_file_failure prints why sshd's StrictModes would refuse key file f for account uid with home h, or
+# nothing: f must be a non-empty regular file with at least one key line, and f and every directory above it
+# up to h (to / when f is outside h) must be owned by root or uid and not writable by group or others. Key
+# material is never printed.
+key_file_failure() {
+  local f="$1" uid="$2" h="$3" real owner mode
+  real="$(realpath -e -- "$f" 2>/dev/null)" || { echo "missing"; return; }
+  [ -f "$real" ] || { echo "not a regular file"; return; }
+  [ -r "$real" ] || { echo "unreadable"; return; }
+  grep -qvE '^[[:space:]]*(#|$)' "$real" || { echo "holds no key"; return; }
+  h="$(realpath -e -- "$h" 2>/dev/null || echo "$h")"
+  local p="$real"
+  while :; do
+    read -r owner mode < <(stat -c '%u %a' -- "$p")
+    if [ "$owner" != 0 ] && [ "$owner" != "$uid" ]; then
+      echo "$p owned by uid $owner"
+      return
+    fi
+    if (( 8#$mode & 8#022 )); then
+      echo "$p mode $mode is group or world writable"
+      return
+    fi
+    [ "$p" = "$h" ] || [ "$p" = / ] && return
+    p="$(dirname -- "$p")"
+  done
+}
+
+# ssh_failed_checks prints one line per failing check of the owner's way in (sshd listening and its effective
+# policy, the owner's key file as StrictModes reads it, the wheel sudo rule); empty output means healthy.
+ssh_failed_checks() {
+  local owner="" pw uid home eff
+  [ -f "$owner_env" ] && owner="$(sed -n 's/^DADI_OWNER=//p' "$owner_env")"
+  [ -n "$owner" ] || { echo "ssh_owner_unset"; return; }
+  pw="$(getent passwd "$owner")" || { echo "ssh_owner_missing"; return; }
+  uid="$(cut -d: -f3 <<<"$pw")"
+  home="$(cut -d: -f6 <<<"$pw")"
+  systemctl is-active --quiet sshd || echo "unit_inactive:sshd"
+  [ -n "$(ss -Hltn 'sport = :22')" ] || echo "ssh_not_listening"
+  if ! eff="$(sshd -T -C "user=$owner,host=localhost,addr=127.0.0.1" 2>/dev/null)"; then
+    echo "ssh_config_invalid"
+  else
+    grep -qx 'pubkeyauthentication yes' <<<"$eff" || echo "ssh_pubkey_disabled"
+    grep -qx 'permitrootlogin no' <<<"$eff" || echo "ssh_root_login"
+    awk -v u="$owner" '$1 == "allowusers" { for (i = 2; i <= NF; i++) if ($i == u) found = 1 } END { exit !found }' <<<"$eff" || echo "ssh_allowusers"
+    awk '$1 == "denyusers" { for (i = 2; i <= NF; i++) if ($i == "dadi") found = 1 } END { exit !found }' <<<"$eff" || echo "ssh_denyusers"
+    local files f why ok=""
+    files="$(awk '$1 == "authorizedkeysfile" { $1 = ""; print }' <<<"$eff")"
+    for f in $files; do
+      [ "$f" = none ] && continue
+      f="${f//%%/$'\x01'}"
+      f="${f//%u/$owner}"
+      f="${f//%U/$uid}"
+      f="${f//%h/$home}"
+      f="${f//$'\x01'/%}"
+      [[ "$f" == /* ]] || f="$home/$f"
+      why="$(key_file_failure "$f" "$uid" "$home")"
+      if [ -z "$why" ]; then
+        ok=1
+        break
+      fi
+      log warn ssh_keys_unreadable "an authorized keys file of the owner cannot be used" "user=$owner" "file=$f" "reason=$why" >&2
+    done
+    [ -n "$ok" ] || echo "ssh_keys_unreadable"
+  fi
+  visudo -c -q >/dev/null 2>&1 || echo "sudo_config_invalid"
+  sudo -n -l -U "$owner" 2>/dev/null | grep -qE 'NOPASSWD: ALL$' || echo "sudo_rule_missing"
+}
+
 # failed_checks prints one line per failing check; empty output means healthy.
 failed_checks() {
+  ssh_failed_checks
   local u
   for u in headscale tailscaled caddy nas; do
     systemctl is-active --quiet "$u" || echo "unit_inactive:$u"
@@ -168,8 +239,9 @@ upgrade)
   ;;
 check) check ;;
 rollback) rollback ;;
+ssh-check) ssh_failed_checks ;;
 *)
-  echo "usage: dadi-os stage|upgrade|check|rollback" >&2
+  echo "usage: dadi-os stage|upgrade|check|rollback|ssh-check" >&2
   exit 1
   ;;
 esac
