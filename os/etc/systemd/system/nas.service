@@ -16,7 +16,11 @@ Environment=WEB_RTC_UDP_PORT=40100
 Environment=WEB_RTC_INTERFACES=tailscale0
 Environment=TERMINAL_KILL_GRACE_SECONDS=10
 Environment=DADI_STATE_DIR=/var/lib/dadi
+Environment=DADI_BOX=/var/home/box
+# BRIDGE: the tree Nas serves while DADI_BOX does not exist yet (the home folders still in the dadi home);
+# removal step in README Host user.
 Environment=DADI_HOME=/var/home/dadi
+EnvironmentFile=/etc/dadi/owner.env
 Environment=DADI_RUNTIME=podman
 ExecStart=/usr/bin/nas
 Restart=always

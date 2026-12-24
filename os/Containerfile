@@ -29,6 +29,7 @@ RUN dnf -y install \
     tmux \
     ripgrep \
     util-linux \
+    acl \
     procps-ng \
     chromium \
     dejavu-sans-fonts \
@@ -84,7 +85,7 @@ RUN grep -E '^(video|render|input):' /usr/lib/group >> /etc/group
 
 RUN mkdir -p /var/lib/headscale /var/lib/loki /var/lib/alloy
 
-# smbd serves the dadi home ([dadi] in smb.conf), which keeps its var_lib_t / container_file_t labels.
+# smbd serves the box tree ([dadi], /run/dadi-share.conf), whose folders keep the labels they had in the dadi home.
 RUN semanage boolean --modify --on samba_export_all_rw
 
 COPY os/etc/ /etc/

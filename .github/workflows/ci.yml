@@ -71,6 +71,7 @@ jobs:
           grep -q 'systemctl enable dadi-os-update.timer' os/Containerfile
           grep -q 'systemctl enable dadi-os-health.service' os/Containerfile
           bash -n os/usr/bin/dadi-os
+          bash os/test/dadi-os-ssh.sh
           bash -n os/test/mesh-smoke.sh
 
       - name: Core services sit in the protected slice
@@ -213,6 +214,9 @@ jobs:
           docker run --rm --entrypoint bash \
             -v "$PWD/os/test:/test:ro" -v "$RUNNER_TEMP/client:/client:ro" \
             "$IMAGE" /test/mesh-smoke.sh /client
+
+      - name: Access policy in the image (sshd, sudo, Samba, group box, git)
+        run: docker run --rm --entrypoint bash -v "$PWD/os/test:/test:ro" "$IMAGE" /test/image-access.sh
 
       - name: Promote to latest
         run: docker buildx imagetools create -t "ghcr.io/${{ github.repository_owner }}/nas:latest" "$IMAGE"
