@@ -348,8 +348,13 @@ func TestFSWriteAndGlob(t *testing.T) {
 	if err := json.Unmarshal(body, &resp); err != nil {
 		t.Fatal(err)
 	}
-	if len(resp.Paths) != 1 || resp.Paths[0] != path {
-		t.Fatalf("paths %+v", resp.Paths)
+	if len(resp.Paths) != 1 || resp.Paths[0] != path || len(resp.Entries) != 1 || resp.Entries[0] != (globEntry{Path: path}) {
+		t.Fatalf("paths %+v entries %+v", resp.Paths, resp.Entries)
+	}
+	code, body = doJSON(t, mux, http.MethodPost, "/fs/glob", map[string]any{"pattern": "su?", "cwd": root})
+	resp = globResponse{}
+	if err := json.Unmarshal(body, &resp); err != nil || code != http.StatusOK || len(resp.Entries) != 1 || resp.Entries[0] != (globEntry{Path: filepath.Join(root, "sub"), IsDir: true}) || resp.Paths[0] != resp.Entries[0].Path {
+		t.Fatalf("folder match %d %s", code, body)
 	}
 }
 

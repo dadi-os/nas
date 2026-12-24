@@ -192,3 +192,8 @@ When a terminal helper task wakes, `GET /web/tree` shows its shell as a tab in t
 - `GET /web/tree?v=4` is the schema 4 `Tree` (folders, kinds). **`GET /web/tree` without `v` now returns `TreeSchema3`** (`tree_schema3.json`): `{rev, workspaces, tabs}`, web tabs only, no `folders`, `kind` or `folder_id`, `order` renumbered per workspace and pinned flag, an agent workspace `live` only while it has a web tab. Any other `v`: 400 `invalid_request`. **Schema 4 clients must send `?v=4`.**
 - `GET /events?v=4` opts in to `tab_state` of non-web tabs; `TabStateEvent` gains `kind?` (absent for a web tab; `terminal` or `file` otherwise; `event_tab_state_terminal.json`). Without `v=4` those events are not sent; every other event is unchanged.
 - Delete when no Thaali older than the schema 4 release and no Khisso older than f28248e is in use.
+
+## File tab backend (2026-12-24 evening; additive)
+- `PATCH /web/tabs/{id}` accepts `view_state` (`tab_patch_view_state.json`) for a file tab: it replaces the stored `view_state` as a whole, is validated like a create's (mode, 1-based cursor, scroll), must be the only field (400 `invalid_request` otherwise, and for a non-file tab), and **does not change `rev`**: like a local tab's page state it is volatile-class, published as `tab_state` (`TabStateEvent` gains `view_state?`, with `kind: "file"`, so only `GET /events?v=4` subscribers get it) and written after the flush delay. Response `TabPatched`.
+- `GET /fs/raw` returns `ETag: "<etag>"` (quoted, the same `<etag>` `/fs/stat`, `/fs/read` and the listings return) and answers `If-None-Match` with 304.
+- `POST /fs/glob` response gains `entries: [{path, is_dir}]`, the same matches as `paths` in the same order; `paths` is unchanged.

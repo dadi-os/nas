@@ -70,6 +70,8 @@ type TabStateEvent struct {
 	HistoryIndex *int       `json:"history_index,omitempty"`
 	// Terminal is the live state of a terminal tab.
 	Terminal *TerminalLive `json:"terminal,omitempty"`
+	// ViewState is a file tab's view state.
+	ViewState *FileViewState `json:"view_state,omitempty"`
 }
 
 // V4Only reports whether a published event is for the subscribers that opted in to schema 4

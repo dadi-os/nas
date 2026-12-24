@@ -1114,6 +1114,9 @@ func (s *Store) Tab(id string) (TabDetail, error) {
 // PatchTab pins, unpins, reorders or moves a tab. Moving to another workspace reopens the tab
 // there: a new id, signed out, frozen until opened.
 func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
+	if req.ViewState != nil {
+		return s.patchViewState(id, req)
+	}
 	if req.Pinned == nil && req.After == nil && req.WorkspaceID == nil && req.PinnedURL == nil && req.FolderID == nil && req.Title == nil {
 		return TabPatched{}, invalid("nothing to change")
 	}
@@ -1263,6 +1266,28 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 
 var errNoChange = errors.New("no change")
 
+// patchViewState stores a file tab's view state like a local tab's page state: no new rev, a
+// tab_state event, the file written after the flush delay.
+func (s *Store) patchViewState(id string, req TabPatch) (TabPatched, error) {
+	if req.Pinned != nil || req.After != nil || req.WorkspaceID != nil || req.PinnedURL != nil || req.FolderID != nil || req.Title != nil {
+		return TabPatched{}, invalid("view_state is patched alone")
+	}
+	if err := validateViewState(req.ViewState); err != nil {
+		return TabPatched{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tab := s.tree.tab(id)
+	if tab == nil {
+		return TabPatched{}, missing("tab", id)
+	}
+	if tab.Kind != KindFile {
+		return TabPatched{}, invalid("view_state is for file tabs")
+	}
+	s.applyUpdate(tab, TabUpdate{ViewState: req.ViewState})
+	return TabPatched{Tab: exposeTab(*tab)}, nil
+}
+
 // DeleteTab closes a tab. Its workspace stays, empty or not.
 func (s *Store) DeleteTab(id string) error {
 	s.mu.Lock()
@@ -1351,6 +1376,8 @@ type TabUpdate struct {
 	Opened       bool
 	// Terminal replaces the live state of a terminal tab.
 	Terminal *TerminalLive
+	// ViewState replaces a file tab's view state.
+	ViewState *FileViewState
 }
 
 // UpdateTab applies u, publishes a tab_state event and schedules the file write. It does not
@@ -1428,6 +1455,9 @@ func (s *Store) applyUpdate(tab *Tab, u TabUpdate) {
 	if u.Terminal != nil {
 		tab.Terminal = u.Terminal
 	}
+	if u.ViewState != nil {
+		tab.ViewState = u.ViewState
+	}
 	s.sendState(*tab)
 	if s.dirty == nil {
 		s.dirty = time.AfterFunc(s.flushIn, s.flush)
@@ -1445,7 +1475,7 @@ func (s *Store) sendState(tab Tab) {
 		Title: t.Title, PinnedURL: t.PinnedURL, Loading: t.Loading, CanBack: t.CanBack, CanForward: t.CanForward, FaviconURL: t.FaviconURL,
 		SnapshotVersion: t.SnapshotVersion, CrashReason: t.CrashReason, LastUsedAt: t.LastUsedAt, ExpiresAt: t.ExpiresAt, Driving: t.Driving,
 		LastOpenedAt: t.LastOpenedAt, Scroll: t.Scroll, HistoryLen: len(t.History), HistoryIndex: t.HistoryIndex,
-		Terminal: t.Terminal})
+		Terminal: t.Terminal, ViewState: t.ViewState})
 }
 
 // SetDriving says a browser helper is working on the tab (d), or that none is (nil). It is

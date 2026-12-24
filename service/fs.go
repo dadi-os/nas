@@ -455,18 +455,27 @@ type globRequest struct {
 	Limit   *int   `json:"limit"`
 }
 
+// globResponse is the reply of POST /fs/glob. Entries is Paths again, in the same order, saying
+// which match is a folder.
 type globResponse struct {
-	Paths     []string `json:"paths"`
-	Truncated bool     `json:"truncated"`
+	Paths     []string    `json:"paths"`
+	Entries   []globEntry `json:"entries"`
+	Truncated bool        `json:"truncated"`
+}
+
+type globEntry struct {
+	Path  string `json:"path"`
+	IsDir bool   `json:"is_dir"`
 }
 
 type pathMtime struct {
 	path  string
 	mtime int64
+	isDir bool
 }
 
 // handleGlob is POST /fs/glob: doublestar matches under cwd (the dadi home when omitted),
-// newest first, up to limit.
+// newest first, up to limit. Each match is in paths and, with is_dir, in entries.
 func (f *fsHost) handleGlob(w http.ResponseWriter, r *http.Request) {
 	var req globRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -511,7 +520,7 @@ func (f *fsHost) handleGlob(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			continue
 		}
-		items = append(items, pathMtime{path: resolved, mtime: fi.ModTime().UnixNano()})
+		items = append(items, pathMtime{path: resolved, mtime: fi.ModTime().UnixNano(), isDir: fi.IsDir()})
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].mtime == items[j].mtime {
@@ -525,10 +534,11 @@ func (f *fsHost) handleGlob(w http.ResponseWriter, r *http.Request) {
 		truncated = true
 	}
 	paths := make([]string, len(items))
+	entries := make([]globEntry, len(items))
 	for i, it := range items {
-		paths[i] = it.path
+		paths[i], entries[i] = it.path, globEntry{Path: it.path, IsDir: it.isDir}
 	}
-	writeJSON(w, http.StatusOK, globResponse{Paths: paths, Truncated: truncated})
+	writeJSON(w, http.StatusOK, globResponse{Paths: paths, Entries: entries, Truncated: truncated})
 }
 
 type grepRequest struct {

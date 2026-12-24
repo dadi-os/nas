@@ -209,6 +209,20 @@ func TestFSRaw(t *testing.T) {
 		t.Fatalf("disposition %q", cd)
 	}
 
+	info, err := os.Stat(filepath.Join(root, "n é.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if etag := rec.Header().Get("ETag"); etag != `"`+fsEtag(info)+`"` {
+		t.Fatalf("etag %q, /fs/stat says %q", etag, fsEtag(info))
+	}
+	if rec = get("n é.txt", map[string]string{"If-None-Match": rec.Header().Get("ETag")}); rec.Code != http.StatusNotModified || rec.Body.Len() != 0 {
+		t.Fatalf("conditional %d %q", rec.Code, rec.Body)
+	}
+	if rec = get("n é.txt", map[string]string{"If-None-Match": `"1-1"`}); rec.Code != 200 {
+		t.Fatalf("stale validator %d", rec.Code)
+	}
+
 	rec = get("n é.txt", map[string]string{"Range": "bytes=2-4"})
 	if rec.Code != http.StatusPartialContent || rec.Body.String() != "234" || rec.Header().Get("Content-Range") != "bytes 2-4/10" {
 		t.Fatalf("range %d %q %q", rec.Code, rec.Body, rec.Header().Get("Content-Range"))

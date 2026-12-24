@@ -202,6 +202,7 @@ func (f *fsHost) handleStat(w http.ResponseWriter, r *http.Request) {
 
 // handleRaw is GET /fs/raw?path=: a file in the dadi home streamed inline with its
 // Content-Type (by extension, else sniffed), Content-Length and Range support, whatever its size.
+// Its ETag is the quoted etag /fs/stat and /fs/read return, and If-None-Match gets 304.
 func (f *fsHost) handleRaw(w http.ResponseWriter, r *http.Request) {
 	path, err := f.host.resolveHomePath(r.URL.Query().Get("path"), true, false)
 	if err != nil {
@@ -226,6 +227,7 @@ func (f *fsHost) handleRaw(w http.ResponseWriter, r *http.Request) {
 	name := filepath.Base(filepath.Clean(strings.TrimSpace(r.URL.Query().Get("path"))))
 	encoded := strings.NewReplacer("'", "%27", "(", "%28", ")", "%29", "*", "%2A").Replace(url.PathEscape(name))
 	w.Header().Set("Content-Disposition", "inline; filename*=UTF-8''"+encoded)
+	w.Header().Set("ETag", `"`+fsEtag(info)+`"`)
 	http.ServeContent(w, r, name, info.ModTime(), file)
 }
 

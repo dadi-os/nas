@@ -91,3 +91,34 @@ func TestTabStateOfANonWebTabCarriesItsKind(t *testing.T) {
 		t.Fatalf("%+v", e)
 	}
 }
+
+func TestFileTabViewStatePatchIsPublishedWithoutANewRev(t *testing.T) {
+	s := newShellAPI(t)
+	ws := s.h.workspace(t, "w")
+	file, err := s.h.store.CreateTabBy(ws.ID, TabCreate{Kind: KindFile, Path: "/home/dadi/a.md"}, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	web, err := s.h.store.CreateTabBy(ws.ID, TabCreate{URL: "https://a.example/"}, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev := s.h.store.Tree().Rev
+	body := `{"view_state":{"scroll":{"x":0,"y":480},"cursor":{"line":12,"col":4},"mode":"edit"}}`
+	var patched TabPatched
+	if rec := s.call("PATCH", "/web/tabs/"+file.ID, body, &patched); rec.Code != 200 || patched.Tab.ViewState == nil || patched.Tab.ViewState.Mode != ModeEdit || patched.Tab.ViewState.Cursor.Line != 12 {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if got := s.h.store.Tree().Rev; got != rev {
+		t.Fatalf("rev %d, was %d", got, rev)
+	}
+	if e, ok := lastState(s, file.ID); !ok || e.Kind != KindFile || e.ViewState == nil || e.ViewState.Scroll.Y != 480 {
+		t.Fatalf("%+v", e)
+	}
+	if got := s.tab(file.ID); got.ViewState == nil || got.ViewState.Mode != ModeEdit {
+		t.Fatalf("%+v", got)
+	}
+	s.expectError("PATCH", "/web/tabs/"+file.ID, `{"view_state":{"mode":"x"}}`, 400, CodeInvalidRequest)
+	s.expectError("PATCH", "/web/tabs/"+file.ID, `{"view_state":{"mode":"view"},"title":"t"}`, 400, CodeInvalidRequest)
+	s.expectError("PATCH", "/web/tabs/"+web.ID, body, 400, CodeInvalidRequest)
+}

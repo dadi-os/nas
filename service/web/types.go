@@ -385,6 +385,9 @@ type TabPatch struct {
 	FolderID *string `json:"folder_id,omitempty"`
 	// Title renames a file or terminal tab; a web tab's title is its page's.
 	Title *string `json:"title,omitempty"`
+	// ViewState replaces a file tab's view state (the whole value, not a merge). It is patched
+	// alone, changes no Rev and is published as a tab_state event, like a local tab's page state.
+	ViewState *FileViewState `json:"view_state,omitempty"`
 }
 
 // TabPatched is the response of PATCH /web/tabs/{id}. Reopened is true when the tab moved to
