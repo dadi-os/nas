@@ -40,4 +40,33 @@ command -v setfacl >/dev/null || fail "setfacl missing (ensure-home.sh)"
 bash -n /usr/libexec/dadi/ensure-home.sh || fail "ensure-home.sh does not parse"
 sh -n /etc/profile.d/dadi-box.sh || fail "dadi-box.sh does not parse"
 grep -qx 'DADI_OWNER=ankur' /etc/dadi/owner.env || fail "owner.env"
+
+# ensure-home.sh through the box's three layouts: today's (folders in the dadi home), after the live
+# move (folders in the box tree, compat symlinks in the dadi home), and a fresh disk.
+rm -rf /var/home/box /var/home/dadi
+mkdir -p /var/home/dadi/Inbox
+/usr/libexec/dadi/ensure-home.sh >/dev/null
+[ ! -e /var/home/box ] || fail "ensure-home made the box tree on the legacy layout"
+[ "$(readlink /run/dadi-share.conf)" = /etc/samba/dadi-share-legacy.conf ] || fail "legacy layout does not get the legacy share"
+[ "$(stat -c '%U %a' /var/home/dadi)" = 'dadi 700' ] || fail "legacy dadi home is not dadi 0700"
+
+mkdir -m 2775 /var/home/box
+chgrp box /var/home/box
+mv /var/home/dadi/Inbox /var/home/box/Inbox
+ln -s /var/home/box/Inbox /var/home/dadi/Inbox
+/usr/libexec/dadi/ensure-home.sh >/dev/null
+[ "$(stat -c '%U %G %a' /var/home/box)" = 'root box 2775' ] || fail "box tree is not root:box 2775"
+for folder in Inbox School Projects Documents Photos Videos; do
+  [ -d "/var/home/box/$folder" ] || fail "box tree lacks $folder"
+done
+[ "$(readlink /run/dadi-share.conf)" = /etc/samba/dadi-share-box.conf ] || fail "box layout does not get the box share"
+[ "$(stat -c '%a' /var/home/dadi)" = 711 ] || fail "dadi home is not traversable for the compat symlinks"
+runuser -u dadi -- sh -c 'umask 022; mkdir /var/home/box/School/course; touch /var/home/box/School/course/notes.md'
+[ "$(stat -c '%G' /var/home/box/School/course/notes.md)" = box ] || fail "a file dadi makes in the tree is not group box"
+getfacl -cp /var/home/box/School/course/notes.md | grep -qx 'mask::rw-' || fail "a file dadi makes in the tree is not group-writable under umask 022"
+[ "$(stat -c '%a' /var/home/box/School/course)" = 2775 ] || fail "a folder dadi makes in the tree is not 2775"
+
+rm -rf /var/home/box /var/home/dadi
+/usr/libexec/dadi/ensure-home.sh >/dev/null
+[ -d /var/home/box/Inbox ] && [ ! -e /var/home/dadi/Inbox ] || fail "a fresh disk does not get the box tree"
 echo "image-access: ok"

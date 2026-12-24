@@ -61,3 +61,11 @@ for folder in "${HOME_FOLDERS[@]}"; do
   fi
 done
 ln -sfn /etc/samba/dadi-share-box.conf /run/dadi-share.conf
+
+# BRIDGE: after the live move, links stored as file:///var/home/dadi/<folder>/... reach the box tree
+# through symlinks in the dadi home, which the owner's /fs and shells must pass through (traverse
+# only: nothing in the dadi home is listable). Removal step: when the migration plan removes those
+# symlinks, delete this block.
+if [ -L "$DADI_HOME/Inbox" ]; then
+  chmod 0711 "$DADI_HOME"
+fi
