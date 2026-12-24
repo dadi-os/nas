@@ -1,5 +1,5 @@
 [Unit]
-Description=Ensure dadi home directory exists
+Description=Ensure the box tree and the dadi home exist
 After=local-fs.target dadi-seed.service
 Before=getty@tty1.service
 

@@ -412,7 +412,7 @@ func (f *fsHost) handleMove(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleTrash is POST /fs/trash: moves a file or folder in the box tree to
-// ~/.trash/<yyyy-mm-dd>/<name>, adding " (2)" style suffixes on a clash. Nothing is deleted.
+// <box tree>/.trash/<yyyy-mm-dd>/<name>, adding " (2)" style suffixes on a clash. Nothing is deleted.
 func (f *fsHost) handleTrash(w http.ResponseWriter, r *http.Request) {
 	by, ok := fsCaller(w, r)
 	if !ok {
