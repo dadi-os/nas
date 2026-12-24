@@ -89,9 +89,10 @@ func newUserTerminalHost(host *hostRuntime, killGrace time.Duration) *terminalHo
 // tmuxCmd returns a tmux command on this server's socket, run as runAs on the appliance. On the
 // appliance new-session, the one command that can start the tmux server, runs in a transient
 // scope under dadi-terminals.slice, so the server and every shell and build under it are capped
-// apart from nas.service and an OOM kills a build, not Nas.
+// apart from nas.service and an OOM kills a build, not Nas. -u makes tmux print tabs and
+// non-ASCII paths as they are whatever the locale (without a UTF-8 one it prints them as "_").
 func (t *terminalHost) tmuxCmd(args ...string) *exec.Cmd {
-	full := append([]string{"-S", t.socket}, args...)
+	full := append([]string{"-u", "-S", t.socket}, args...)
 	if !t.host.switchUser {
 		return exec.Command("tmux", full...)
 	}

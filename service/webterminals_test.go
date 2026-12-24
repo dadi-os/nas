@@ -61,7 +61,7 @@ func TestTmuxConnStreamsInputOutputResizeAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	list, err := st.List()
-	if err != nil || list[id].Busy {
+	if state, ok := list[id]; err != nil || !ok || state.Busy {
 		t.Fatalf("%v %v", list, err)
 	}
 	conn, err := st.Attach(id, 100, 30)
@@ -154,6 +154,9 @@ func TestTypingIntoAShellSendsItsBytesAndPausesNothing(t *testing.T) {
 }
 
 func TestUserTabsAndHelpersRunOnSeparateTmuxServers(t *testing.T) {
+	// No UTF-8 locale, as under CI and a bare systemd unit: tmux must still print List's tabs.
+	t.Setenv("LANG", "")
+	t.Setenv("LC_ALL", "C")
 	th, mux := testTerminalEnv(t)
 	runner, err := helpers.NewRunner(t.TempDir(), "http://unused", helpers.Workspace{Home: t.TempDir(), AsDadi: func(fn func() error) error { return fn() }}, nil, func(helpers.Report) {})
 	if err != nil {

@@ -516,7 +516,7 @@ func TestTmuxCmdSlice(t *testing.T) {
 	host := &hostRuntime{tmuxSocket: "/run/dadi/tmux.sock", switchUser: true}
 	th := newTerminalHost(host, 30*time.Second)
 	create := strings.Join(th.tmuxCmd("new-session", "-d", "-s", "t1").Args, " ")
-	if !strings.HasPrefix(create, "systemd-run --scope") || !strings.Contains(create, "--slice=dadi-terminals.slice") || !strings.Contains(create, "runuser -u dadi -- tmux -S /run/dadi/tmux.sock new-session") {
+	if !strings.HasPrefix(create, "systemd-run --scope") || !strings.Contains(create, "--slice=dadi-terminals.slice") || !strings.Contains(create, "runuser -u dadi -- tmux -u -S /run/dadi/tmux.sock new-session") {
 		t.Fatalf("new-session argv: %s", create)
 	}
 	list := strings.Join(th.tmuxCmd("ls").Args, " ")
@@ -524,18 +524,18 @@ func TestTmuxCmdSlice(t *testing.T) {
 		t.Fatalf("ls argv: %s", list)
 	}
 	host.switchUser = false
-	if got := strings.Join(th.tmuxCmd("new-session").Args, " "); got != "tmux -S /run/dadi/tmux.sock new-session" {
+	if got := strings.Join(th.tmuxCmd("new-session").Args, " "); got != "tmux -u -S /run/dadi/tmux.sock new-session" {
 		t.Fatalf("dev argv: %s", got)
 	}
 
 	host.switchUser = true
 	host.userTmuxSocket, host.owner, host.shared = "/run/dadi/user/tmux.sock", "ankur", true
 	user := strings.Join(newUserTerminalHost(host, time.Second).tmuxCmd("new-session").Args, " ")
-	if !strings.Contains(user, "--slice=dadi-terminals.slice") || !strings.Contains(user, "runuser -u ankur -- tmux -S /run/dadi/user/tmux.sock new-session") {
+	if !strings.Contains(user, "--slice=dadi-terminals.slice") || !strings.Contains(user, "runuser -u ankur -- tmux -u -S /run/dadi/user/tmux.sock new-session") {
 		t.Fatalf("user new-session argv: %s", user)
 	}
 	host.shared = false
-	if bridge := strings.Join(newUserTerminalHost(host, time.Second).tmuxCmd("ls").Args, " "); !strings.HasPrefix(bridge, "runuser -u dadi -- tmux -S /run/dadi/user/tmux.sock") {
+	if bridge := strings.Join(newUserTerminalHost(host, time.Second).tmuxCmd("ls").Args, " "); !strings.HasPrefix(bridge, "runuser -u dadi -- tmux -u -S /run/dadi/user/tmux.sock") {
 		t.Fatalf("user tabs under the BRIDGE layout run as dadi: %s", bridge)
 	}
 }

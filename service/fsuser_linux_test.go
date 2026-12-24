@@ -84,8 +84,12 @@ func TestAsFSUserWritesThroughItsSupplementaryGroup(t *testing.T) {
 	if err := os.Chown(tree, 0, shared); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(tree, 0o2770); err != nil {
+	// Go's FileMode carries setgid as os.ModeSetgid; a raw 0o2000 bit is dropped by os.Chmod.
+	if err := os.Chmod(tree, 0o770|os.ModeSetgid); err != nil {
 		t.Fatal(err)
+	}
+	if fi, err := os.Stat(tree); err != nil || fi.Mode()&os.ModeSetgid == 0 {
+		t.Fatalf("tree is not setgid: %v %v", fi.Mode(), err)
 	}
 
 	var member, outsider error
