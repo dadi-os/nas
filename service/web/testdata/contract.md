@@ -14,7 +14,7 @@ Workspace (a profile) -> Tab. There are no groups. Two kinds of workspace share 
 | DELETE | `/web/workspaces/{id}` | | 200 `{}` (`workspace_deleted.json`); deletes its tabs and profile folder | not_found, workspace_system_owned, internal_error |
 | POST | `/web/workspaces/{id}/tabs` | `TabCreate` | 201 `Tab` | invalid_request, not_found, workspace_system_owned |
 | GET | `/web/agent-workspaces` | | `AgentWorkspaceList` (`agent_workspaces.json`): every agent workspace, live or not | |
-| DELETE | `/web/agent-workspaces/{agent_id}` | | 200 `AgentWorkspaceRemoval` (`agent_workspace_removed.json`): `removed` false when the agent had none (idempotent). Hath's call, not the client's: it halts the agent's browser tasks, then deletes the workspace, tabs, cookies, sign-ins and profile folder | internal_error |
+| DELETE | `/web/agent-workspaces/{agent_id}` | | 200 `AgentWorkspaceRemoval` (`agent_workspace_removed.json`): `removed` false when the agent had none (idempotent). Hath's call, not the client's: it stops every helper task of the agent, of both kinds, closing their tabs and shells, then deletes the workspace, tabs, cookies, sign-ins and profile folder | internal_error |
 | GET | `/web/tabs/{id}` | | `TabDetail` (`prompts` is `[]` until prompts exist) | not_found |
 | PATCH | `/web/tabs/{id}` | `TabPatch` | `TabPatched` (`reopened` false for in-place edits) | invalid_request, not_found, workspace_system_owned |
 | DELETE | `/web/tabs/{id}` | | 204; forced close (`Target.closeTarget`, no beforeunload) and removal | not_found |
@@ -102,17 +102,17 @@ Replaces the helper lifecycle (pause, resume, hand back, ask, asleep, idle, stop
 - **Memory.** When admission finds the browsers' pool full it first freezes Ankur's least recently used tabs, then stops workspaces with no live tab, then closes the least recently used agent tab no helper is working on (`web_tab_evicted`); a steer is never rejected for that. When every agent tab is working the new steer fails `busy` (409) with the message `browser is full`.
 - **Size.** Every tab uses the browser-wide default viewport, 1920 by 1080 at dpr 1; there is no client viewport API, no `viewport` input event, no resize guard. Clients scale to fit.
 - **`Tab.domain`** is the host name of `url` (omitted for `about:blank`), `Tab.created_by` is `agent:<id>` for an agent's tab.
-- **`Tab.driving`** `{task, since, instruction}` is present while a helper works on the tab: `task` is `task/browser/<run id>`, `since` when the run started, `instruction` the steer cut to 500 characters. It is not stored (a restart clears it) and it never bumps `rev`; it travels in the tree, `GET /web/tabs/{id}` and `tab_state`.
+- **`Tab.driving`** `{task, since, instruction}` is present while a helper works on the tab: `task` is `task/browser/<task id>`, `since` when the stretch of work started, `instruction` the steer cut to 500 characters. It is not stored (a restart clears it) and it never bumps `rev`; it travels in the tree, `GET /web/tabs/{id}` and `tab_state`.
 
 ### Routes of the browser helper (on Nas, not under /web)
+The browser helper is a helper task like the terminal one (see "One kind of helper" below): the same routes, statuses and report states.
+
 | Method | Path | Body | Success | Errors |
 | --- | --- | --- | --- | --- |
-| POST | `/tasks/browser` | `{agent_id, message, tab?}` | 200 `{tab, task}` at once. Without `tab` a new tab opens in the agent's workspace (made on first use); with a live `tab` of that agent its helper is steered. The run's result comes later as a report | invalid_request, `tab_gone` (404: the tab expired, was evicted or closed; steer again without `tab`), `tab_working` (409: a run is still working on it), busy (409, `browser is full`) |
-| GET | `/tasks/browser/tabs?agent_id=` | | 200 `{tabs: [{tab, domain, title, url, minutes_since_use, working}]}`, the agent's open tabs | invalid_request |
-| POST | `/tasks/browser/{id}/interrupt` | | 200 task view. The run stops after the action it is in completes; its result to the agent is `interrupted by Ankur`. Thaali's hover sign uses it, nothing else does | not_found, conflict (409: the run is not working) |
-| GET | `/tasks`, `/tasks/browser/{id}`, `/tasks/browser/{id}/log`, `/tasks/usage` | | as before; a browser view has `status` `working` or `finished` and `tab` | |
-
-A browser run is one atomic job on one tab: `working`, then `finished`. Its report (`GET /tasks` `last_report`, and the `helper_report` event) has `state` `done`, `did_not_finish` (the step ceiling, 60 by default), `interrupted`, `failed` or `needs` (what only the agent can supply: `needs: 2FA code`, `captcha shown`), `text` of about 600 characters, `tab`, `detail` (a file path when the answer was longer) and `hosts`. Terminal tasks keep their own states and routes.
+| POST | `/tasks/browser` | `{agent_id, message, tab?}` | 201 the task's view (with `task` and `tab`) at once. Without `tab` a new task opens a new tab in the agent's workspace (made on first use); with `tab` held by one of the agent's tasks, awake or asleep, that task is steered (an asleep one wakes in a new tab when its tab is gone); with an open tab of the agent no task holds, a new task takes it. The result comes later as a report | invalid_request, `tab_gone` (404: a tab no task held, expired, evicted or closed; start again without `tab`), `not_your_tab` (403), busy (409, `browser is full`), `web_unavailable` (503) |
+| GET | `/tasks/browser/tabs?agent_id=` | | 200 `{tabs: [{tab, domain, title, url, minutes_since_use, working}]}`, the agent's open tabs | invalid_request, `web_unavailable` |
+| POST | `/tasks/browser/{id}/interrupt` | | 200 task view. The loop stops after the action it is in completes; its report is `interrupted` | not_found, conflict (409: the task is not working) |
+| GET | `/tasks`, `/tasks/browser/{id}`, `/tasks/browser/{id}/log`, `/tasks/usage` | | as for every task | |
 
 ## Local tabs and sync (2026-12-17; additive, no schema change)
 **Local tabs** (`where: "local"`) are pointers: the box stores `url`, `title`, `favicon_url`, `scroll {x,y}`, `history` (at most 20 `{url, title?}`, oldest first) with `history_index`, `last_opened_at`, and the usual `pinned`, `order`, `workspace_id`. Fixtures: `tab_local.json`, `tab_create_local.json`, `tab_local_patch.json`, `workspace_create_local.json`. They live in the same flat tree as box tabs. `state` is always `frozen`, `snapshot_version` 0. There is no `lit_on`: Nas does not know which device runs a page. Agent workspaces never get local tabs (create, move into, or seed: 403 `workspace_system_owned`), and agent tabs are never local. No Chromium is ever started for a local tab.
@@ -208,6 +208,7 @@ Structural commits still publish `web_changed {rev}` to everyone; it stays the r
 ## Helper terminals work like browser runs (2026-12-24 night; the `paused` value is removed)
 - `tab.terminal.helper` is `working`, `idle` or `asking` (no `paused`: typing into a helper's shell no longer pauses it). While it is `working` the terminal tab also carries `driving` `{task: "task/terminal/<id>", since, instruction}`, the browser's field, in the tree and in `tab_state`; `driving.task` is what `POST /tasks/terminal/{id}/interrupt` takes (409 `conflict` when the task is not working, as for `/tasks/browser/{id}/interrupt`). It can lag the task by up to the 2-second terminal reconcile.
 - Helper reports gain state `interrupted` for terminal tasks. The task routes `pause`, `resume` and `stop` are gone.
+- `tab.terminal.helper` and `driving` follow the statuses of "One kind of helper" below.
 
 ## Folders and tabs mingle at the top of a workspace (2026-12-24 night; additive, inside schema 4)
 - `Folder` gains `pinned` (bool, always present): the tier the folder sits in. `FolderCreate` gains `pinned?`; `FolderPatch` gains `pinned?` and `after?`.
@@ -227,4 +228,12 @@ Structural commits still publish `web_changed {rev}` to everyone; it stays the r
 ## 2026-12-24: terminal command history
 
 No route, field or event changes. A terminal tab's shell keeps its command history in a file named by the tab id under `$DADI_STATE_DIR/web/terminal-history/`, so it survives closing the tab, viewer reconnects, a fresh shell after the shell ended, and a box reboot. It is removed when the tab is deleted, when an unpinned terminal tab expires, and when its workspace is deleted (which now also ends the user's terminal sessions in that workspace).
+
+## One kind of helper (2026-12-24 night; Hath-facing, no tree change)
+Browser and terminal helpers are one thing: one loop, one set of statuses and report states, one route family `/tasks/{kind}/...` with the same request and response shapes, and the resource (a tab, a shell) behind it. The README (Tasks) is the full contract.
+- **Statuses** `working | idle | asking | asleep`. A browser task is no longer `finished`; a terminal task is no longer `stopped`.
+- **Report states** `done | needs | failed | did_not_finish | interrupted` for both kinds. `needs_input` is now `needs` and `stopped` is now `interrupted`; reports stored by the earlier Nas are renamed at load and keep their time.
+- **Steers** to a working task of either kind queue and join before its next step; `tab_working` is gone. Only the owner steers a task: any other agent gets 403 `not_your_task`.
+- **Halt** (`POST /tasks/{kind}/{id}/halt`, BRIDGE for Hath) interrupts and closes the task's resource and leaves it `asleep`.
+- `Tab.driving.task` is `task/browser/<task id>`: a browser task keeps its id across steers on its tab.
 
