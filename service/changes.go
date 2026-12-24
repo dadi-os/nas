@@ -152,7 +152,7 @@ func (b *changeBus) subscribe(v4 bool) (chan struct{}, chan []byte, chan struct{
 // handleEvents is GET /events: a Server-Sent Events stream that emits {"type":"changed"}
 // whenever a browser, terminal or task changes (see affectsSessions), and each helper report
 // as {"type":"helper_report", …}, plus the web tree's web_changed, tab_state and prompt events.
-// ?v=4 opts in to the events that only schema 4 clients can read: tab_state of a terminal or file
+// A web_changed follows the patch events of its commit. ?v=4 opts in to the events that only schema 4 clients can read: tab_state of a terminal or file
 // tab (see web.V4Only). Without it the stream carries exactly what it carried before schema 4.
 func (b *changeBus) handleEvents(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
@@ -184,6 +184,14 @@ func (b *changeBus) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case <-signals:
 			fmt.Fprintf(w, "data: {\"type\":\"changed\",\"at\":%q}\n\n", time.Now().UTC().Format(time.RFC3339Nano))
 		case <-webSignals:
+			for queued := true; queued; {
+				select {
+				case raw := <-reports:
+					fmt.Fprintf(w, "data: %s\n\n", raw)
+				default:
+					queued = false
+				}
+			}
 			b.mu.Lock()
 			rev, at := b.webRev, b.webAt
 			b.mu.Unlock()

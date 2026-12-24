@@ -484,10 +484,14 @@ func (s *Store) commit(fn func(t *Tree) error) error {
 		slog.Error("write web tree failed", "code", LogTreeWriteFailed, "err", err)
 		return internal("write tree: %v", err)
 	}
+	events := patchEvents(s.tree, next)
 	s.tree = next
 	if s.dirty != nil {
 		s.dirty.Stop()
 		s.dirty = nil
+	}
+	for _, e := range events {
+		s.sink.Publish(e)
 	}
 	s.sink.TreeChanged(next.Rev, s.now())
 	return nil

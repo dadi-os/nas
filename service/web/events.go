@@ -76,12 +76,17 @@ type TabStateEvent struct {
 
 // V4Only reports whether a published event is for the subscribers that opted in to schema 4
 // (GET /events?v=4) alone: the tab_state of a tab that is not a web tab, which a client that
-// predates schema 4 cannot place.
+// predates schema 4 cannot place, and the patch events.
 //
 // BRIDGE: delete with TreeSchema3; every subscriber then gets every event.
 func V4Only(event any) bool {
-	e, ok := event.(TabStateEvent)
-	return ok && e.Kind != ""
+	switch e := event.(type) {
+	case TabStateEvent:
+		return e.Kind != ""
+	case patchEvent:
+		return true
+	}
+	return false
 }
 
 // WorkspaceSyncChangedEvent says a workspace's sync blob was written (Version is the new one) or

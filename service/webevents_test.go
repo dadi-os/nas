@@ -181,3 +181,30 @@ func TestNonWebTabStateReachesOnlySubscribersThatOptedInToV4(t *testing.T) {
 		t.Fatalf("an old client was sent a terminal tab's state: %s", ev)
 	}
 }
+
+func TestPatchEventsReachOnlyV4SubscribersAndADroppedOneLeavesARevGap(t *testing.T) {
+	bus := newChangeBus()
+	_, old, _, unsubscribeOld := bus.subscribe(false)
+	defer unsubscribeOld()
+	_, current, _, unsubscribeCurrent := bus.subscribe(true)
+	defer unsubscribeCurrent()
+	for rev := int64(1); rev <= changesReportBuffer+10; rev++ {
+		bus.Publish(&web.RemoveEvent{PatchHeader: web.PatchHeader{Type: web.EventTabRemove, Rev: rev, Part: 1, Parts: 1}, ID: "t-00000001"})
+		bus.TreeChanged(rev, time.Now())
+	}
+	if len(old) != 0 {
+		t.Fatalf("an old client was sent %d patch events", len(old))
+	}
+	if len(current) != changesReportBuffer {
+		t.Fatalf("buffered %d, want %d", len(current), changesReportBuffer)
+	}
+	var last struct{ Rev int64 }
+	for len(current) > 0 {
+		if err := json.Unmarshal(<-current, &last); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if last.Rev >= bus.webRev {
+		t.Fatalf("the last patch %d is not behind web_changed %d: the loss would go unseen", last.Rev, bus.webRev)
+	}
+}
