@@ -40,6 +40,8 @@ const (
 	CodeTerminalBusy = "terminal_busy"
 	// CodeFolderIDConflict is 409: a folder id the caller made is already the id of a folder in another workspace.
 	CodeFolderIDConflict = "folder_id_conflict"
+	// CodeTabInFolder is 409: pinned false was asked of a tab that is, or is moving, into a folder; a tab in a folder is always pinned.
+	CodeTabInFolder = "tab_in_folder"
 	// CodeFolderNotEmpty is 409: the folder still holds tabs; move or close them first.
 	CodeFolderNotEmpty = "folder_not_empty"
 	// CodeTabNotTerminal is 409: the route needs a terminal tab.

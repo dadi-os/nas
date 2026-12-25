@@ -47,10 +47,10 @@ func TestTreeWithoutVersionIsTheSchema3ShapeAndV4IsFull(t *testing.T) {
 		}
 		ids = append(ids, tab.ID)
 	}
-	if want := []string{pinned.ID, root.ID, inFolder.ID}; strings.Join(ids, ",") != strings.Join(want, ",") {
+	if want := []string{pinned.ID, inFolder.ID, root.ID}; strings.Join(ids, ",") != strings.Join(want, ",") {
 		t.Fatalf("tabs %v, want %v", ids, want)
 	}
-	if tree.Tabs[0].Order != 0 || tree.Tabs[1].Order != 0 || tree.Tabs[2].Order != 1 {
+	if tree.Tabs[0].Order != 0 || tree.Tabs[1].Order != 1 || tree.Tabs[2].Order != 0 {
 		t.Fatalf("orders %d %d %d", tree.Tabs[0].Order, tree.Tabs[1].Order, tree.Tabs[2].Order)
 	}
 	if len(tree.Workspaces) != 3 || tree.Workspaces[0].ID != ws.ID || tree.Workspaces[1].ID != other.ID {
@@ -127,17 +127,16 @@ func TestSchema3RenumbersRootTabsThatShareAnOrderWithFolders(t *testing.T) {
 	h := newHarness(t)
 	ws := h.workspace(t, "w")
 	a := h.tab(t, ws.ID, "https://a.example")
-	f, _, _ := h.CreateFolder(ws.ID, FolderCreate{Name: "f", After: &a.ID})
-	b, _ := h.CreateTab(ws.ID, TabCreate{URL: "https://b.example", After: &f.ID})
+	f, _, _ := h.CreateFolder(ws.ID, FolderCreate{Name: "f"})
+	b := h.tab(t, ws.ID, "https://b.example")
 	inside, _ := h.CreateTab(ws.ID, TabCreate{URL: "https://c.example", FolderID: f.ID})
-	pf, _, _ := h.CreateFolder(ws.ID, FolderCreate{Name: "p", Pinned: true})
-	pinned, _ := h.CreateTab(ws.ID, TabCreate{URL: "https://p.example", Pinned: true, After: &pf.ID})
+	pinned, _ := h.CreateTab(ws.ID, TabCreate{URL: "https://p.example", Pinned: true, After: &f.ID})
 	old := h.Tree().Schema3()
 	got := map[string]int{}
 	for _, tab := range old.Tabs {
 		got[tab.ID] = tab.Order
 	}
-	want := map[string]int{pinned.ID: 0, a.ID: 0, b.ID: 1, inside.ID: 2}
+	want := map[string]int{pinned.ID: 0, inside.ID: 1, a.ID: 0, b.ID: 1}
 	if len(got) != len(want) {
 		t.Fatalf("tabs %v", got)
 	}

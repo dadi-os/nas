@@ -339,8 +339,8 @@ func setItemOrder(i *item, n int) {
 }
 
 // siblings is the ordered set a tab or folder of workspace sits in, leaving out skip. At the root
-// ("" folder) it is the tabs and the folders of one pinned tier, which share one order space; in a
-// folder it is that folder's tabs, whatever their pinned flag.
+// ("" folder) it is the tabs of one pinned tier and, in the pinned tier, the folders, which share
+// one order space; in a folder it is that folder's tabs.
 func (t *Tree) siblings(workspace, folder string, pinned bool, skip string) []*item {
 	var out []*item
 	for i := range t.Tabs {
@@ -348,9 +348,9 @@ func (t *Tree) siblings(workspace, folder string, pinned bool, skip string) []*i
 			out = append(out, &item{tab: tab})
 		}
 	}
-	if folder == "" {
+	if folder == "" && pinned {
 		for i := range t.Folders {
-			if f := &t.Folders[i]; f.ID != skip && f.WorkspaceID == workspace && f.Pinned == pinned {
+			if f := &t.Folders[i]; f.ID != skip && f.WorkspaceID == workspace {
 				out = append(out, &item{folder: f})
 			}
 		}
@@ -439,9 +439,6 @@ func (s *Store) view(t Tree) Tree {
 		a, b := out.Folders[i], out.Folders[j]
 		if a.WorkspaceID != b.WorkspaceID {
 			return wsPos[a.WorkspaceID] < wsPos[b.WorkspaceID]
-		}
-		if a.Pinned != b.Pinned {
-			return a.Pinned
 		}
 		return a.Order < b.Order
 	})
@@ -1109,7 +1106,8 @@ func (s *Store) CreateTabOnce(workspace string, req TabCreate, createdBy string)
 			return err
 		}
 		now := s.now().UTC()
-		tab := s.newTab(t, workspace, req.URL, req.Pinned, now)
+		pinned := req.Pinned || req.FolderID != ""
+		tab := s.newTab(t, workspace, req.URL, pinned, now)
 		if req.ID != "" {
 			tab.ID = req.ID
 		}
@@ -1124,7 +1122,7 @@ func (s *Store) CreateTabOnce(workspace string, req TabCreate, createdBy string)
 			}
 			tab.Path, tab.ViewState, tab.TerminalID = req.Path, req.ViewState, req.TerminalID
 			tab.LastOpenedAt = &now
-			if req.Pinned {
+			if pinned {
 				home := req.Path
 				if kind == KindTerminal {
 					home = fileDir(req.Cwd)
@@ -1223,9 +1221,31 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 			return invalid("a web tab's title is its page's; only file and terminal tabs are renamed")
 		}
 		now := s.now().UTC()
+		destination := tab.WorkspaceID
+		if req.WorkspaceID != nil {
+			destination = *req.WorkspaceID
+		}
+		folder := tab.FolderID
+		if destination != tab.WorkspaceID {
+			folder = ""
+		}
+		if req.FolderID != nil {
+			folder = *req.FolderID
+		}
+		if folder != "" {
+			if f := t.folder(folder); f == nil || f.WorkspaceID != destination {
+				return invalid("folder %s is not a folder of workspace %s", folder, destination)
+			}
+		}
 		pinned := tab.Pinned
 		if req.Pinned != nil {
 			pinned = *req.Pinned
+		}
+		if folder != "" {
+			if req.Pinned != nil && !*req.Pinned {
+				return Error{409, CodeTabInFolder, "tab " + id + " is in a folder and stays pinned; move it out of the folder to unpin it"}
+			}
+			pinned = true
 		}
 		if (req.PinnedURL != nil && tab.Kind != KindWeb && tab.Kind != "") || (req.PinnedPath != nil && tab.Kind != KindFile) || (req.PinnedCwd != nil && tab.Kind != KindTerminal) {
 			return invalid("the bookmark field does not belong to a %s tab", tab.Kind)
@@ -1256,22 +1276,6 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 			return invalid("pinning a terminal tab whose directory is not known needs pinned_cwd")
 		}
 		movedLocal := false
-		destination := tab.WorkspaceID
-		if req.WorkspaceID != nil {
-			destination = *req.WorkspaceID
-		}
-		folder := tab.FolderID
-		if destination != tab.WorkspaceID {
-			folder = ""
-		}
-		if req.FolderID != nil {
-			folder = *req.FolderID
-		}
-		if folder != "" {
-			if f := t.folder(folder); f == nil || f.WorkspaceID != destination {
-				return invalid("folder %s is not a folder of workspace %s", folder, destination)
-			}
-		}
 		if destination != tab.WorkspaceID && !isWebTab(*tab) {
 			return invalid("a %s tab does not change workspace", tab.Kind)
 		}
@@ -2032,16 +2036,16 @@ func (s *Store) CreateFolder(workspace string, req FolderCreate) (Folder, bool, 
 		if err := s.refuseDeleting(workspace); err != nil {
 			return err
 		}
-		f := Folder{ID: req.ID, WorkspaceID: workspace, Name: name, Pinned: req.Pinned}
+		f := Folder{ID: req.ID, WorkspaceID: workspace, Name: name}
 		if f.ID == "" {
 			f.ID = newID("f", t.hasID)
 		}
-		index, err := placeAfter(t.siblings(workspace, "", f.Pinned, ""), req.After)
+		index, err := placeAfter(t.siblings(workspace, "", true, ""), req.After)
 		if err != nil {
 			return err
 		}
 		t.Folders = append(t.Folders, f)
-		insertAt(t.siblings(workspace, "", f.Pinned, f.ID), &item{folder: t.folder(f.ID)}, index, setItemOrder)
+		insertAt(t.siblings(workspace, "", true, f.ID), &item{folder: t.folder(f.ID)}, index, setItemOrder)
 		id = f.ID
 		return nil
 	})
@@ -2054,7 +2058,7 @@ func (s *Store) CreateFolder(workspace string, req FolderCreate) (Folder, bool, 
 // UpdateFolder renames or reorders a folder. A request that changes nothing commits
 // nothing and does not bump rev.
 func (s *Store) UpdateFolder(id string, req FolderPatch) (Folder, error) {
-	if req.Name == nil && req.Order == nil && req.Pinned == nil && req.After == nil {
+	if req.Name == nil && req.Order == nil && req.After == nil {
 		return Folder{}, invalid("nothing to change")
 	}
 	if req.Order != nil && req.After != nil {
@@ -2078,27 +2082,18 @@ func (s *Store) UpdateFolder(id string, req FolderPatch) (Folder, error) {
 			return err
 		}
 		before := slices.Clone(t.Folders)
-		pinnedBefore := f.Pinned
 		if req.Name != nil {
 			f.Name = name
 		}
-		after := req.After
-		if req.Pinned != nil && *req.Pinned != f.Pinned {
-			f.Pinned = *req.Pinned
-			if after == nil && req.Order == nil && !f.Pinned {
-				empty := ""
-				after = &empty
-			}
-		}
-		if req.Order != nil || req.After != nil || f.Pinned != pinnedBefore {
-			sibs := t.siblings(f.WorkspaceID, "", f.Pinned, id)
+		if req.Order != nil || req.After != nil {
+			sibs := t.siblings(f.WorkspaceID, "", true, id)
 			index := len(sibs)
 			if req.Order != nil {
 				index = *req.Order
 				if index < 0 || index > len(sibs) {
 					return invalid("order must be between 0 and %d", len(sibs))
 				}
-			} else if index, err = placeAfter(sibs, after); err != nil {
+			} else if index, err = placeAfter(sibs, req.After); err != nil {
 				return err
 			}
 			insertAt(sibs, &item{folder: f}, index, setItemOrder)

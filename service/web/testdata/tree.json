@@ -192,7 +192,7 @@
   },
   {
    "workspace_id": "w-11111111",
-   "pinned": false,
+   "pinned": true,
    "where": "box",
    "state": "frozen",
    "loading": false,
@@ -208,12 +208,12 @@
    "kind": "web",
    "folder_id": "f-b0000001",
    "order": 0,
-   "domain": "school.example",
-   "expires_at": "2026-12-18T01:00:00Z"
+   "pinned_url": "https://school.example/syllabus",
+   "domain": "school.example"
   },
   {
    "workspace_id": "w-11111111",
-   "pinned": false,
+   "pinned": true,
    "where": "box",
    "state": "frozen",
    "loading": false,
@@ -229,6 +229,7 @@
    "kind": "file",
    "folder_id": "f-b0000001",
    "order": 1,
+   "pinned_path": "file:///var/home/dadi/Projects/course/notes.md",
    "path": "file:///var/home/dadi/Projects/course/notes.md",
    "view_state": {
     "scroll": {
@@ -244,7 +245,7 @@
   },
   {
    "workspace_id": "w-11111111",
-   "pinned": false,
+   "pinned": true,
    "where": "box",
    "state": "live",
    "loading": false,
@@ -260,6 +261,7 @@
    "kind": "terminal",
    "folder_id": "f-b0000001",
    "order": 2,
+   "pinned_cwd": "/home/dadi/Projects/site",
    "terminal_id": "term-1",
    "terminal": {"alive": true, "busy": false, "cwd": "/home/dadi/Projects/site"}
   },
@@ -313,15 +315,13 @@
    "id": "f-b0000001",
    "workspace_id": "w-11111111",
    "name": "Course project",
-   "pinned": true,
    "order": 1
   },
   {
    "id": "f-b0000002",
    "workspace_id": "w-11111111",
    "name": "Scratch",
-   "pinned": false,
-   "order": 1
+   "order": 2
   }
  ]
 }

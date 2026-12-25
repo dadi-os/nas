@@ -125,7 +125,7 @@ func TestTabsMoveBetweenFoldersAndOrderIsPerFolder(t *testing.T) {
 		t.Fatalf("%+v %v", a, err)
 	}
 	b, _ := h.CreateTab(ws.ID, TabCreate{URL: "https://b.example", FolderID: f1.ID})
-	if b.Order != 1 || root.Order != 2 {
+	if b.Order != 1 || root.Order != 0 {
 		t.Fatalf("orders %d %d", b.Order, root.Order)
 	}
 	moved, err := h.PatchTab(a.ID, TabPatch{FolderID: &f2.ID})
@@ -165,7 +165,7 @@ func TestTabKindValidation(t *testing.T) {
 	f := h.folder(t, ws.ID, "f")
 	file, err := h.CreateTab(ws.ID, TabCreate{Kind: KindFile, Path: "file:///var/home/dadi/Projects/a.md", FolderID: f.ID, Title: "a.md",
 		ViewState: &FileViewState{Mode: ModeEdit, Cursor: &Cursor{Line: 2, Col: 1}}})
-	if err != nil || file.Kind != KindFile || file.Where != WhereBox || file.ExpiresAt == nil || file.LastOpenedAt == nil || file.URL != "" {
+	if err != nil || file.Kind != KindFile || file.Where != WhereBox || !file.Pinned || file.ExpiresAt != nil || file.LastOpenedAt == nil || file.URL != "" {
 		t.Fatalf("%+v %v", file, err)
 	}
 	if _, err := h.CreateTab(ws.ID, TabCreate{Kind: KindTerminal, TerminalID: "term-1"}); err != nil {
@@ -219,18 +219,16 @@ func TestPointerTabsSurviveARestartAndExpireLikeLocalTabs(t *testing.T) {
 	h := openHarness(t, dir, clock)
 	ws := h.workspace(t, "w")
 	f := h.folder(t, ws.ID, "f")
-	if _, err := h.CreateTab(ws.ID, TabCreate{Kind: KindFile, Path: "/a", FolderID: f.ID}); err != nil {
+	h.tab(t, ws.ID, "https://a.example")
+	if _, err := h.CreateTab(ws.ID, TabCreate{Kind: KindFile, Path: "/a"}); err != nil {
 		t.Fatal(err)
 	}
-	web := h.tab(t, ws.ID, "https://a.example")
 	clock.t = clock.t.Add(40 * time.Hour)
 	gone, err := h.Sweep()
 	if err != nil || len(gone) != 2 {
 		t.Fatalf("an unpinned file tab expires with the web tab: %v %v", gone, err)
 	}
-	_ = web
-	pinned := true
-	kept, err := h.CreateTab(ws.ID, TabCreate{Kind: KindFile, Path: "/b", Pinned: pinned, FolderID: f.ID})
+	kept, err := h.CreateTab(ws.ID, TabCreate{Kind: KindFile, Path: "/b", FolderID: f.ID})
 	if err != nil || kept.PinnedPath != "/b" {
 		t.Fatalf("%+v %v", kept, err)
 	}
@@ -272,6 +270,8 @@ func TestFolderAndKindRoutes(t *testing.T) {
 		t.Fatalf("repeat create: %d", rec.Code)
 	}
 	a.expectError("POST", "/web/workspaces/"+ws+"/folders", `{"name":"x","parent_id":"f-0000000a"}`, 400, CodeInvalidRequest)
+	a.expectError("POST", "/web/workspaces/"+ws+"/folders", `{"name":"x","pinned":true}`, 400, CodeInvalidRequest)
+	a.expectError("PATCH", "/web/folders/f-0000000a", `{"pinned":false}`, 400, CodeInvalidRequest)
 	var tab Tab
 	if rec := a.call("POST", "/web/workspaces/"+ws+"/tabs", `{"kind":"file","path":"file:///var/home/dadi/Projects/a.go","folder_id":"f-0000000a"}`, &tab); rec.Code != 201 || tab.Kind != KindFile {
 		t.Fatalf("%d %+v", rec.Code, tab)
@@ -279,6 +279,7 @@ func TestFolderAndKindRoutes(t *testing.T) {
 	a.expectError("POST", "/web/tabs/"+tab.ID+"/navigate", `{"url":"https://a.example/"}`, 409, CodeTabNotWeb)
 	a.expectError("POST", "/web/tabs/"+tab.ID+"/freeze", ``, 409, CodeTabNotWeb)
 	a.expectError("DELETE", "/web/folders/f-0000000a", ``, 409, CodeFolderNotEmpty)
+	a.expectError("PATCH", "/web/tabs/"+tab.ID, `{"pinned":false}`, 409, CodeTabInFolder)
 	var patched TabPatched
 	if rec := a.call("PATCH", "/web/tabs/"+tab.ID, `{"folder_id":""}`, &patched); rec.Code != 200 || patched.Tab.FolderID != "" {
 		t.Fatalf("%d %+v", rec.Code, patched)
@@ -302,13 +303,15 @@ func TestDamagedSchema4TreesAreRefused(t *testing.T) {
 	}
 	folder := `{"id":"f-00000001","workspace_id":"w-00000001","name":"F","order":0}`
 	cases := map[string]string{
-		"dangling folder":                    `{"schema":4,"rev":0,` + good + `,"folders":[],"tabs":[` + tab(`,"kind":"file","path":"/a","folder_id":"f-00000001"`) + `]}`,
-		"removed session kind":               `{"schema":4,"rev":0,` + good + `,"folders":[],"tabs":[` + tab(`,"kind":"session"`) + `]}`,
-		"duplicate folder order":             `{"schema":4,"rev":0,` + good + `,"folders":[` + folder + `,` + strings.Replace(strings.Replace(folder, "f-00000001", "f-00000002", 1), `"F"`, `"G"`, 1) + `],"tabs":[]}`,
-		"folder and root tab share an order": `{"schema":4,"rev":0,` + good + `,"folders":[` + folder + `],"tabs":[` + tab("") + `]}`,
-		"web with path":                      `{"schema":4,"rev":0,` + good + `,"folders":[],"tabs":[` + tab(`,"path":"/a"`) + `]}`,
-		"unknown tab field":                  `{"schema":4,"rev":0,` + good + `,"folders":[],"tabs":[` + tab(`,"nope":1`) + `]}`,
-		"unknown folder field":               `{"schema":4,"rev":0,` + good + `,"folders":[{"id":"f-00000001","workspace_id":"w-00000001","name":"F","order":0,"parent_id":"x"}],"tabs":[]}`,
+		"dangling folder":                           `{"schema":4,"rev":0,` + good + `,"folders":[],"tabs":[` + tab(`,"kind":"file","path":"/a","folder_id":"f-00000001"`) + `]}`,
+		"removed session kind":                      `{"schema":4,"rev":0,` + good + `,"folders":[],"tabs":[` + tab(`,"kind":"session"`) + `]}`,
+		"duplicate folder order":                    `{"schema":4,"rev":0,` + good + `,"folders":[` + folder + `,` + strings.Replace(strings.Replace(folder, "f-00000001", "f-00000002", 1), `"F"`, `"G"`, 1) + `],"tabs":[]}`,
+		"folder and pinned root tab share an order": `{"schema":4,"rev":0,` + good + `,"folders":[` + folder + `],"tabs":[` + strings.Replace(tab(`,"pinned_url":"https://a.example/"`), `"pinned":false`, `"pinned":true`, 1) + `]}`,
+		"unpinned tab in a folder":                  `{"schema":4,"rev":0,` + good + `,"folders":[` + folder + `],"tabs":[` + tab(`,"folder_id":"f-00000001"`) + `]}`,
+		"folder with pinned":                        `{"schema":4,"rev":0,` + good + `,"folders":[{"id":"f-00000001","workspace_id":"w-00000001","name":"F","order":0,"pinned":true}],"tabs":[]}`,
+		"web with path":                             `{"schema":4,"rev":0,` + good + `,"folders":[],"tabs":[` + tab(`,"path":"/a"`) + `]}`,
+		"unknown tab field":                         `{"schema":4,"rev":0,` + good + `,"folders":[],"tabs":[` + tab(`,"nope":1`) + `]}`,
+		"unknown folder field":                      `{"schema":4,"rev":0,` + good + `,"folders":[{"id":"f-00000001","workspace_id":"w-00000001","name":"F","order":0,"parent_id":"x"}],"tabs":[]}`,
 	}
 	for name, raw := range cases {
 		dir := t.TempDir()
@@ -354,7 +357,7 @@ func order(t *testing.T, h *harness, ws string) []string {
 	tree := h.Tree()
 	for _, f := range tree.Folders {
 		if f.WorkspaceID == ws {
-			all = append(all, entry{f.ID, f.Pinned, f.Order})
+			all = append(all, entry{f.ID, true, f.Order})
 		}
 	}
 	for _, tab := range tree.Tabs {
@@ -375,81 +378,95 @@ func order(t *testing.T, h *harness, ws string) []string {
 	return out
 }
 
-func TestFoldersAndRootTabsShareOneOrderPerTier(t *testing.T) {
+func TestFoldersAndPinnedRootTabsShareOneOrder(t *testing.T) {
 	h := newHarness(t)
 	ws := h.workspace(t, "w")
 	a := h.tab(t, ws.ID, "https://a.example")
-	f, _, err := h.CreateFolder(ws.ID, FolderCreate{Name: "f", After: &a.ID})
-	if err != nil || f.Order != 1 || f.Pinned {
+	pinned := true
+	p, err := h.PatchTab(h.tab(t, ws.ID, "https://p.example").ID, TabPatch{Pinned: &pinned})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, _, err := h.CreateFolder(ws.ID, FolderCreate{Name: "f", After: &p.Tab.ID})
+	if err != nil || f.Order != 1 {
 		t.Fatalf("%+v %v", f, err)
 	}
-	b, err := h.CreateTab(ws.ID, TabCreate{URL: "https://b.example", After: &f.ID})
+	b, err := h.CreateTab(ws.ID, TabCreate{URL: "https://b.example", Pinned: true, After: &f.ID})
 	if err != nil || b.Order != 2 {
-		t.Fatalf("a tab after a folder: %+v %v", b, err)
+		t.Fatalf("a pinned tab after a folder: %+v %v", b, err)
 	}
-	if got := order(t, h, ws.ID); !slices.Equal(got, []string{a.ID, f.ID, b.ID}) {
+	if got := order(t, h, ws.ID); !slices.Equal(got, []string{p.Tab.ID, f.ID, b.ID, a.ID}) {
 		t.Fatalf("order %v", got)
 	}
-	pf, _, err := h.CreateFolder(ws.ID, FolderCreate{Name: "p", Pinned: true})
-	if err != nil || !pf.Pinned || pf.Order != 0 {
-		t.Fatalf("%+v %v", pf, err)
+	first, _, err := h.CreateFolder(ws.ID, FolderCreate{Name: "first", After: new(string)})
+	if err != nil || first.Order != 0 {
+		t.Fatalf("%+v %v", first, err)
 	}
-	pinned := true
-	if _, err := h.UpdateFolder(f.ID, FolderPatch{Pinned: &pinned, After: &pf.ID}); err != nil {
+	if _, err := h.UpdateFolder(f.ID, FolderPatch{After: &p.Tab.ID}); err != nil {
 		t.Fatal(err)
 	}
-	if got := order(t, h, ws.ID); !slices.Equal(got, []string{pf.ID, f.ID, a.ID, b.ID}) {
-		t.Fatalf("pinning a folder after a pinned folder: %v", got)
+	if got := order(t, h, ws.ID); !slices.Equal(got, []string{first.ID, p.Tab.ID, f.ID, b.ID, a.ID}) {
+		t.Fatalf("order after a move %v", got)
 	}
-	if _, err := h.PatchTab(b.ID, TabPatch{Pinned: &pinned, After: &pf.ID}); err != nil {
-		t.Fatal(err)
-	}
-	if got := order(t, h, ws.ID); !slices.Equal(got, []string{pf.ID, b.ID, f.ID, a.ID}) {
-		t.Fatalf("pinning a tab after a pinned folder: %v", got)
-	}
-	unpinned := false
-	if _, err := h.UpdateFolder(f.ID, FolderPatch{Pinned: &unpinned}); err != nil {
-		t.Fatal(err)
-	}
-	if got := order(t, h, ws.ID); !slices.Equal(got, []string{pf.ID, b.ID, f.ID, a.ID}) {
-		t.Fatalf("unpinning a folder puts it first among the unpinned: %v", got)
-	}
-	if _, err := h.UpdateFolder(f.ID, FolderPatch{After: &b.ID}); err != nil {
-		wantCode(t, err, http.StatusBadRequest, CodeInvalidRequest)
-	} else {
-		t.Fatal("a pinned tab is not a sibling of an unpinned folder")
-	}
-	if _, err := h.UpdateFolder(f.ID, FolderPatch{After: &a.ID, Order: new(int)}); err == nil {
+	_, _, err = h.CreateFolder(ws.ID, FolderCreate{Name: "g", After: &a.ID})
+	wantCode(t, err, http.StatusBadRequest, CodeInvalidRequest)
+	_, err = h.UpdateFolder(f.ID, FolderPatch{After: &a.ID})
+	wantCode(t, err, http.StatusBadRequest, CodeInvalidRequest)
+	if _, err := h.UpdateFolder(f.ID, FolderPatch{After: &b.ID, Order: new(int)}); err == nil {
 		t.Fatal("order and after together")
 	}
 }
 
-func TestTabsInAFolderAreOneListWhateverTheirPinnedFlag(t *testing.T) {
+func TestATabInAFolderIsAlwaysPinned(t *testing.T) {
 	h := newHarness(t)
 	ws := h.workspace(t, "w")
 	f := h.folder(t, ws.ID, "f")
-	a, _ := h.CreateTab(ws.ID, TabCreate{URL: "https://a.example", FolderID: f.ID})
-	b, _ := h.CreateTab(ws.ID, TabCreate{URL: "https://b.example", FolderID: f.ID})
-	pinned := true
-	got, err := h.PatchTab(b.ID, TabPatch{Pinned: &pinned})
-	if err != nil || !got.Tab.Pinned || got.Tab.Order != 1 || got.Tab.PinnedURL == "" {
-		t.Fatalf("pinning in a folder moves nothing: %+v %v", got, err)
+	a, err := h.CreateTab(ws.ID, TabCreate{URL: "https://a.example", FolderID: f.ID})
+	if err != nil || !a.Pinned || a.PinnedURL != "https://a.example" {
+		t.Fatalf("created in a folder: %+v %v", a, err)
 	}
-	if tab, _ := h.PatchTab(a.ID, TabPatch{After: &b.ID, FolderID: &f.ID}); tab.Tab.Order != 1 {
-		t.Fatalf("a pinned tab in a folder is a sibling like any other: %+v", tab)
+	loose := h.tab(t, ws.ID, "https://b.example")
+	got, err := h.PatchTab(loose.ID, TabPatch{FolderID: &f.ID})
+	if err != nil || !got.Tab.Pinned || got.Tab.PinnedURL != "https://b.example" || got.Tab.Order != 1 {
+		t.Fatalf("moved into a folder: %+v %v", got, err)
 	}
-	tree := h.Tree()
-	var inFolder []string
-	for _, tab := range tree.Tabs {
-		if tab.FolderID == f.ID {
-			inFolder = append(inFolder, tab.ID)
-		}
+	unpinned := false
+	_, err = h.PatchTab(a.ID, TabPatch{Pinned: &unpinned})
+	wantCode(t, err, http.StatusConflict, CodeTabInFolder)
+	other := h.tab(t, ws.ID, "https://c.example")
+	_, err = h.PatchTab(other.ID, TabPatch{Pinned: &unpinned, FolderID: &f.ID})
+	wantCode(t, err, http.StatusConflict, CodeTabInFolder)
+	if tab, _ := h.Tab(other.ID); tab.Pinned {
+		t.Fatal("a refused patch changed the tab")
 	}
-	if !slices.Equal(inFolder, []string{b.ID, a.ID}) {
-		t.Fatalf("tree order inside a folder %v", inFolder)
+	if tab, _ := h.PatchTab(a.ID, TabPatch{After: &got.Tab.ID, FolderID: &f.ID}); tab.Tab.Order != 1 {
+		t.Fatalf("a tab in a folder is a sibling like any other: %+v", tab)
 	}
 	out := ""
-	if moved, err := h.PatchTab(b.ID, TabPatch{FolderID: &out}); err != nil || moved.Tab.Order != 0 || !moved.Tab.Pinned {
-		t.Fatalf("a pinned tab leaving a folder lands in the pinned tier: %+v %v", moved, err)
+	if moved, err := h.PatchTab(a.ID, TabPatch{FolderID: &out}); err != nil || !moved.Tab.Pinned || moved.Tab.Order != 1 {
+		t.Fatalf("a tab leaving a folder lands in the pinned tier: %+v %v", moved, err)
+	}
+	if moved, err := h.PatchTab(a.ID, TabPatch{Pinned: &unpinned}); err != nil || moved.Tab.Pinned {
+		t.Fatalf("unpinned once outside: %+v %v", moved, err)
+	}
+	if moved, err := h.PatchTab(got.Tab.ID, TabPatch{Pinned: &unpinned, FolderID: &out}); err != nil || moved.Tab.Pinned || moved.Tab.PinnedURL != "" {
+		t.Fatalf("leaving a folder and unpinning in one request: %+v %v", moved, err)
+	}
+}
+
+func TestExpiryNeverTouchesTabsInAFolder(t *testing.T) {
+	clock := &fakeClock{t: time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC)}
+	h := openHarness(t, t.TempDir(), clock)
+	ws := h.workspace(t, "w")
+	f := h.folder(t, ws.ID, "f")
+	in, _ := h.CreateTab(ws.ID, TabCreate{URL: "https://in.example", FolderID: f.ID})
+	loose := h.tab(t, ws.ID, "https://out.example")
+	clock.t = clock.t.Add(400 * time.Hour)
+	gone, err := h.Sweep()
+	if err != nil || !slices.Equal(gone, []string{loose.ID}) {
+		t.Fatalf("swept %v %v", gone, err)
+	}
+	if _, err := h.Tab(in.ID); err != nil {
+		t.Fatal(err)
 	}
 }

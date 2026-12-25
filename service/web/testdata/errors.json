@@ -16,6 +16,7 @@
   "tab_id_conflict": {"status": 409, "body": {"error": {"type": "tab_id_conflict", "message": "tab t-a0000002 exists in another workspace"}}},
   "tab_not_web": {"status": 409, "body": {"error": {"type": "tab_not_web", "message": "tab t-a0000011 is a file tab, not a web tab"}}},
   "folder_id_conflict": {"status": 409, "body": {"error": {"type": "folder_id_conflict", "message": "folder f-b0000001 exists in another workspace"}}},
+  "tab_in_folder": {"status": 409, "body": {"error": {"type": "tab_in_folder", "message": "tab t-a0000011 is in a folder and stays pinned; move it out of the folder to unpin it"}}},
   "folder_not_empty": {"status": 409, "body": {"error": {"type": "folder_not_empty", "message": "folder f-b0000001 still holds tabs; move or close them first"}}},
   "file_conflict": {"status": 409, "body": {"error": {"type": "file_conflict", "message": "file changed: it is now 1766577600000000000-12, not 1766577500000000000-12"}}},
   "tab_not_local": {"status": 409, "body": {"error": {"type": "tab_not_local", "message": "tab t-a0000002 runs on the box; this is for local tabs"}}},

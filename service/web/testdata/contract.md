@@ -211,7 +211,7 @@ Structural commits still publish `web_changed {rev}` to everyone; it stays the r
 - `tab.terminal.helper` and `driving` follow the statuses of "One kind of helper" below.
 
 ## Folders and tabs mingle at the top of a workspace (2026-12-24 night; additive, inside schema 4)
-- `Folder` gains `pinned` (bool, always present): the tier the folder sits in. `FolderCreate` gains `pinned?`; `FolderPatch` gains `pinned?` and `after?`.
+- *Superseded by the last section: folders are always pinned and carry no `pinned`.* `Folder` gains `pinned` (bool, always present): the tier the folder sits in. `FolderCreate` gains `pinned?`; `FolderPatch` gains `pinned?` and `after?`.
 - **Root order.** At the top of a workspace, root tabs (`folder_id` absent) and folders share one ordered list per tier: `order` is the zero-based position among the root tabs and folders with the same `pinned`, unique across both kinds (a tab and a folder never share an `order` in a tier). The tree lists folders pinned first, then by `order`; tabs as before (root before folders' tabs, pinned first at the root, then `order`). A client merges root tabs and folders of a tier by `order`.
 - **Inside a folder.** The tabs of a folder are one list by `order` whatever their `pinned` flag; there `pinned` means bookmark and expiry only, so pinning or unpinning a tab inside a folder changes no `order`, and the tree lists a folder's tabs by `order` alone. A pinned tab moved out of a folder lands in the pinned tier, last unless `after` says.
 - **`after`.** In `TabCreate`, `TabPatch`, `FolderCreate` and `FolderPatch`, `after` is the id of a sibling of either kind (a root tab or a folder of the destination tier at the root; a tab of the folder inside one); `""` is first and absent is last; any other id is 400 `invalid_request`. `FolderPatch.order` and `after` together are `invalid_request`. A folder `pinned` change with no `after` or `order` pins to last and unpins to first, as a tab does.
@@ -237,3 +237,14 @@ Browser and terminal helpers are one thing: one loop, one set of statuses and re
 - **Halt** (`POST /tasks/{kind}/{id}/halt`, BRIDGE for Hath) interrupts and closes the task's resource and leaves it `asleep`.
 - `Tab.driving.task` is `task/browser/<task id>`: a browser task keeps its id across steers on its tab.
 
+
+## Folders are always pinned; tabs in a folder are always pinned (2026-12-24 night; in place, schema 4)
+Schema 4 never reached a box, so this changes it in place: no bump, no bridge.
+- `Folder` loses `pinned`; `FolderCreate` and `FolderPatch` lose `pinned`, and a body carrying it is 400 `invalid_request` (unknown field). A folder lives in the pinned tier only: `order` is the zero-based position among the pinned root tabs and folders (one space, unique across both). The temporary tier holds tabs only. A folder `after` or `order` names the pinned tier: an id of a temporary tab is 400 `invalid_request`. The tree lists folders by workspace then `order`.
+- **Tabs in a folder are always pinned.** `POST` tab with `folder_id` creates the tab pinned (its bookmark is `pinned_url`, `pinned_path` or `pinned_cwd` from the request as for `pinned: true`: a web tab's `url`, a file tab's `path`, a terminal's `cwd`, else `invalid_request` when a terminal's directory is unknown). `PATCH` `folder_id` of a temporary tab pins it with the same home rules (the bookmark given in the request, else its current url, path or shell directory) and no expiry. The result is one `tab_upsert` (the tab with `pinned: true` and its bookmark; renumbered siblings as upserts).
+- **Unpinning inside a folder is refused:** `PATCH {pinned:false}` on a tab in a folder, or moving into one in the same request, is 409 `tab_in_folder` and nothing changes. Unpin by moving the tab out (`folder_id: ""`); `{pinned:false, folder_id:""}` in one request moves it out and unpins it (first among the temporary tabs).
+- **Moving out.** A tab moved out of a folder stays pinned and lands in the pinned tier at `after`, else last; unpin it afterwards if wanted.
+- **Expiry** never touches a tab in a folder.
+- **Deleting a folder** still needs it empty (409 `folder_not_empty`); no tab is deleted or moved with it, so `folder_remove` carries no tab changes beyond the renumbering of the pinned siblings behind it.
+- **Old clients.** `GET /web/tree` without `v=4` is unchanged in shape: tabs in folders are pinned there, so they sort with the pinned tabs and are renumbered with them (folders are skipped).
+- Fixtures: `tree.json` (the tabs of the folder are pinned with their bookmarks; the second folder moves to order 2), `folder_create.json`, `folder_patch.json`, `event_folder_upsert.json` lose `pinned`; error `tab_in_folder` in `errors.json`.

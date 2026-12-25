@@ -409,7 +409,7 @@ func validateTree(t Tree) error {
 		if err := validateName(f.Name); err != nil {
 			return fmt.Errorf("folder %s: %w", f.ID, err)
 		}
-		if err := place(fmt.Sprintf("root:%s:%t", f.WorkspaceID, f.Pinned), f.Order); err != nil {
+		if err := place(fmt.Sprintf("root:%s:true", f.WorkspaceID), f.Order); err != nil {
 			return err
 		}
 		folderWorkspace[f.ID] = f.WorkspaceID
@@ -458,6 +458,9 @@ func validateTree(t Tree) error {
 		}
 		if tab.PinnedURL != "" && !tab.Pinned {
 			return fmt.Errorf("tab %s has a pinned_url but is not pinned", tab.ID)
+		}
+		if tab.FolderID != "" && !tab.Pinned {
+			return fmt.Errorf("tab %s is in a folder but is not pinned", tab.ID)
 		}
 		if tab.CreatedBy == "" {
 			return fmt.Errorf("tab %s has no created_by", tab.ID)

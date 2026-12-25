@@ -140,18 +140,13 @@ const (
 )
 
 // Folder groups the tabs of one workspace. Folders are flat: one level, no nesting. At the top of
-// a workspace a folder is an item like a root tab: folders and root tabs share one ordered list per
-// pinned tier.
+// a workspace a folder is an item like a root tab, always in the pinned tier: folders and pinned
+// root tabs share one ordered list. A tab inside a folder is always pinned.
 type Folder struct {
 	ID          string `json:"id"`
 	WorkspaceID string `json:"workspace_id"`
 	Name        string `json:"name"`
-	// Pinned is the tier the folder sits in, above the temporary tier when true. It decides
-	// placement only: the tabs inside a folder keep their own pinned flag, which means expiry and
-	// bookmark, and are ordered in one list whatever it is.
-	Pinned bool `json:"pinned"`
-	// Order is the zero-based position among the root tabs and folders of the workspace with the
-	// same Pinned.
+	// Order is the zero-based position among the pinned root tabs and folders of the workspace.
 	Order int `json:"order"`
 }
 
@@ -164,7 +159,7 @@ type Tab struct {
 	// FolderID is the folder the tab sits in; absent at the workspace root.
 	FolderID string `json:"folder_id,omitempty"`
 	// Order is the zero-based position among the root tabs and folders of the same workspace and
-	// pinned flag, or, for a tab in a folder, among the tabs of that folder whatever their pinned flag.
+	// pinned flag (folders count in the pinned tier only), or, for a tab in a folder, among the tabs of that folder.
 	Order  int  `json:"order"`
 	Pinned bool `json:"pinned"`
 	// PinnedURL is the bookmark address of a pinned tab, meaningful only while Pinned: where the
@@ -355,27 +350,22 @@ type TabCreate struct {
 
 // FolderCreate is the body of POST /web/workspaces/{id}/folders. ID is an id the caller made ("f-"
 // and 8 lowercase hex digits); the same id again for the same workspace returns the folder that
-// exists (200), in another workspace it is 409 folder_id_conflict. Pinned puts the folder in the
-// pinned tier. After is the id of the root tab or folder of that tier to follow: "" puts it first
-// and absent puts it last.
+// exists (200), in another workspace it is 409 folder_id_conflict. After is the id of the pinned
+// root tab or folder to follow: "" puts it first and absent puts it last; an id in the temporary
+// tier is invalid_request.
 type FolderCreate struct {
-	ID     string  `json:"id,omitempty"`
-	Name   string  `json:"name"`
-	Pinned bool    `json:"pinned,omitempty"`
-	After  *string `json:"after,omitempty"`
+	ID    string  `json:"id,omitempty"`
+	Name  string  `json:"name"`
+	After *string `json:"after,omitempty"`
 }
 
 // FolderPatch is the body of PATCH /web/folders/{id}; absent fields are unchanged. Order is the new
-// zero-based position among the root tabs and folders of the folder's tier, After the id of the
-// root tab or folder of that tier to follow ("" for first); the two are alternatives. Pinned moves
-// the folder to the other tier: pinning places it last among the pinned and unpinning first among
-// the unpinned, unless After or Order says where; Order and After name positions in the
-// destination tier.
+// zero-based position among the pinned root tabs and folders, After the id of the pinned root tab
+// or folder to follow ("" for first); the two are alternatives. A folder has no pinned field.
 type FolderPatch struct {
-	Name   *string `json:"name,omitempty"`
-	Order  *int    `json:"order,omitempty"`
-	Pinned *bool   `json:"pinned,omitempty"`
-	After  *string `json:"after,omitempty"`
+	Name  *string `json:"name,omitempty"`
+	Order *int    `json:"order,omitempty"`
+	After *string `json:"after,omitempty"`
 }
 
 // LocalPatch is the body of PATCH /web/tabs/{id}/local: what a device reports about the page it
@@ -405,7 +395,9 @@ type SyncVersion struct {
 // TabPatch is the body of PATCH /web/tabs/{id}. Pinned and After change the tab in place. A
 // WorkspaceID other than the tab's own moves it: the tab is reopened in the destination
 // profile under a new id. Pinning places a tab last among the pinned; unpinning places it first
-// among the unpinned and starts its 36 hours afresh. PinnedURL changes only the bookmark address
+// among the unpinned and starts its 36 hours afresh. A tab in a folder is always pinned: moving a
+// tab into one pins it (home as for pinning, no expiry), Pinned false for a tab that is, or is
+// moving, into a folder is 409 tab_in_folder, and a tab moved out stays pinned. PinnedURL changes only the bookmark address
 // of a pinned tab (tab_not_pinned otherwise, invalid_url when it is not an http(s) address);
 // together with Pinned true it is the address the new pin keeps. A body naming any other field, `favorite`
 // included, is refused as invalid_request.

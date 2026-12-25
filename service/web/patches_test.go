@@ -135,7 +135,9 @@ func TestPatchEventsOfOneCommitAreNumberedInApplyOrder(t *testing.T) {
 	h := newHarness(t)
 	ws := h.workspace(t, "w")
 	f := h.folder(t, ws.ID, "f")
-	h.tab(t, ws.ID, "https://a.example/")
+	if _, err := h.CreateTab(ws.ID, TabCreate{URL: "https://a.example/", Pinned: true}); err != nil {
+		t.Fatal(err)
+	}
 	h.sink.events = nil
 	if err := h.DeleteFolder(f.ID); err != nil {
 		t.Fatal(err)
@@ -194,3 +196,22 @@ func TestACommitOfManyEntitiesSendsNoPatches(t *testing.T) {
 
 func strPtr(s string) *string { return &s }
 func boolPtr(b bool) *bool    { return &b }
+
+func TestPinningByEnteringAFolderIsOneTabUpsert(t *testing.T) {
+	h := newHarness(t)
+	ws := h.workspace(t, "w")
+	f := h.folder(t, ws.ID, "f")
+	tab := h.tab(t, ws.ID, "https://a.example/")
+	h.sink.events = nil
+	if _, err := h.PatchTab(tab.ID, TabPatch{FolderID: &f.ID}); err != nil {
+		t.Fatal(err)
+	}
+	events := h.patches()
+	if len(events) != 1 || events[0].header().Type != EventTabUpsert {
+		t.Fatalf("%+v", events)
+	}
+	up, ok := events[0].(*TabUpsertEvent)
+	if !ok || !up.Tab.Pinned || up.Tab.FolderID != f.ID || up.Tab.PinnedURL != "https://a.example/" {
+		t.Fatalf("%+v", events[0])
+	}
+}
