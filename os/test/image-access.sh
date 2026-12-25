@@ -23,10 +23,12 @@ grep -qx '%wheel ALL=(ALL) NOPASSWD: ALL' /etc/sudoers.d/dadi-wheel || fail "whe
 
 ! getent group box >/dev/null || fail "group box still exists"
 [ "$(getent passwd dadi | cut -d: -f6)" = /var/lib/dadi-agent ] || fail "dadi's home is not /var/lib/dadi-agent"
-semanage fcontext -l | grep -qx '/var/lib/dadi-agent = /var/home/dadi' || fail "dadi's home is not labelled as a home"
+fcontexts="$(semanage fcontext -l)"
+grep -qx '/var/lib/dadi-agent = /var/home/dadi' <<<"$fcontexts" || fail "dadi's home is not labelled as a home"
 systemd-tmpfiles --create --prefix=/etc/ssh/authorized_keys.d
 [ "$(stat -c '%U %G %a' /etc/ssh/authorized_keys.d)" = 'root root 755' ] || fail "authorized_keys.d is not root:root 0755"
-! sudo -n -l -U dadi 2>/dev/null | grep -q 'may run' || fail "dadi has sudo"
+dadi_sudo="$(sudo -n -l -U dadi 2>/dev/null || true)"
+! grep -q 'may run' <<<"$dadi_sudo" || fail "dadi has sudo"
 
 for share in home box; do
   ln -sfn "/etc/samba/dadi-share-$share.conf" /run/dadi-share.conf

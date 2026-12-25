@@ -5,8 +5,18 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-work="$(mktemp -d)"
+# The system key file must pass sshd's StrictModes walk up to /, which refuses any group- or world-writable
+# folder on the way, so the fixture cannot live under /tmp (1777): it lives under $HOME.
+work="$(mktemp -d "$HOME/.dadi-os-ssh.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
+p="$(cd "$work" && pwd -P)"
+while [ "$p" != / ]; do
+  p="$(dirname "$p")"
+  if [ -n "$(find "$p" -maxdepth 0 \( -perm -020 -o -perm -002 \))" ]; then
+    echo "dadi-os-ssh: $p is group- or world-writable, so no key file under it can pass; run with a HOME whose folders are not" >&2
+    exit 1
+  fi
+done
 stubs="$work/bin"
 home="$work/home"
 keys="$work/keys.d"
