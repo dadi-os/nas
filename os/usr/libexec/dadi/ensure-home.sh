@@ -4,21 +4,26 @@
 #
 # The owner (DADI_OWNER, /etc/dadi/owner.env) is a person whose home, DADI_OWNER_HOME (/var/home/<name>),
 # is their tree: the six home folders that Nas, SMB, terminals and file:// links serve, and their dotfiles.
-# It is <owner>:<owner group> 2770 (setgid; its folders 2775) with the default ACL g:<group>:rwX, so what either the owner or
-# a guest makes there stays group-owned and writable by both whatever the umask. dadi, the agents' account,
-# is a guest: access is membership of the owner's private group, which this grants. Before the owner
-# account exists (a fresh install, until `dadi users set <owner>`) the home is root:dadi so Nas and its
-# helpers can start. SSH keys live in /etc/ssh/authorized_keys.d, never in a home.
+# dadi, the agents' account, is a guest: access is membership of the owner's private group, which this
+# grants. The top of the home is <owner>:<group> 2750 with no ACL: the group may enter and read but never
+# create, rename or replace anything there, since a dotfile there (.bashrc, .gitconfig) runs as the owner,
+# who has sudo. The six folders (and Inbox/Downloads inside) are 2775, setgid, with the default ACL
+# g:<group>:rwX, so what either account makes inside them stays group-owned and writable by both whatever
+# the umask. .trash (the explorer's) is the same plus the sticky bit, so a guest can trash into it but not
+# rename or replace what the owner trashed. Before the owner account exists (a fresh install, until
+# `dadi users set <owner>`) the home is root:dadi so Nas and its helpers can start. SSH keys live in
+# /etc/ssh/authorized_keys.d, never in a home.
 #
 # dadi has no home under /var/home: its home is DADI_STATE (/var/lib/dadi-agent, 0700) on the system
-# disk, for its dotfiles, rootless Docker, toolchains and credentials.
+# disk, for its dotfiles, rootless Docker, toolchains, credentials and the helpers' cache
+# (~/.cache/dadi-helpers, which Nas makes).
 set -euo pipefail
 
 SKEL=/etc/skel
 DADI_STATE=/var/lib/dadi-agent
 HOME_FOLDERS=(Inbox School Projects Documents Photos Videos)
-# Nas's own folders in the owner's home: helpers' downloads and output, the explorer's trash.
-NAS_FOLDERS=(Inbox/Downloads .cache .cache/dadi-helpers .trash)
+# Nas's own folders in the owner's home: the browser helper's downloads, the explorer's trash.
+NAS_FOLDERS=(Inbox/Downloads .trash)
 OWNER="" OWNER_HOME=""
 [ -f /etc/dadi/owner.env ] && . /etc/dadi/owner.env && OWNER="${DADI_OWNER:-}" OWNER_HOME="${DADI_OWNER_HOME:-}"
 [ -n "$OWNER" ] && [ -n "$OWNER_HOME" ] || { echo "DADI_OWNER and DADI_OWNER_HOME must be set in /etc/dadi/owner.env" >&2; exit 1; }
@@ -81,13 +86,18 @@ tree() {
   fi
 }
 
-tree "$OWNER_HOME"
-# The home itself is the person's and their guests' only: no other account may enter it.
-chmod o-rwx "$OWNER_HOME"
+if [ ! -d "$OWNER_HOME" ]; then
+  install -d -o "$user" -g "$group" -m 2750 "$OWNER_HOME"
+  if selinuxenabled; then restorecon "$OWNER_HOME"; fi
+fi
+setfacl -b "$OWNER_HOME"
+chown "$user:$group" "$OWNER_HOME"
+chmod 2750 "$OWNER_HOME"
 if [ "$user" != root ] && [ "$(realpath -m "$(getent passwd "$OWNER" | cut -d: -f6)")" = "$(realpath -m "$OWNER_HOME")" ]; then
   seed "$OWNER_HOME" "$user:$group"
 fi
 for folder in "${HOME_FOLDERS[@]}" "${NAS_FOLDERS[@]}"; do
   tree "$OWNER_HOME/$folder"
 done
+chmod +t "$OWNER_HOME/.trash"
 ln -sfn /etc/samba/dadi-share-home.conf /run/dadi-share.conf

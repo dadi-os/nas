@@ -57,8 +57,8 @@ mkdir -p /var/home/box/Inbox
 rm -rf /var/home/box
 /usr/libexec/dadi/ensure-home.sh >/dev/null
 [ ! -e /var/home/box ] || fail "ensure-home made /var/home/box"
-[ "$(stat -c '%U %G %a' /var/home/ankur)" = 'root dadi 2770' ] || fail "before the owner exists the home is not root:dadi 2770"
-for folder in Inbox School Projects Documents Photos Videos Inbox/Downloads .cache/dadi-helpers .trash; do
+[ "$(stat -c '%U %G %a' /var/home/ankur)" = 'root dadi 2750' ] || fail "before the owner exists the home is not root:dadi 2750"
+for folder in Inbox School Projects Documents Photos Videos Inbox/Downloads .trash; do
   [ -d "/var/home/ankur/$folder" ] || fail "the owner's home lacks $folder"
 done
 [ "$(readlink /run/dadi-share.conf)" = /etc/samba/dadi-share-home.conf ] || fail "the owner's home does not get the home share"
@@ -66,7 +66,10 @@ done
 useradd --create-home --groups wheel --shell /bin/bash ankur 2>/dev/null
 /usr/libexec/dadi/ensure-home.sh >/dev/null
 /usr/libexec/dadi/ensure-home.sh >/dev/null
-[ "$(stat -c '%U %G %a' /var/home/ankur)" = 'ankur ankur 2770' ] || fail "the owner's home is not ankur:ankur 2770"
+[ "$(stat -c '%U %G %a' /var/home/ankur)" = 'ankur ankur 2750' ] || fail "the owner's home is not ankur:ankur 2750"
+[ -z "$(getfacl -cps /var/home/ankur)" ] || fail "the top of the owner's home has an ACL"
+[ ! -e /var/home/ankur/.cache ] || fail "ensure-home made .cache in the owner's home"
+[ "$(stat -c '%a' /var/home/ankur/.trash)" = 3775 ] || fail ".trash is not 3775"
 [ "$(stat -c '%U %G' /var/home/ankur/School)" = 'ankur ankur' ] || fail "School did not go to the owner"
 [ -f /var/home/ankur/.bashrc ] || fail "the owner's home is not seeded from skel"
 id -nG dadi | tr ' ' '\n' | grep -qx ankur || fail "dadi was not granted the owner's group"
@@ -77,4 +80,14 @@ getfacl -cp /var/home/ankur/School/course/notes.md | grep -qx 'mask::rw-' || fai
 [ "$(stat -c '%a' /var/home/ankur/School/course)" = 2775 ] || fail "a folder dadi makes is not 2775"
 runuser -u ankur -- sh -c 'umask 022; echo more >> /var/home/ankur/School/course/notes.md; touch /var/home/ankur/School/mine.md'
 runuser -u dadi -- sh -c 'echo edit >> /var/home/ankur/School/mine.md' || fail "dadi cannot edit what the owner made"
+# The top of the home is the owner's alone to change: a guest may not create, rename or replace anything there.
+! runuser -u dadi -- sh -c 'echo x > /var/home/ankur/.probe-rc' 2>/dev/null || fail "dadi created a dotfile at the top of the owner's home"
+runuser -u ankur -- sh -c 'umask 022; echo x > /var/home/ankur/.probe-rc' || fail "the owner cannot create at the top of his home"
+! runuser -u dadi -- sh -c 'echo x >> /var/home/ankur/.probe-rc' 2>/dev/null || fail "dadi can write a new dotfile of the owner"
+! runuser -u dadi -- sh -c 'mv /var/home/ankur/.bashrc /var/home/ankur/.bashrc.x' 2>/dev/null || fail "dadi renamed the owner's .bashrc"
+! runuser -u dadi -- sh -c 'mkdir /var/home/ankur/.probe-dir' 2>/dev/null || fail "dadi made a folder at the top of the owner's home"
+! runuser -u dadi -- sh -c 'mv /var/home/ankur/School /var/home/ankur/School.x' 2>/dev/null || fail "dadi renamed a home folder"
+runuser -u ankur -- sh -c 'umask 022; echo mine > /var/home/ankur/.trash/trashed.md'
+! runuser -u dadi -- sh -c 'mv /var/home/ankur/.trash/trashed.md /var/home/ankur/.trash/other.md' 2>/dev/null || fail "dadi renamed what the owner trashed"
+runuser -u dadi -- sh -c 'touch /var/home/ankur/.trash/by-dadi.md' || fail "dadi cannot trash into .trash"
 echo "image-access: ok"
