@@ -153,6 +153,13 @@ func Register(mux *http.ServeMux, m *Manager,
 			reply(w, r, http.StatusOK, patched, err)
 		}
 	})
+	mux.HandleFunc("POST /web/tabs/{id}/become", func(w http.ResponseWriter, r *http.Request) {
+		var req TabBecome
+		if decode(w, r, &req) {
+			tab, err := m.Become(r.Context(), r.PathValue("id"), req)
+			reply(w, r, http.StatusOK, tab, err)
+		}
+	})
 	mux.HandleFunc("PATCH /web/tabs/{id}/local", func(w http.ResponseWriter, r *http.Request) {
 		var req LocalPatch
 		if decode(w, r, &req) {

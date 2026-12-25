@@ -487,6 +487,14 @@ func validateKind(tab Tab, agentWorkspace bool) error {
 			return fmt.Errorf("web tab %s has fields of another kind", tab.ID)
 		}
 		return nil
+	case KindNew:
+		if other || tab.URL != "" || tab.PinnedURL != "" || tab.Title != "" || tab.Pinned || tab.FolderID != "" {
+			return fmt.Errorf("new tab %s is pinned, in a folder or shows something", tab.ID)
+		}
+		if agentWorkspace || isAgentTab(tab) || tab.Where == WhereLocal {
+			return fmt.Errorf("new tab %s belongs to an agent or is local", tab.ID)
+		}
+		return nil
 	case KindFile, KindTerminal:
 	default:
 		return fmt.Errorf("tab %s has kind %q", tab.ID, tab.Kind)

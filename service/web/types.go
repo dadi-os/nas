@@ -23,8 +23,10 @@ const (
 
 // Values of Tab.Kind. A web tab is a page (the browser model, with Where); the other kinds belong
 // to the workspace shell. file is a pointer to a box file and terminal a pointer to a Nas terminal.
-// They are box-owned by construction and never use WhereLocal.
+// They are box-owned by construction and never use WhereLocal. new is a tab that shows nothing yet: it
+// is never pinned or in a folder, and becomes one of the other kinds in place (TabBecome).
 const (
+	KindNew      = "new"
 	KindWeb      = "web"
 	KindFile     = "file"
 	KindTerminal = "terminal"
@@ -346,6 +348,19 @@ type TabCreate struct {
 	Path       string         `json:"path,omitempty"`
 	ViewState  *FileViewState `json:"view_state,omitempty"`
 	TerminalID string         `json:"terminal_id,omitempty"`
+}
+
+// TabBecome is what a new tab becomes: the kind and what that kind shows. The tab keeps its id and its
+// place.
+type TabBecome struct {
+	Kind string `json:"kind"`
+	// URL, Where and Title belong to a web tab, Path to a file tab, and Cwd to a terminal tab, all as in
+	// TabCreate: a page is on the box unless Where is local, and only a local one is given its title.
+	URL   string `json:"url,omitempty"`
+	Where string `json:"where,omitempty"`
+	Title string `json:"title,omitempty"`
+	Path  string `json:"path,omitempty"`
+	Cwd   string `json:"cwd,omitempty"`
 }
 
 // FolderCreate is the body of POST /web/workspaces/{id}/folders. ID is an id the caller made ("f-"

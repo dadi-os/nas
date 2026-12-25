@@ -97,6 +97,10 @@ func TestFixturesRoundTrip(t *testing.T) {
 		{"folder_create.json", &FolderCreate{}},
 		{"folder_patch.json", &FolderPatch{}},
 		{"tab_create_file.json", &TabCreate{}},
+		{"tab_create_new.json", &TabCreate{}},
+		{"tab_become_web.json", &TabBecome{}},
+		{"tab_become_file.json", &TabBecome{}},
+		{"tab_become_terminal.json", &TabBecome{}},
 		{"tab_patch_folder.json", &TabPatch{}},
 		{"tab_create_terminal.json", &TabCreate{}},
 		{"tab_patch_title.json", &TabPatch{}},
@@ -238,7 +242,7 @@ func TestErrorFixtures(t *testing.T) {
 	strictDecode(t, fixture(t, "errors.json"), &all)
 	for _, code := range []string{CodeInvalidRequest, CodeNotFound, CodeConflict, CodeBusy, CodeInternal,
 		CodeFrozen, CodePromptClosed, CodeProfileUnavailable, CodeEncoderUnavailable, CodeRTCFailed, CodeStreamLimit, CodeFaviconNotFound, CodeSystemOwned,
-		CodeTabNotOnBox, CodeTabNotLocal, CodeTabIDConflict, CodeTabNotWeb, CodeFolderIDConflict, CodeFolderNotEmpty, CodeTabNotTerminal, CodeTerminalGone, CodeSyncNotFound, CodeSyncConflict, CodeSyncPrecondition, CodeSyncTooLarge, CodeSyncContentType, CodeFaviconTooLarge} {
+		CodeTabNotOnBox, CodeTabNotLocal, CodeTabIDConflict, CodeTabNotWeb, CodeTabNotNew, CodeFolderIDConflict, CodeFolderNotEmpty, CodeTabNotTerminal, CodeTerminalGone, CodeSyncNotFound, CodeSyncConflict, CodeSyncPrecondition, CodeSyncTooLarge, CodeSyncContentType, CodeFaviconTooLarge} {
 		e, ok := all[code]
 		if !ok {
 			t.Errorf("no error fixture for %s", code)

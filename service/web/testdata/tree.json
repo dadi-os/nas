@@ -285,6 +285,24 @@
    "path": "/home/dadi/Documents/todo.txt"
   },
   {
+   "workspace_id": "w-11111111",
+   "pinned": false,
+   "where": "box",
+   "state": "frozen",
+   "loading": false,
+   "url": "",
+   "title": "",
+   "snapshot_version": 0,
+   "can_back": false,
+   "can_forward": false,
+   "created_by": "user",
+   "created_at": "2026-12-16T12:00:00Z",
+   "last_used_at": "2026-12-16T13:00:00Z",
+   "id": "t-a0000016",
+   "kind": "new",
+   "order": 4
+  },
+  {
    "workspace_id": "w-44444444",
    "pinned": false,
    "where": "box",

@@ -1044,60 +1044,20 @@ func (s *Store) CreateTabOnce(workspace string, req TabCreate, createdBy string)
 	if req.ID != "" && !clientTabID.MatchString(req.ID) {
 		return Tab{}, false, invalid("id must be t- and 8 lowercase hex digits")
 	}
-	kind := req.Kind
-	if kind == "" {
-		kind = KindWeb
-	}
-	var title string
-	if kind != KindWeb {
-		if req.Where != "" && req.Where != WhereBox {
-			return Tab{}, false, invalid("a %s tab is box-owned; where must be box or absent", kind)
-		}
-		if req.URL != "" || req.Scroll != nil || req.History != nil || req.HistoryIndex != nil {
-			return Tab{}, false, invalid("url, scroll and history are for web tabs")
-		}
-		var err error
-		if title, err = cleanTitle(req.Title); err != nil {
-			return Tab{}, false, err
-		}
-		candidate := Tab{ID: "(new)", Kind: kind, FolderID: req.FolderID, Path: req.Path, ViewState: req.ViewState,
-			TerminalID: req.TerminalID}
-		if err := validateKind(candidate, false); err != nil {
-			return Tab{}, false, invalid("%v", err)
-		}
-	} else {
-		if req.Path != "" || req.ViewState != nil || req.TerminalID != "" {
-			return Tab{}, false, invalid("path, view_state and terminal_id are for file and terminal tabs")
-		}
-		if _, err := cleanURL(req.URL); err != nil {
-			return Tab{}, false, err
-		}
-	}
-	var page localPage
-	switch req.Where {
-	case "", WhereBox:
-		if kind == KindWeb && (req.Title != "" || req.Scroll != nil || req.History != nil || req.HistoryIndex != nil) {
-			return Tab{}, false, invalid("title, scroll and history are for local tabs")
-		}
-	case WhereLocal:
-		var err error
-		if page, err = cleanLocalPage(req.Title, req.Scroll, req.History, req.HistoryIndex); err != nil {
-			return Tab{}, false, err
-		}
-	default:
-		return Tab{}, false, invalid("where must be box or local")
+	content, err := cleanContent(req)
+	if err != nil {
+		return Tab{}, false, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out Tab
-	made := true
 	if existing := s.tree.tab(req.ID); req.ID != "" && existing != nil {
 		if existing.WorkspaceID != workspace {
 			return Tab{}, false, Error{409, CodeTabIDConflict, "tab " + req.ID + " exists in another workspace"}
 		}
 		return exposeTab(*existing), false, nil
 	}
-	err := s.commit(func(t *Tree) error {
+	var id string
+	err = s.commit(func(t *Tree) error {
 		w := t.workspace(workspace)
 		if w == nil {
 			return missing("workspace", workspace)
@@ -1106,32 +1066,13 @@ func (s *Store) CreateTabOnce(workspace string, req TabCreate, createdBy string)
 			return err
 		}
 		now := s.now().UTC()
-		pinned := req.Pinned || req.FolderID != ""
-		tab := s.newTab(t, workspace, req.URL, pinned, now)
+		tab := s.newTab(t, workspace, req.URL, req.Pinned || req.FolderID != "", now)
 		if req.ID != "" {
 			tab.ID = req.ID
 		}
 		tab.CreatedBy = createdBy
-		if kind != KindWeb {
-			if agentTerminal := kind == KindTerminal && w.Owner != nil && strings.HasPrefix(createdBy, "agent:"); !agentTerminal && (w.Owner != nil || createdBy != "user") {
-				return Error{403, CodeSystemOwned, "workspace " + workspace + " belongs to an agent; it holds only web tabs and its helper's terminal"}
-			}
-			tab.Kind, tab.Title = kind, title
-			if kind != KindFile {
-				tab.State = TabLive
-			}
-			tab.Path, tab.ViewState, tab.TerminalID = req.Path, req.ViewState, req.TerminalID
-			tab.LastOpenedAt = &now
-			if pinned {
-				home := req.Path
-				if kind == KindTerminal {
-					home = fileDir(req.Cwd)
-				}
-				if home == "" {
-					return invalid("a pinned terminal tab needs its shell's directory")
-				}
-				*tab.bookmark() = home
-			}
+		if err := content.fill(&tab, w, now); err != nil {
+			return err
 		}
 		if req.FolderID != "" {
 			if f := t.folder(req.FolderID); f == nil || f.WorkspaceID != workspace {
@@ -1139,25 +1080,141 @@ func (s *Store) CreateTabOnce(workspace string, req TabCreate, createdBy string)
 			}
 			tab.FolderID = req.FolderID
 		}
-		if req.Where == WhereLocal {
-			if w.Owner != nil || createdBy != "user" {
-				return localInAgentWorkspace("workspace " + workspace)
-			}
-			makeLocal(&tab, now)
-			page.apply(&tab)
-		}
 		t.Tabs = append(t.Tabs, tab)
-		added := &t.Tabs[len(t.Tabs)-1]
-		if err := placeTab(t, added, req.After); err != nil {
-			return err
-		}
-		out = *added
-		return nil
+		id = tab.ID
+		return placeTab(t, &t.Tabs[len(t.Tabs)-1], req.After)
 	})
 	if err != nil {
 		return Tab{}, false, err
 	}
-	return exposeTab(*s.tree.tab(out.ID)), made, nil
+	return exposeTab(*s.tree.tab(id)), true, nil
+}
+
+// tabContent is what a create says its tab shows, checked.
+type tabContent struct {
+	req   TabCreate
+	kind  string
+	title string
+	page  localPage
+}
+
+func cleanContent(req TabCreate) (tabContent, error) {
+	c := tabContent{req: req, kind: req.Kind}
+	if c.kind == "" {
+		c.kind = KindWeb
+	}
+	var err error
+	if c.kind != KindWeb {
+		if req.Where != "" && req.Where != WhereBox {
+			return c, invalid("a %s tab is box-owned; where must be box or absent", c.kind)
+		}
+		if req.URL != "" || req.Scroll != nil || req.History != nil || req.HistoryIndex != nil {
+			return c, invalid("url, scroll and history are for web tabs")
+		}
+		if c.title, err = cleanTitle(req.Title); err != nil {
+			return c, err
+		}
+		candidate := Tab{ID: "(new)", Kind: c.kind, FolderID: req.FolderID, Path: req.Path, ViewState: req.ViewState,
+			TerminalID: req.TerminalID}
+		if c.kind == KindNew {
+			candidate.Pinned, candidate.Title = req.Pinned, req.Title
+		}
+		if err := validateKind(candidate, false); err != nil {
+			return c, invalid("%v", err)
+		}
+	} else {
+		if req.Path != "" || req.ViewState != nil || req.TerminalID != "" {
+			return c, invalid("path, view_state and terminal_id are for file and terminal tabs")
+		}
+		if _, err := cleanURL(req.URL); err != nil {
+			return c, err
+		}
+	}
+	switch req.Where {
+	case "", WhereBox:
+		if c.kind == KindWeb && (req.Title != "" || req.Scroll != nil || req.History != nil || req.HistoryIndex != nil) {
+			return c, invalid("title, scroll and history are for local tabs")
+		}
+	case WhereLocal:
+		if c.page, err = cleanLocalPage(req.Title, req.Scroll, req.History, req.HistoryIndex); err != nil {
+			return c, err
+		}
+	default:
+		return c, invalid("where must be box or local")
+	}
+	return c, nil
+}
+
+// fill makes tab, a blank one of workspace w, show c from now on.
+func (c tabContent) fill(tab *Tab, w *Workspace, now time.Time) error {
+	req := c.req
+	if c.kind != KindWeb {
+		if agentTerminal := c.kind == KindTerminal && w.Owner != nil && strings.HasPrefix(tab.CreatedBy, "agent:"); !agentTerminal && (w.Owner != nil || tab.CreatedBy != "user") {
+			return Error{403, CodeSystemOwned, "workspace " + w.ID + " belongs to an agent; it holds only web tabs and its helper's terminal"}
+		}
+		tab.Kind, tab.Title = c.kind, c.title
+		if c.kind == KindTerminal {
+			tab.State = TabLive
+		}
+		tab.Path, tab.ViewState, tab.TerminalID = req.Path, req.ViewState, req.TerminalID
+		tab.LastOpenedAt = &now
+		if tab.Pinned {
+			home := req.Path
+			if c.kind == KindTerminal {
+				home = fileDir(req.Cwd)
+			}
+			if home == "" {
+				return invalid("a pinned terminal tab needs its shell's directory")
+			}
+			*tab.bookmark() = home
+		}
+	}
+	if req.Where == WhereLocal {
+		if w.Owner != nil || tab.CreatedBy != "user" {
+			return localInAgentWorkspace("workspace " + w.ID)
+		}
+		makeLocal(tab, now)
+		c.page.apply(tab)
+	}
+	return nil
+}
+
+func notNew(d Tab) error {
+	return Error{409, CodeTabNotNew, "tab " + d.ID + " is a " + d.Kind + " tab already"}
+}
+
+// Become makes a new tab show what req says, in place: its id, position and age stay. Any other
+// tab is tab_not_new. terminal is the session a terminal tab shows.
+func (s *Store) Become(id string, req TabBecome, terminal string) (Tab, error) {
+	create := TabCreate{Kind: req.Kind, URL: req.URL, Where: req.Where, Title: req.Title, Path: req.Path, Cwd: req.Cwd, TerminalID: terminal}
+	if req.Kind != KindWeb && req.Kind != KindFile && req.Kind != KindTerminal {
+		return Tab{}, invalid("kind must be web, file or terminal")
+	}
+	if req.Cwd != "" && req.Kind != KindTerminal {
+		return Tab{}, invalid("cwd is for a terminal tab")
+	}
+	content, err := cleanContent(create)
+	if err != nil {
+		return Tab{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err = s.commit(func(t *Tree) error {
+		tab := t.tab(id)
+		switch {
+		case tab == nil:
+			return missing("tab", id)
+		case tab.Kind != KindNew:
+			return notNew(*tab)
+		}
+		now := s.now().UTC()
+		tab.Kind, tab.URL, tab.LastUsedAt, tab.LastOpenedAt = KindWeb, req.URL, now, nil
+		return content.fill(tab, t.workspace(tab.WorkspaceID), now)
+	})
+	if err != nil {
+		return Tab{}, err
+	}
+	return exposeTab(*s.tree.tab(id)), nil
 }
 
 // Tab returns one tab and its open prompts.
@@ -1240,6 +1297,9 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 		pinned := tab.Pinned
 		if req.Pinned != nil {
 			pinned = *req.Pinned
+		}
+		if tab.Kind == KindNew && (pinned || folder != "" || req.Title != nil) {
+			return invalid("a new tab shows nothing to pin, file or name yet")
 		}
 		if folder != "" {
 			if req.Pinned != nil && !*req.Pinned {

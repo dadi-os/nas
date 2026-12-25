@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"reflect"
@@ -141,7 +142,7 @@ func (m *Manager) createTerminal(workspace string, req TabCreate, createdBy stri
 			return d.Tab, false, nil
 		}
 	}
-	cwd, err := terminalCwd(req)
+	cwd, err := terminalCwd(req.Cwd)
 	if err != nil {
 		return Tab{}, false, err
 	}
@@ -159,6 +160,51 @@ func (m *Manager) createTerminal(workspace string, req TabCreate, createdBy stri
 		return tab, false, err
 	}
 	return tab, true, nil
+}
+
+// Become turns a new tab into what req says (Store.Become). A tab that is of the asked kind already is
+// returned as it is, so a repeat whose first answer was lost is harmless. A terminal's session is
+// started first and ended again when the tab cannot take it. A page on the box is opened after; when
+// it does not open, the tab stays, frozen on its address.
+func (m *Manager) Become(ctx context.Context, id string, req TabBecome) (Tab, error) {
+	l := m.tabLock(id)
+	l.Lock()
+	defer l.Unlock()
+	d, err := m.store.Tab(id)
+	if err != nil {
+		return Tab{}, err
+	}
+	switch {
+	case d.Kind == KindNew:
+	case d.Kind == req.Kind:
+		return d.Tab, nil
+	default:
+		return Tab{}, notNew(d.Tab)
+	}
+	if req.Kind != KindTerminal {
+		tab, err := m.store.Become(id, req, "")
+		if err != nil || !isWebTab(tab) || tab.Where == WhereLocal {
+			return tab, err
+		}
+		return m.wake(ctx, id)
+	}
+	sh, err := m.shellOf()
+	if err != nil {
+		return Tab{}, err
+	}
+	cwd, err := terminalCwd(req.Cwd)
+	if err != nil {
+		return Tab{}, err
+	}
+	session, _, err := sh.terminals.Create(cwd, id)
+	if err != nil {
+		return Tab{}, err
+	}
+	tab, err := m.store.Become(id, req, session)
+	if err != nil {
+		m.killTerminal(sh, session)
+	}
+	return tab, err
 }
 
 // OpenAgentTerminal records tab id, a terminal tab in agent's workspace (made the first time), for
@@ -194,12 +240,12 @@ func (m *Manager) CloseAgentTerminal(id string) error {
 
 // terminalCwd is the directory a new terminal tab starts in: the request's, else "" for the box
 // home.
-func terminalCwd(req TabCreate) (string, error) {
-	if req.Cwd != "" {
-		if err := validateFilePath(req.Cwd); err != nil {
+func terminalCwd(cwd string) (string, error) {
+	if cwd != "" {
+		if err := validateFilePath(cwd); err != nil {
 			return "", err
 		}
-		return fileDir(req.Cwd), nil
+		return fileDir(cwd), nil
 	}
 	return "", nil
 }

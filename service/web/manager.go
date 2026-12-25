@@ -558,13 +558,13 @@ func (m *Manager) Wake(ctx context.Context, id string) (Tab, error) {
 	return m.wakeTab(ctx, id)
 }
 
-// notWeb is tab_not_web: the route needs a page and the tab is a file or terminal tab.
+// notWeb is tab_not_web: the route needs a page and the tab is another kind.
 func notWeb(d Tab) error {
 	return Error{409, CodeTabNotWeb, "tab " + d.ID + " is a " + d.Kind + " tab, not a web tab"}
 }
 
-// refusePage is the refusal of a page route for a tab with no page on the box: a file, terminal or
-// file or terminal tab (tab_not_web) or a local pointer (tab_not_on_box).
+// refusePage is the refusal of a page route for a tab with no page on the box: one that is not a web tab
+// (tab_not_web) or a local pointer (tab_not_on_box).
 func refusePage(d Tab) error {
 	switch {
 	case !isWebTab(d):

@@ -34,8 +34,10 @@ const (
 	// CodeTabIDConflict is 409: a tab id the caller made is already the id of a tab in another workspace.
 	CodeTabIDConflict = "tab_id_conflict"
 	// CodeTabNotWeb is 409: the route needs a web tab (page, stream, input, navigate, snapshot,
-	// freeze, wake, prompts, rtc) and the tab is a file, terminal or session tab.
+	// freeze, wake, prompts, rtc) and the tab is another kind.
 	CodeTabNotWeb = "tab_not_web"
+	// CodeTabNotNew is 409: the tab was asked to become something and already is something else.
+	CodeTabNotNew = "tab_not_new"
 	// CodeTerminalBusy is 409: the shell is running a command, so nothing was typed into it.
 	CodeTerminalBusy = "terminal_busy"
 	// CodeFolderIDConflict is 409: a folder id the caller made is already the id of a folder in another workspace.
