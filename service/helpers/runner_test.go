@@ -18,7 +18,7 @@ import (
 
 // testWorkspace is a dadi home in a temp dir, written as the process user.
 func testWorkspace(t *testing.T) Workspace {
-	return Workspace{Home: t.TempDir(), AsDadi: func(fn func() error) error { return fn() }}
+	return Workspace{Cache: t.TempDir(), AsDadi: func(fn func() error) error { return fn() }}
 }
 
 // fakeKit is a terminal Kit that records wakes, sleeps, closes and calls; Call signals started,
@@ -731,7 +731,7 @@ func TestALongAnswerIsCutAndHandedOverWholeBeforeItsDetail(t *testing.T) {
 	if rep.State != "done" || rep.Text != want || len(dwar.requests) != 1 {
 		t.Fatalf("state %s, text %q, %d requests", rep.State, rep.Text, len(dwar.requests))
 	}
-	if filepath.Dir(rep.Detail) != filepath.Join(work.Home, WorkDir, view.ID) {
+	if filepath.Dir(rep.Detail) != filepath.Join(work.Cache, view.ID) {
 		t.Fatalf("detail at %s", rep.Detail)
 	}
 	if got, err := os.ReadFile(rep.Detail); err != nil || string(got) != long+"\n\npage text\nsecond line" {
@@ -774,7 +774,7 @@ func TestNotReadRendersOneLinePerSource(t *testing.T) {
 func TestADetailThatCannotBeSavedIsSaidInTheReport(t *testing.T) {
 	dwar := &fakeDwar{script: [][]Block{{use("f1", "finish", map[string]any{"answer": "a", "detail": "long"})}}}
 	reports := make(chan Report, 4)
-	work := Workspace{Home: t.TempDir(), AsDadi: func(func() error) error { return errors.New("disk full") }}
+	work := Workspace{Cache: t.TempDir(), AsDadi: func(func() error) error { return errors.New("disk full") }}
 	r, err := NewRunner(t.TempDir(), dwar.server(t).URL, work, []Kit{&fakeKit{}}, func(rep Report) { reports <- rep })
 	if err != nil {
 		t.Fatal(err)

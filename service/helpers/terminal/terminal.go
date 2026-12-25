@@ -56,12 +56,14 @@ type Kit struct {
 	chaavi  string
 	vault   *vault.Client
 	home    string
+	cache   string
 	charter string
 	http    *http.Client
 }
 
-// New builds the terminal kit, reading its charter and doctrine. home is the owner's home.
-func New(nasURL, chaaviURL, home string, tabs Tabs) (*Kit, error) {
+// New builds the terminal kit, reading its charter and doctrine. home is the owner's home, where
+// shells start; cache is the helpers' own folder for the files they make.
+func New(nasURL, chaaviURL, home, cache string, tabs Tabs) (*Kit, error) {
 	charter, err := charterFiles.ReadFile("charter.md")
 	if err != nil {
 		return nil, err
@@ -79,7 +81,7 @@ func New(nasURL, chaaviURL, home string, tabs Tabs) (*Kit, error) {
 		}
 		parts = append(parts, string(text))
 	}
-	return &Kit{tabs: tabs, nas: nasURL, chaavi: chaaviURL, vault: vault.New(chaaviURL), home: home, charter: strings.Join(parts, "\n\n"), http: &http.Client{Timeout: (maxTimeout + 30) * time.Second}}, nil
+	return &Kit{tabs: tabs, nas: nasURL, chaavi: chaaviURL, vault: vault.New(chaaviURL), home: home, cache: cache, charter: strings.Join(parts, "\n\n"), http: &http.Client{Timeout: (maxTimeout + 30) * time.Second}}, nil
 }
 
 // Kind is helpers.TerminalKind.
@@ -432,7 +434,7 @@ func (k *Kit) run(t *helpers.Task, command, cwd string, timeout int, background 
 	if timeout < 1 || timeout > maxTimeout {
 		return "", fmt.Errorf("timeout must be 1 to %d seconds", maxTimeout)
 	}
-	dir := filepath.Join(k.home, helpers.WorkDir, t.ID)
+	dir := filepath.Join(k.cache, t.ID)
 	log := filepath.Join(dir, strconv.FormatInt(time.Now().UnixNano(), 10)+".log")
 	prefix := "mkdir -p " + shellQuote(dir) + " && "
 	if cwd != "" {

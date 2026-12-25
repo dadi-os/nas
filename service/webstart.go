@@ -75,7 +75,7 @@ func startWeb(webDir, browserCgroup string, host *hostRuntime, changes *changeBu
 }
 
 func (w *webSubsystem) kit(host *hostRuntime, chaaviURL string, sp *sites.Store) helpers.Kit {
-	return browser.New(w.manager, w.agents, host.asDadi, chaaviURL, host.ownerHome, sp)
+	return browser.New(w.manager, w.agents, host.asDadi, chaaviURL, host.ownerHome, host.helperCache, sp)
 }
 
 // shutdown persists the tree first, then freezes tabs and stops Chromium within ctx.

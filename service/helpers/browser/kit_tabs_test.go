@@ -17,7 +17,7 @@ import (
 // kitOn is a browser kit over the harness's tree.
 func kitOn(t *testing.T, h *harness) *Kit {
 	t.Helper()
-	return New(h.m, NewAgents(h.m), func(fn func() error) error { return fn() }, "", h.home, testSites(t))
+	return New(h.m, NewAgents(h.m), func(fn func() error) error { return fn() }, "", h.home, t.TempDir(), testSites(t))
 }
 
 func call(t *testing.T, k *Kit, tab, tool, input string) string {

@@ -342,7 +342,9 @@ type Runner struct {
 // Workspace is the owner's home a finish's detail is written under, and how to write there as the
 // user the helpers' shells run as.
 type Workspace struct {
-	Home   string
+	// Cache is the helpers' own folder for the files they make (details, command logs, extracts,
+	// screenshots): dadi's, outside every person's home.
+	Cache  string
 	AsDadi func(fn func() error) error
 }
 
@@ -1469,7 +1471,7 @@ func (r *Runner) writeDetail(id, detail string) (string, error) {
 	if strings.TrimSpace(detail) == "" {
 		return "", nil
 	}
-	path := filepath.Join(r.work.Home, WorkDir, id, fmt.Sprintf("detail-%d.txt", time.Now().UnixNano()))
+	path := filepath.Join(r.work.Cache, id, fmt.Sprintf("detail-%d.txt", time.Now().UnixNano()))
 	err := r.work.AsDadi(func() error {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			return err

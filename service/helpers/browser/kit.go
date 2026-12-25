@@ -63,6 +63,7 @@ type Kit struct {
 	asDadi   func(fn func() error) error
 	chaavi   *vault.Client
 	home     string
+	cache    string
 	profiles *sites.Store
 	mu       sync.Mutex
 	sessions map[string]*session
@@ -90,10 +91,10 @@ type session struct {
 
 // New builds the browser kit. Agents' tabs open in their own workspaces (agents finds them).
 // asDadi runs a function as the user the terminal helper's shell runs as, so that files the
-// browser helper makes belong to that user; downloads land in <home>/Inbox/Downloads. profiles
-// holds what is known of each site.
-func New(m *web.Manager, agents *Agents, asDadi func(fn func() error) error, chaaviURL, home string, profiles *sites.Store) *Kit {
-	return &Kit{web: m, agents: agents, asDadi: asDadi, chaavi: vault.New(chaaviURL), home: home, profiles: profiles, sessions: map[string]*session{}}
+// browser helper makes belong to that user; downloads land in <home>/Inbox/Downloads and the
+// files it makes under cache. profiles holds what is known of each site.
+func New(m *web.Manager, agents *Agents, asDadi func(fn func() error) error, chaaviURL, home, cache string, profiles *sites.Store) *Kit {
+	return &Kit{web: m, agents: agents, asDadi: asDadi, chaavi: vault.New(chaaviURL), home: home, cache: cache, profiles: profiles, sessions: map[string]*session{}}
 }
 
 // Kind is helpers.BrowserKind.
@@ -693,7 +694,7 @@ func (k *Kit) download(ctx context.Context, s *session, tab *Tab, in input) (str
 
 // taskDir is the directory for files the run makes.
 func (k *Kit) taskDir(runID string) (string, error) {
-	dir := filepath.Join(k.home, helpers.WorkDir, runID)
+	dir := filepath.Join(k.cache, runID)
 	return dir, k.asDadi(func() error { return os.MkdirAll(dir, 0o755) })
 }
 

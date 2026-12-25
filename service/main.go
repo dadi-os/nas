@@ -151,13 +151,13 @@ func main() {
 		kits = append(kits, webUp.kit(host, chaaviURL, siteProfiles))
 		terminalTabs = webUp.manager
 	}
-	terminalKit, err := terminal.New(selfURL(listen), chaaviURL, host.ownerHome, terminalTabs)
+	terminalKit, err := terminal.New(selfURL(listen), chaaviURL, host.ownerHome, host.helperCache, terminalTabs)
 	if err != nil {
 		slog.Error(err.Error(), "code", CodeInternal)
 		os.Exit(1)
 	}
 	kits = append(kits, terminalKit)
-	helperRunner, err := helpers.NewRunner(filepath.Join(state.dir, "helpers"), dwarURL, helpers.Workspace{Home: host.ownerHome, AsDadi: host.asDadi}, kits, changes.publishReport)
+	helperRunner, err := helpers.NewRunner(filepath.Join(state.dir, "helpers"), dwarURL, helpers.Workspace{Cache: host.helperCache, AsDadi: host.asDadi}, kits, changes.publishReport)
 	if err != nil {
 		slog.Error(err.Error(), "code", CodeInternal)
 		os.Exit(1)

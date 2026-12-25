@@ -44,6 +44,9 @@ type hostRuntime struct {
 	owner string
 	// agent is the dadi account: helpers, agents, Chromium and unattributed work run as it.
 	agent account
+	// helperCache is the helpers' own folder (helpers.Workspace.Cache): .cache/dadi-helpers in dadi's
+	// home on the appliance, under the state dir elsewhere. It is never in a person's home.
+	helperCache string
 	// browsersDir holds the old per-agent Chromium folders; BRIDGE: dropped with browser.MigrateLegacyProfiles.
 	browsersDir string
 	runDir      string
@@ -98,6 +101,9 @@ func newHostRuntime(state stateConfig, ownerHome string) (*hostRuntime, error) {
 			return nil, err
 		}
 		h.dadiUID, h.dadiGID = h.agent.uid, h.agent.gid
+		h.helperCache = filepath.Join(h.agent.home, ".cache", "dadi-helpers")
+	} else {
+		h.helperCache = filepath.Join(stateDir, "helper-cache")
 	}
 	if err := h.ensureDirs(); err != nil {
 		return nil, err
@@ -174,12 +180,11 @@ func (h *hostRuntime) ensureDirs() error {
 	return h.ensureBoxDirs()
 }
 
-// ensureBoxDirs makes, as dadi, the folders in the owner's home that Nas and its helpers write
-// to: downloads and the helpers' output. What earlier builds made there as root goes to dadi,
-// since the terminal helper's shell runs as dadi and could not use it; other owners are kept.
+// ensureBoxDirs makes, as dadi, the folders Nas and its helpers write to: downloads in the
+// owner's home and the helpers' cache in dadi's. What earlier builds made there as root goes to
+// dadi, since the terminal helper's shell runs as dadi and could not use it; other owners are kept.
 func (h *hostRuntime) ensureBoxDirs() error {
-	for _, name := range []string{helpers.DownloadsDir, helpers.WorkDir} {
-		dir := filepath.Join(h.ownerHome, name)
+	for _, dir := range []string{filepath.Join(h.ownerHome, helpers.DownloadsDir), h.helperCache} {
 		if err := h.asDadi(func() error { return os.MkdirAll(dir, 0o775) }); err != nil {
 			return fmt.Errorf("mkdir %s: %w", dir, err)
 		}

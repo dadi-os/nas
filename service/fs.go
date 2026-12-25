@@ -759,7 +759,9 @@ func (f *fsHost) replaceFile(path, ifMatch string, edit func(old []byte) ([]byte
 // writeFileAtomic replaces path with body through a temporary file in the same folder: written,
 // synced and renamed over the target, so a crash or failure leaves the old content (or no file)
 // and never a half-written one. The mode and owner of the file it replaces (prior, nil for a new
-// file, which gets 0664) carry over. In the owner's home the writer usually cannot give the file
+// file) carry over. A new file is 0664 in a group-writable folder (the six home folders, shared
+// with the owner's guests) and 0644 elsewhere, so nothing new at the top of a home, where startup
+// files run as the owner, is writable by the group. In the owner's home the writer usually cannot give the file
 // back to another account; then only the group is kept, and a group that cannot be kept is logged.
 func writeFileAtomic(path string, body []byte, prior fs.FileInfo) error {
 	if real, err := filepath.EvalSymlinks(path); err == nil {
@@ -770,9 +772,11 @@ func writeFileAtomic(path string, body []byte, prior fs.FileInfo) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	mode := fs.FileMode(0o664)
+	mode := fs.FileMode(0o644)
 	if prior != nil {
 		mode = prior.Mode().Perm()
+	} else if dir, err := os.Stat(filepath.Dir(path)); err == nil && dir.Mode().Perm()&0o020 != 0 {
+		mode = 0o664
 	}
 	if _, err := tmp.Write(body); err != nil {
 		tmp.Close()

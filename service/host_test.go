@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/user"
@@ -19,10 +20,14 @@ func TestTheOwnersHomeIsServed(t *testing.T) {
 	if host.ownerHome != want || host.defaultCwd() != want {
 		t.Fatalf("served %s (cwd %s), want the owner's home %s", host.ownerHome, host.defaultCwd(), want)
 	}
-	for _, dir := range []string{"Inbox/Downloads", ".cache/dadi-helpers"} {
-		if _, err := os.Stat(filepath.Join(want, dir)); err != nil {
-			t.Fatalf("%s not made in the owner's home: %v", dir, err)
-		}
+	if _, err := os.Stat(filepath.Join(want, "Inbox", "Downloads")); err != nil {
+		t.Fatalf("downloads folder not made in the owner's home: %v", err)
+	}
+	if pathUnderPrefix(host.helperCache, want) {
+		t.Fatalf("the helpers' cache %s is in the owner's home", host.helperCache)
+	}
+	if _, err := os.Stat(host.helperCache); err != nil {
+		t.Fatalf("helpers' cache not made: %v", err)
 	}
 }
 
@@ -106,17 +111,28 @@ func TestUserWorkWithoutTheOwnerAccountIsOwnerMissing(t *testing.T) {
 	}
 }
 
-func TestANewFileIsGroupWritable(t *testing.T) {
+func TestANewFileIsGroupWritableOnlyInAGroupWritableFolder(t *testing.T) {
 	_, mux, root := testFSEnv(t)
-	path := filepath.Join(root, "Documents", "new.txt")
-	if code, body := fsCall(mux, http.MethodPost, "/fs/write", map[string]any{"path": path, "content": "x"}, "user"); code != http.StatusOK {
-		t.Fatalf("write: %d %s", code, body)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
+	shared, top := filepath.Join(root, "Documents"), root
+	if err := os.MkdirAll(shared, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o664 {
-		t.Fatalf("new file mode %o, want 664", info.Mode().Perm())
+	if err := os.Chmod(shared, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(top, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]fs.FileMode{filepath.Join(shared, "new.txt"): 0o664, filepath.Join(top, ".npmrc"): 0o644} {
+		if code, body := fsCall(mux, http.MethodPost, "/fs/write", map[string]any{"path": path, "content": "x"}, "user"); code != http.StatusOK {
+			t.Fatalf("write %s: %d %s", path, code, body)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != want {
+			t.Fatalf("new file %s mode %o, want %o", path, info.Mode().Perm(), want)
+		}
 	}
 }
