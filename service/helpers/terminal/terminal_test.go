@@ -78,7 +78,7 @@ func (f *fakeNas) server(t *testing.T) *httptest.Server {
 func newTestKit(t *testing.T, f *fakeNas) (*Kit, *helpers.Task) {
 	t.Helper()
 	srv := f.server(t)
-	kit, err := New(srv.URL, srv.URL, "/var/home/dadi", "/var/lib/dadi-agent/.cache/dadi-helpers", nil)
+	kit, err := New(srv.URL, srv.URL, "/var/home/dadi", "/var/home/dadi/.cache/dadi-helpers", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestRunKeepsFullOutputInALogAndReportsTheExitCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(out, "exit 2 (full output: /var/lib/dadi-agent/.cache/dadi-helpers/ab12cd34/") || !strings.HasSuffix(out, "boom") {
+	if !strings.HasPrefix(out, "exit 2 (full output: /var/home/dadi/.cache/dadi-helpers/ab12cd34/") || !strings.HasSuffix(out, "boom") {
 		t.Fatalf("result %q", out)
 	}
 	command := f.bodies[len(f.bodies)-1]["command"].(string)
@@ -411,7 +411,7 @@ func (f *fakeTabs) CloseAgentTerminal(id string) error {
 func tabbedKit(t *testing.T, f *fakeNas, tabs Tabs) *Kit {
 	t.Helper()
 	srv := f.server(t)
-	kit, err := New(srv.URL, srv.URL, "/var/home/dadi", "/var/lib/dadi-agent/.cache/dadi-helpers", tabs)
+	kit, err := New(srv.URL, srv.URL, "/var/home/dadi", "/var/home/dadi/.cache/dadi-helpers", tabs)
 	if err != nil {
 		t.Fatal(err)
 	}

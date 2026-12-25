@@ -1,5 +1,5 @@
 #!/bin/bash
-# Lay out the owner's home and the dadi account's state folder on every boot (dadi-home.service) and when
+# Lay out the owner's home and the dadi account's home on every boot (dadi-home.service) and when
 # Nas creates the owner (dadi users set), adding only what is missing and putting back the modes below.
 #
 # The owner (DADI_OWNER=ankur, /etc/dadi/owner.env) has his tree as his home, DADI_OWNER_HOME
@@ -13,13 +13,12 @@
 # `dadi users set <owner>`) the home is root:dadi so Nas and its helpers can start. SSH keys live in
 # /etc/ssh/authorized_keys.d, never in a home.
 #
-# dadi has no home under /var/home: its home is DADI_STATE (/var/lib/dadi-agent, 0700) on the system
-# disk, for its dotfiles, rootless Docker, toolchains, credentials and the helpers' cache
-# (~/.cache/dadi-helpers, which Nas makes).
+# dadi's home is /var/home/dadi (0700 dadi:dadi), for its dotfiles, rootless Docker, toolchains, credentials
+# and the helpers' cache (~/.cache/dadi-helpers, which Nas makes). Its shells start in the owner's home.
 set -euo pipefail
 
 SKEL=/etc/skel
-DADI_STATE=/var/lib/dadi-agent
+DADI_HOME=/var/home/dadi
 HOME_FOLDERS=(Inbox School Projects Documents Photos Videos)
 # Nas's own folders in the owner's home: the browser helper's downloads, the explorer's trash.
 NAS_FOLDERS=(Inbox/Downloads .trash)
@@ -45,10 +44,10 @@ seed() {
   done < <(find "$SKEL" -mindepth 1 -maxdepth 1 -print0)
 }
 
-install -d -m 0700 -o dadi -g dadi "$DADI_STATE"
-seed "$DADI_STATE" dadi:dadi
-chown dadi:dadi "$DADI_STATE"
-chmod 0700 "$DADI_STATE"
+install -d -m 0700 -o dadi -g dadi "$DADI_HOME"
+seed "$DADI_HOME" dadi:dadi
+chown dadi:dadi "$DADI_HOME"
+chmod 0700 "$DADI_HOME"
 
 # The tty1 console autologins dadi with no password. SSH is DenyUsers dadi.
 if passwd -S dadi | awk '{exit !($2 == "L")}'; then

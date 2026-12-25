@@ -22,9 +22,7 @@ visudo -c -q || fail "visudo -c"
 grep -qx '%wheel ALL=(ALL) NOPASSWD: ALL' /etc/sudoers.d/dadi-wheel || fail "wheel NOPASSWD rule missing"
 
 ! getent group box >/dev/null || fail "group box still exists"
-[ "$(getent passwd dadi | cut -d: -f6)" = /var/lib/dadi-agent ] || fail "dadi's home is not /var/lib/dadi-agent"
-fcontexts="$(semanage fcontext -l)"
-grep -qx '/var/lib/dadi-agent = /var/home/dadi' <<<"$fcontexts" || fail "dadi's home is not labelled as a home"
+[ "$(getent passwd dadi | cut -d: -f6)" = /var/home/dadi ] || fail "dadi's home is not /var/home/dadi"
 systemd-tmpfiles --create --prefix=/etc/ssh/authorized_keys.d
 [ "$(stat -c '%U %G %a' /etc/ssh/authorized_keys.d)" = 'root root 755' ] || fail "authorized_keys.d is not root:root 0755"
 dadi_sudo="$(sudo -n -l -U dadi 2>/dev/null || true)"
@@ -48,13 +46,13 @@ grep -qx 'DADI_OWNER_HOME=/var/home/ankur' /etc/dadi/owner.env || fail "owner.en
 # ensure-home.sh through the box's layouts: the communal tree still holding the folders (BRIDGE), a fresh
 # disk before the owner account exists, and after `dadi users set ankur`.
 mkdir -p /var/lib/dadi
-rm -rf /var/home/box /var/home/ankur /var/lib/dadi-agent
+rm -rf /var/home/box /var/home/ankur /var/home/dadi
 mkdir -p /var/home/box/Inbox
 /usr/libexec/dadi/ensure-home.sh >/dev/null
 [ ! -e /var/home/ankur ] || fail "ensure-home laid out the owner's home while the legacy tree holds the folders"
 [ "$(readlink /run/dadi-share.conf)" = /etc/samba/dadi-share-box.conf ] || fail "the legacy tree does not get its share"
-[ "$(stat -c '%U %a' /var/lib/dadi-agent)" = 'dadi 700' ] || fail "dadi's home is not dadi 0700"
-[ -f /var/lib/dadi-agent/.bashrc ] || fail "dadi's home is not seeded"
+[ "$(stat -c '%U %G %a' /var/home/dadi)" = 'dadi dadi 700' ] || fail "dadi's home is not dadi 0700"
+[ -f /var/home/dadi/.bashrc ] || fail "dadi's home is not seeded"
 
 rm -rf /var/home/box
 /usr/libexec/dadi/ensure-home.sh >/dev/null
