@@ -24,7 +24,7 @@ Workspace (a profile) -> Tab. There are no groups. Two kinds of workspace share 
 | POST | `/web/tabs/{id}/wake` | | `Tab` (live; starts the workspace's Chromium) | not_found, busy, profile_unavailable, workspace_system_owned |
 | GET | `/web/tabs/{id}/snapshot` | | `image/jpeg`, `ETag` = `snapshot_version` | not_found |
 | POST | `/web/tabs/{id}/prompts/{pid}` | `PromptAnswer` by kind (below) | 204; counts as use of an agent tab | invalid_request, prompt_closed |
-| GET | `/web/tabs/{id}/stream` | query `fps` 1-30 (5), `width` 320-1920 (960), `kbps` 100-8000 (600) | `video/h264`, chunked | invalid_request, not_found, frozen, stream_limit, encoder_unavailable, internal_error |
+| GET | `/web/tabs/{id}/stream` | query `fps` 1-30 (5), `width` 320-1920 (960), `kbps` 100-8000 (600) | `video/h264`, chunked | invalid_request, not_found, frozen, encoder_unavailable, internal_error |
 | POST | `/web/tabs/{id}/input` | `InputRequest` (`input_request.json`) | 200 `InputAck` (`input_ack.json`) | invalid_request, not_found, frozen |
 | GET | `/web/tabs/{id}/favicon?v=` | | `image/png`, `image/x-icon`, `image/svg+xml` or `image/jpeg`; `ETag`, `Cache-Control: private, max-age=31536000, immutable` (the `v` query changes with the icon) | not_found, favicon_not_found |
 | GET | `/web/tabs/{id}/snapshot?live=1` | | `image/jpeg` of a live tab now, `Cache-Control: no-store`, `X-Snapshot-At` | not_found, frozen |

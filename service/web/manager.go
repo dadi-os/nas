@@ -50,8 +50,6 @@ type ManagerConfig struct {
 	// encoder_unavailable.
 	FFmpeg  string
 	Encoder Encoder
-	// MaxStreams caps the tabs streamed at once; zero means MaxStreamedTabs.
-	MaxStreams int
 	// Masker passes every snapshot before it is stored; nil stores pictures as they are.
 	Masker Masker
 	// RetireAgent stops every helper task of an agent whose workspace is being removed and closes

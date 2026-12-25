@@ -8,7 +8,7 @@
   "prompt_closed": {"status": 409, "body": {"error": {"type": "prompt_closed", "message": "prompt p-0001 was already answered"}}},
   "profile_unavailable": {"status": 502, "body": {"error": {"type": "profile_unavailable", "message": "chromium did not start: <stderr>"}}},
   "encoder_unavailable": {"status": 503, "body": {"error": {"type": "encoder_unavailable", "message": "no video encoder opened"}}},
-  "stream_limit": {"status": 429, "body": {"error": {"type": "stream_limit", "message": "2 tabs are already streamed; close one first"}}},
+  "stream_limit": {"status": 429, "body": {"error": {"type": "stream_limit", "message": "tab t-1 already has 4 sessions; close one first"}}},
   "rtc_failed": {"status": 502, "body": {"error": {"type": "rtc_failed", "message": "could not establish the session"}}},
   "workspace_system_owned": {"status": 403, "body": {"error": {"type": "workspace_system_owned", "message": "workspace w-44444444 belongs to an agent; take over its tabs from the tab viewer and hand them back instead"}}},
   "favicon_not_found": {"status": 404, "body": {"error": {"type": "favicon_not_found", "message": "tab t-a0000002 has no favicon"}}},

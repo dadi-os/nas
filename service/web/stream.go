@@ -11,9 +11,6 @@ import (
 
 // Stream limits and timings.
 const (
-	// MaxStreamedTabs is how many tabs may be streamed at once. An encoder is a process and a
-	// core's worth of CPU, and the box encodes about 98 fps at 1080p.
-	MaxStreamedTabs = 2
 	// restartGap is the least time between two encoder starts of one tab.
 	restartGap = 250 * time.Millisecond
 	// idleRefeed re-sends the last picture when the page has been still this long, so a viewer

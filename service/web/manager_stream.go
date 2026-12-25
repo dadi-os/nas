@@ -21,24 +21,20 @@ func (noMask) Mask(_ context.Context, _ string, jpeg []byte) ([]byte, error) { r
 
 // streamState is the manager's streaming and input state, kept apart from the tab lifecycle's.
 type streamState struct {
-	smu        sync.Mutex
-	streams    map[string]*tabStream
-	maxStreams int
-	ffmpeg     string
-	encoder    Encoder
-	masker     Masker
-	resolve    func(string) (string, error)
-	stages     func(StageTimings)
-	imu        sync.Mutex
-	inputs     map[string]*tabInput
+	smu     sync.Mutex
+	streams map[string]*tabStream
+	ffmpeg  string
+	encoder Encoder
+	masker  Masker
+	resolve func(string) (string, error)
+	stages  func(StageTimings)
+	imu     sync.Mutex
+	inputs  map[string]*tabInput
 }
 
 func (m *Manager) initStreams(c ManagerConfig) {
-	m.streamState = streamState{streams: map[string]*tabStream{}, maxStreams: c.MaxStreams, ffmpeg: c.FFmpeg, encoder: c.Encoder,
+	m.streamState = streamState{streams: map[string]*tabStream{}, ffmpeg: c.FFmpeg, encoder: c.Encoder,
 		masker: c.Masker, resolve: c.ResolveFile, stages: c.Stages, inputs: map[string]*tabInput{}}
-	if m.maxStreams == 0 {
-		m.maxStreams = MaxStreamedTabs
-	}
 	if m.ffmpeg == "" {
 		m.ffmpeg = "ffmpeg"
 	}
@@ -62,18 +58,6 @@ func (m *Manager) streamOf(tab string) *tabStream {
 	return m.streams[tab]
 }
 
-// activeStreamsLocked counts the streams that still have viewers; one whose last viewer left
-// is stopping and no longer counts against MaxStreamedTabs. Callers hold smu.
-func (m *Manager) activeStreamsLocked() int {
-	n := 0
-	for _, s := range m.streams {
-		if !s.isEnded() {
-			n++
-		}
-	}
-	return n
-}
-
 func (m *Manager) dropStream(tab string, s *tabStream) {
 	m.smu.Lock()
 	if m.streams[tab] == s {
@@ -95,7 +79,8 @@ func (m *Manager) closeStream(tab string, reason error) {
 
 // Subscribe joins the stream of a live tab, starting its capture and encoder when no one is
 // watching it. frozen when the tab has no page, encoder_unavailable when no encoder opened at
-// start, stream_limit when the tab is not streamed and MaxStreamedTabs others are. The tab is
+// start. Any number of tabs may be streamed at once: a viewer watches one, so streams grow only with
+// connected viewers. The tab is
 // kept from being frozen for the governor's sake until the viewer is closed. Opening a view is use
 // of the tab, which restarts its expiry clock; watching it afterwards is not.
 func (m *Manager) Subscribe(ctx context.Context, id string, p StreamParams) (*StreamViewer, error) {
@@ -127,11 +112,6 @@ func (m *Manager) Subscribe(ctx context.Context, id string, p StreamParams) (*St
 	}
 	fresh := s == nil
 	if fresh {
-		if m.activeStreamsLocked() >= m.maxStreams {
-			m.smu.Unlock()
-			v.release()
-			return nil, Error{429, CodeStreamLimit, fmt.Sprintf("%d tabs are already streamed; close one first", m.maxStreams)}
-		}
 		if s, err = m.newTabStream(ctx, id, h, target); err != nil {
 			m.smu.Unlock()
 			v.release()

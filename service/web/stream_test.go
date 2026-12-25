@@ -411,14 +411,15 @@ func TestStreamRefusals(t *testing.T) {
 	g, tab, _, _, _ := streamingMgr(t)
 
 	var e Error
-	g.maxStreams = 1
 	v, err := g.Subscribe(context.Background(), tab.ID, StreamParams{FPS: 5, Width: 640, Kbps: 600})
 	if err != nil {
 		t.Fatal(err)
 	}
 	other := g.tab(t, tab.WorkspaceID, "https://example.org/")
-	if _, err := g.Subscribe(context.Background(), other.ID, StreamParams{FPS: 5, Width: 640, Kbps: 600}); !errors.As(err, &e) || e.Code != CodeStreamLimit || e.Status != 429 {
-		t.Fatalf("%v", err)
+	if v3, err := g.Subscribe(context.Background(), other.ID, StreamParams{FPS: 5, Width: 640, Kbps: 600}); err != nil {
+		t.Fatalf("a second tab streams alongside the first: %v", err)
+	} else {
+		v3.Close()
 	}
 	if v2, err := g.Subscribe(context.Background(), tab.ID, StreamParams{FPS: 5, Width: 640, Kbps: 600}); err != nil {
 		t.Fatalf("another viewer of a streamed tab is not another stream: %v", err)
@@ -485,11 +486,10 @@ func TestDelimitAfterMovesTheDelimiterToTheEnd(t *testing.T) {
 }
 
 // A viewer that leaves frees the tab's stream at once: the encoder is killed, not left to
-// finish, the slot counts for another tab straight away, and a viewer that reconnects while the
-// old capture is still stopping gets a fresh stream rather than frozen or stream_limit.
+// finish, and a viewer that reconnects while the old capture is still stopping gets a fresh
+// stream rather than frozen.
 func TestLastViewerLeavingReleasesTheStreamAtOnce(t *testing.T) {
 	g, tab, _, _, log := streamingMgr(t)
-	g.maxStreams = 1
 	p := StreamParams{FPS: 5, Width: 640, Kbps: 600}
 	other := g.tab(t, tab.WorkspaceID, "https://example.org/")
 
@@ -505,7 +505,7 @@ func TestLastViewerLeavingReleasesTheStreamAtOnce(t *testing.T) {
 	}
 	v, err := g.Subscribe(context.Background(), other.ID, p)
 	if err != nil {
-		t.Fatalf("a tab no one watches holds no stream slot: %v", err)
+		t.Fatalf("another tab streams after the first is left: %v", err)
 	}
 	defer v.Close()
 	eventually(t, "only the watched tab's encoder runs", func() bool {

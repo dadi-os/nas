@@ -16,7 +16,7 @@ const (
 	CodeProfileUnavailable = "profile_unavailable"
 	// CodeEncoderUnavailable is 503: no video encoder opened.
 	CodeEncoderUnavailable = "encoder_unavailable"
-	// CodeStreamLimit is 429: the tab is not being streamed and MaxStreamedTabs tabs already are.
+	// CodeStreamLimit is 429: the tab already has its most WebRTC sessions.
 	CodeStreamLimit = "stream_limit"
 	// CodeWebUnavailable is 503: the browser subsystem did not start, or the part a request needs
 	// is not available; the message names the cause.
