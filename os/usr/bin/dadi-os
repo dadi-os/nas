@@ -16,6 +16,9 @@ pending="$state/pending.json"
 rejected="$state/rejected"
 check_minutes=15
 owner_env="${DADI_OWNER_ENV:-/etc/dadi/owner.env}"
+# The admins' SSH keys, one root:root 0644 file per user (sshd's first AuthorizedKeysFile); tests point both elsewhere.
+keys_dir="${DADI_SSH_KEYS_DIR:-/etc/ssh/authorized_keys.d}"
+keys_uid="${DADI_SSH_KEYS_UID:-0}"
 
 # Operator state kept in /etc (relative paths, prefix match). ostree gives each deployment its own /etc, so a
 # rollback boots the old deployment's copy unless these are carried over first.
@@ -100,7 +103,9 @@ key_file_failure() {
 }
 
 # ssh_failed_checks prints one line per failing check of the owner's way in (sshd listening and its effective
-# policy, the owner's key file as StrictModes reads it, the wheel sudo rule); empty output means healthy.
+# policy, the owner's home, a key file sshd accepts: the root-owned 0644 $keys_dir/<owner>, or while keys are
+# still being copied the per-home one as StrictModes reads it, which a group-writable home fails; the wheel sudo
+# rule); empty output means healthy.
 ssh_failed_checks() {
   local owner="" pw uid home eff
   [ -f "$owner_env" ] && owner="$(sed -n 's/^DADI_OWNER=//p' "$owner_env")"
@@ -108,6 +113,7 @@ ssh_failed_checks() {
   pw="$(getent passwd "$owner")" || { echo "ssh_owner_missing"; return; }
   uid="$(cut -d: -f3 <<<"$pw")"
   home="$(cut -d: -f6 <<<"$pw")"
+  [ -d "$home" ] || echo "ssh_home_missing"
   systemctl is-active --quiet sshd || echo "unit_inactive:sshd"
   [ -n "$(ss -Hltn 'sport = :22')" ] || echo "ssh_not_listening"
   if ! eff="$(sshd -T -C "user=$owner,host=localhost,addr=127.0.0.1" 2>/dev/null)"; then
@@ -117,7 +123,7 @@ ssh_failed_checks() {
     grep -qx 'permitrootlogin no' <<<"$eff" || echo "ssh_root_login"
     awk -v u="$owner" '$1 == "allowusers" { for (i = 2; i <= NF; i++) if ($i == u) found = 1 } END { exit !found }' <<<"$eff" || echo "ssh_allowusers"
     awk '$1 == "denyusers" { for (i = 2; i <= NF; i++) if ($i == "dadi") found = 1 } END { exit !found }' <<<"$eff" || echo "ssh_denyusers"
-    local files f why ok=""
+    local files f why ok="" system=""
     files="$(awk '$1 == "authorizedkeysfile" { $1 = ""; print }' <<<"$eff")"
     for f in $files; do
       [ "$f" = none ] && continue
@@ -128,12 +134,20 @@ ssh_failed_checks() {
       f="${f//$'\x01'/%}"
       [[ "$f" == /* ]] || f="$home/$f"
       why="$(key_file_failure "$f" "$uid" "$home")"
+      if [ -z "$why" ] && [[ "$f" == "$keys_dir"/* ]] && [ "$(stat -L -c '%u %a' -- "$f")" != "$keys_uid 644" ]; then
+        why="not root-owned 0644"
+      fi
       if [ -z "$why" ]; then
         ok=1
+        [[ "$f" == "$keys_dir"/* ]] && system=1
         break
       fi
+      [ "$why" = missing ] && [[ "$f" != "$keys_dir"/* ]] && continue
       log warn ssh_keys_unreadable "an authorized keys file of the owner cannot be used" "user=$owner" "file=$f" "reason=$why" >&2
     done
+    if [ -n "$ok" ] && [ -z "$system" ]; then
+      log warn ssh_keys_home_only "the owner's keys are only in the home; copy them to $keys_dir" "user=$owner" "file=$f" >&2
+    fi
     [ -n "$ok" ] || echo "ssh_keys_unreadable"
   fi
   visudo -c -q >/dev/null 2>&1 || echo "sudo_config_invalid"

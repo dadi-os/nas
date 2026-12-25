@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The owner-access part of the post-upgrade health check (dadi-os ssh-check) against stubbed sshd, ss,
-# systemctl, getent, visudo and sudo and a real key file tree, so each failure has its stable name and no
-# key material is ever printed.
+# systemctl, getent, visudo and sudo and a real key file tree (the system key folder stands in for
+# /etc/ssh/authorized_keys.d), so each failure has its stable name and no key material is ever printed.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -9,7 +9,8 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 stubs="$work/bin"
 home="$work/home"
-mkdir -p "$stubs" "$home/.ssh"
+keys="$work/keys.d"
+mkdir -p "$stubs" "$home/.ssh" "$keys"
 chmod 700 "$home" "$home/.ssh"
 key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKEYMATERIALNEVERPRINTED test'
 printf '%s\n' "$key" >"$home/.ssh/authorized_keys"
@@ -25,11 +26,16 @@ stub visudo 'exit 0'
 stub sudo 'cat '"$work"'/sudo_l'
 
 healthy() {
-  printf 'pubkeyauthentication yes\npermitrootlogin no\nallowusers ankur\ndenyusers dadi\ndenyusers setup\nauthorizedkeysfile .ssh/authorized_keys\n' >"$work/sshd_t"
+  printf 'pubkeyauthentication yes\npermitrootlogin no\nallowusers ankur\ndenyusers dadi\ndenyusers setup\nauthorizedkeysfile %s/%%u .ssh/authorized_keys\n' "$keys" >"$work/sshd_t"
   echo 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:*' >"$work/ss"
   printf 'User ankur may run the following commands on os:\n    (ALL) ALL\n    (ALL) NOPASSWD: ALL\n' >"$work/sudo_l"
   rm -f "$work/systemctl"
-  chmod 700 "$home" "$home/.ssh"
+  mkdir -p "$home/.ssh"
+  chmod 755 "$work" "$keys"
+  chmod 2775 "$home"
+  chmod 700 "$home/.ssh"
+  printf '%s\n' "$key" >"$keys/ankur"
+  chmod 644 "$keys/ankur"
   printf '%s\n' "$key" >"$home/.ssh/authorized_keys"
   chmod 600 "$home/.ssh/authorized_keys"
 }
@@ -37,7 +43,7 @@ healthy() {
 fails=0
 expect() {
   local name="$1" want="$2" got
-  got="$(PATH="$stubs:$PATH" DADI_OWNER_ENV="$work/owner.env" bash "$root/os/usr/bin/dadi-os" ssh-check 2>"$work/stderr")"
+  got="$(PATH="$stubs:$PATH" DADI_OWNER_ENV="$work/owner.env" DADI_SSH_KEYS_DIR="$keys" DADI_SSH_KEYS_UID="$(id -u)" bash "$root/os/usr/bin/dadi-os" ssh-check 2>"$work/stderr")"
   if [ "$got" != "$want" ]; then
     echo "FAIL $name: got [$got], want [$want]" >&2
     fails=1
@@ -59,16 +65,24 @@ sed -i.bak 's/denyusers dadi/denyusers nobody/' "$work/sshd_t"
 expect denyusers_missing ssh_denyusers
 sed -i.bak 's/permitrootlogin no/permitrootlogin prohibit-password/' "$work/sshd_t"
 expect root_login ssh_root_login
-sed -i.bak 's#authorizedkeysfile .*#authorizedkeysfile /etc/ssh/none/%u .ssh/authorized_keys#' "$work/sshd_t"
-expect second_key_file_used ""
-chmod 664 "$home/.ssh/authorized_keys"
-expect keys_group_writable ssh_keys_unreadable
-chmod 770 "$home"
-expect home_group_writable ssh_keys_unreadable
-: >"$home/.ssh/authorized_keys"
-expect keys_empty ssh_keys_unreadable
+chmod 664 "$keys/ankur"
+expect system_keys_writable_home_group_writable ssh_keys_unreadable
+chmod 664 "$keys/ankur"
+chmod 755 "$home"
+expect system_keys_writable_home_keys_used ""
+grep -q ssh_keys_unreadable "$work/stderr" && grep -q ssh_keys_home_only "$work/stderr" || { echo "FAIL home_keys_used: no warning" >&2; fails=1; }
+: >"$keys/ankur"
+expect system_keys_empty_home_group_writable ssh_keys_unreadable
+rm "$keys/ankur"
+expect system_keys_missing_home_group_writable ssh_keys_unreadable
+rm "$keys/ankur"
+chmod 755 "$home"
+expect system_keys_missing_home_keys_used ""
 rm "$home/.ssh/authorized_keys"
-expect keys_missing ssh_keys_unreadable
+expect group_writable_home_system_keys_only ""
+grep -q ssh_keys_unreadable "$work/stderr" && { echo "FAIL system_keys_only: warned" >&2; fails=1; }
+rm -rf "$home"
+expect home_missing ssh_home_missing
 : >"$work/ss"
 expect not_listening ssh_not_listening
 echo 3 >"$work/systemctl"

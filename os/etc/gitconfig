@@ -1,4 +1,5 @@
-# The box tree is shared by ankur and dadi (group box), so a repository there is often owned by the other
-# account; git trusts it. A shared repository should also set core.sharedRepository=group.
+# A person's home is shared with guests (dadi) through the person's group, so a repository there is often
+# owned by the other account; git trusts repositories in the homes. A shared repository should also set
+# core.sharedRepository=group.
 [safe]
-	directory = /var/home/box/*
+	directory = /var/home/*
