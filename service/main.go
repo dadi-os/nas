@@ -139,6 +139,11 @@ func main() {
 		}
 	}
 	stopWeb := make(chan struct{})
+	watch, err := newFindWatch()
+	if err != nil {
+		slog.Warn("the file name index is checked on a timer", "code", LogFindWatchPartial, "err", err)
+	}
+	files.index.start(watch, stopWeb)
 	webDir := filepath.Join(state.dir, "web")
 	webGate := web.NewGate(writeError)
 	webUp, webErr := startWeb(webDir, browserCgroup, host, changes, retireAgent, webGate, rtcPort, rtcInterfaces, stopWeb)

@@ -31,6 +31,18 @@ const (
 	LogLegacyTreeServed = "legacy_tree_served"
 )
 
+// File name index code (POST /fs/find) and log events.
+const (
+	// CodeNotIndexed is a search inside a folder whose contents are left out of the index (409).
+	CodeNotIndexed = "not_indexed"
+
+	LogFindIndexBuilt    = "find_index_built"
+	LogFindIndexFailed   = "find_index_failed"
+	LogFindFolderUnread  = "find_folder_unread"
+	LogFindWatchPartial  = "find_watch_partial"
+	LogFindWatchOverflow = "find_watch_overflow"
+)
+
 // Git read API codes (GET /git/*) and log events.
 const (
 	CodeNotARepo     = "not_a_repo"

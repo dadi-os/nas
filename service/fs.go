@@ -38,13 +38,22 @@ type fsHost struct {
 	uploadMax int64
 	// bus receives an fs_changed event per changed path; nil publishes nothing.
 	bus *changeBus
+	// index holds the names in the owner's home for POST /fs/find.
+	index *findIndex
 	// writeMu makes the if_match check and the rename of one write a single step.
 	writeMu sync.Mutex
 }
 
 // newFSHost returns the filesystem API backed by host.
 func newFSHost(host *hostRuntime) *fsHost {
-	return &fsHost{host: host, uploadMax: uploadMaxBytes}
+	asOwner := func(fn func() error) error {
+		owner, err := host.accountFor("user")
+		if err != nil {
+			return err
+		}
+		return host.asAccount(owner, fn)
+	}
+	return &fsHost{host: host, uploadMax: uploadMaxBytes, index: newFindIndex(host.ownerHome, osDisk{}, asOwner)}
 }
 
 // writePathError maps a path resolution or filesystem error to its HTTP status and code.
@@ -696,9 +705,16 @@ func fsCaller(w http.ResponseWriter, r *http.Request) (string, bool) {
 	return by, true
 }
 
-// changed publishes an fs_changed event for path, which a mutation has just written, created,
+// changed puts path right in the file name index and publishes an fs_changed event for it, which a mutation has just written, created,
 // moved or removed. Only paths in the owner's home are announced. A path that is gone has mtime 0.
 func (f *fsHost) changed(path, by string) {
+	if node, at := f.index.touch(path); node != nil {
+		go func() {
+			if err := f.index.as(func() error { f.index.walk(node, at); return nil }); err != nil {
+				slog.Error("new folder not read into the file name index", "code", LogFindIndexFailed, "path", at, "err", err)
+			}
+		}()
+	}
 	if f.bus == nil || !pathUnderPrefix(path, f.host.ownerHome) {
 		return
 	}
@@ -812,6 +828,7 @@ func (f *fsHost) register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /fs/write", f.asCaller(f.handleWrite))
 	mux.HandleFunc("POST /fs/edit", f.asCaller(f.handleEdit))
 	mux.HandleFunc("POST /fs/glob", f.asCaller(f.handleGlob))
+	mux.HandleFunc("POST /fs/find", f.asCaller(f.handleFind))
 	mux.HandleFunc("POST /fs/grep", f.asCaller(f.handleGrep))
 	mux.HandleFunc("GET /fs/list", f.asCaller(f.handleList))
 	mux.HandleFunc("GET /fs/stat", f.asCaller(f.handleStat))
