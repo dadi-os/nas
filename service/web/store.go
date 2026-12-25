@@ -2014,8 +2014,8 @@ var clientFolderID = regexp.MustCompile(`^f-[0-9a-f]{8}$`)
 const maxPathBytes = 4096
 
 // validateFilePath accepts "" (none), a file:// URL or an absolute path, spelled canonically: no
-// empty, "." or ".." segments and no trailing slash. Nas does not resolve it here; the file API
-// decides what the path may reach.
+// empty, "." or ".." segments. One trailing slash marks a folder and is kept as given. Nas does
+// not resolve the path here; the file API decides what it may reach.
 func validateFilePath(p string) error {
 	if p == "" {
 		return nil
@@ -2030,7 +2030,7 @@ func validateFilePath(p string) error {
 	if rest == "/" {
 		return nil
 	}
-	for _, seg := range strings.Split(rest[1:], "/") {
+	for _, seg := range strings.Split(strings.TrimSuffix(rest[1:], "/"), "/") {
 		if seg == "" || seg == "." || seg == ".." {
 			return invalid("path %q is not canonical", p)
 		}

@@ -20,6 +20,7 @@ func TestANewTabBecomesEachKindInItsPlace(t *testing.T) {
 		}},
 		{`{"kind":"web","url":"https://a.example/box"}`, func(d Tab) bool { return d.Kind == KindWeb && d.Where == WhereBox && d.State == TabLive }},
 		{`{"kind":"file","path":"/a/b.go"}`, func(d Tab) bool { return d.Kind == KindFile && d.Path == "/a/b.go" && d.Where == WhereBox }},
+		{`{"kind":"file","path":"file:///a/b/"}`, func(d Tab) bool { return d.Kind == KindFile && d.Path == "file:///a/b/" && d.Where == WhereBox }},
 		{fmt.Sprintf(`{"kind":"terminal","cwd":%q}`, dir), func(d Tab) bool {
 			return d.Kind == KindTerminal && d.TerminalID != "" && d.State == TabLive && s.terms.cwds[len(s.terms.cwds)-1] == dir
 		}},
@@ -95,5 +96,31 @@ func TestANewTabExpires(t *testing.T) {
 	clock.t = clock.t.Add(UserTabLifetime + time.Hour)
 	if gone, err := h.Sweep(); err != nil || len(gone) != 1 {
 		t.Fatalf("%v %v", gone, err)
+	}
+}
+
+// A folder is the same file tab with a trailing slash, in every request that names one.
+func TestAFileTabHoldsAFolder(t *testing.T) {
+	s := newShellAPI(t)
+	ws := s.h.workspace(t, "w")
+	var tab Tab
+	if rec := s.call("POST", "/web/workspaces/"+ws.ID+"/tabs", `{"kind":"file","path":"file:///a/"}`, &tab); rec.Code != 201 || tab.Path != "file:///a/" {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	at := "/web/tabs/" + tab.ID
+	for _, body := range []string{`{"pinned":true}`, `{"path":"file:///a/b.md"}`, `{"path":"file:///a/c/"}`, `{"path":"file:///"}`, `{"pinned_path":"file:///a/c/"}`, `{"home":true}`} {
+		if rec := s.call("PATCH", at, body, nil); rec.Code != 200 {
+			t.Fatalf("%s: %d %s", body, rec.Code, rec.Body)
+		}
+	}
+	d, err := s.h.store.Tab(tab.ID)
+	if err != nil || !d.Pinned || d.Path != "file:///a/c/" || d.PinnedPath != "file:///a/c/" {
+		t.Errorf("%+v %v", d.Tab, err)
+	}
+	for _, body := range []string{`{"path":"file:////"}`, `{"path":"file:///a//"}`, `{"path":"file:///a/../"}`, `{"path":"a/"}`} {
+		s.expectError("PATCH", at, body, 400, CodeInvalidRequest)
+	}
+	if err := validateTree(s.h.store.Tree()); err != nil {
+		t.Error(err)
 	}
 }
