@@ -2,7 +2,7 @@
 
 Go types in `../../git.go` and `../../gitwatch.go`; every JSON file here round-trips through them (`git_contract_test.go`). Errors are `{error: {type, message}}`. Git is read-only in Nas: staging, committing, branches and remotes are done from the terminal.
 
-`path` is an absolute path or `file:///` URL inside the box tree. The repository is the nearest ancestor holding `.git` (found without starting a process). Responses use paths relative to `root`.
+`path` is an absolute path or `file:///` URL inside the owner's home. The repository is the nearest ancestor holding `.git` (found without starting a process). Responses use paths relative to `root`.
 
 | Method | Path | Success | Errors |
 | --- | --- | --- | --- |

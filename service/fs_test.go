@@ -23,7 +23,7 @@ func testFSEnv(t *testing.T) (*fsHost, *http.ServeMux, string) {
 	fh := newFSHost(host)
 	mux := http.NewServeMux()
 	fh.register(mux)
-	return fh, mux, host.boxDir
+	return fh, mux, host.ownerHome
 }
 
 func TestFSReadOffsetLimit(t *testing.T) {

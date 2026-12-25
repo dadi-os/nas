@@ -76,13 +76,10 @@ func newTerminalHost(host *hostRuntime, killGrace time.Duration) *terminalHost {
 }
 
 // newUserTerminalHost returns the server of the user's terminal tabs: u<n> sessions run as the
-// owner on the shared box tree (as dadi under the BRIDGE layout), on host.userTmuxSocket.
+// owner, starting in the owner's home, on host.userTmuxSocket.
 func newUserTerminalHost(host *hostRuntime, killGrace time.Duration) *terminalHost {
 	t := newTerminalHost(host, killGrace)
-	t.socket, t.prefix, t.names = host.userTmuxSocket, "u", userSessionNameRe
-	if host.shared {
-		t.runAs = host.owner
-	}
+	t.socket, t.prefix, t.names, t.runAs = host.userTmuxSocket, "u", userSessionNameRe, host.owner
 	return t
 }
 
@@ -226,7 +223,7 @@ type createTerminalResponse struct {
 	Cwd string `json:"cwd"`
 }
 
-// handleCreate is POST /terminals: starts a tmux session in cwd (the box tree when omitted)
+// handleCreate is POST /terminals: starts a tmux session in cwd (the owner's home when omitted)
 // under the requested id, or the lowest free one.
 func (t *terminalHost) handleCreate(w http.ResponseWriter, r *http.Request) {
 	var req createTerminalRequest
@@ -294,7 +291,7 @@ func (t *terminalHost) ownedDir(dir string) error {
 	return nil
 }
 
-// create starts a tmux session in cwd (the box tree when empty) under id, or the lowest free
+// create starts a tmux session in cwd (the owner's home when empty) under id, or the lowest free
 // <prefix><n> when id is empty. A non-empty history is the id of the terminal tab whose command
 // history the shell keeps. Bad input and a running id are apiErrors.
 func (t *terminalHost) create(id, cwd, history string) (createTerminalResponse, error) {

@@ -529,14 +529,10 @@ func TestTmuxCmdSlice(t *testing.T) {
 	}
 
 	host.switchUser = true
-	host.userTmuxSocket, host.owner, host.shared = "/run/dadi/user/tmux.sock", "ankur", true
+	host.userTmuxSocket, host.owner = "/run/dadi/user/tmux.sock", "ankur"
 	user := strings.Join(newUserTerminalHost(host, time.Second).tmuxCmd("new-session").Args, " ")
 	if !strings.Contains(user, "--slice=dadi-terminals.slice") || !strings.Contains(user, "runuser -u ankur -- tmux -u -S /run/dadi/user/tmux.sock new-session") {
 		t.Fatalf("user new-session argv: %s", user)
-	}
-	host.shared = false
-	if bridge := strings.Join(newUserTerminalHost(host, time.Second).tmuxCmd("ls").Args, " "); !strings.HasPrefix(bridge, "runuser -u dadi -- tmux -u -S /run/dadi/user/tmux.sock") {
-		t.Fatalf("user tabs under the BRIDGE layout run as dadi: %s", bridge)
 	}
 }
 

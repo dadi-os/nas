@@ -55,7 +55,7 @@ func startWeb(webDir, browserCgroup string, host *hostRuntime, changes *changeBu
 		slog.Error("web streams unavailable", "code", web.CodeEncoderUnavailable, "err", err)
 	}
 	manager, err := web.NewManager(web.ManagerConfig{Store: store, Processes: supervisor, Memory: web.CgroupMemory(browserCgroup), Sink: changes,
-		DownloadsDir: filepath.Join(host.boxDir, helpers.DownloadsDir), SnapshotDir: filepath.Join(webDir, "snapshots"), FaviconDir: filepath.Join(webDir, "favicons"), Now: time.Now,
+		DownloadsDir: filepath.Join(host.ownerHome, helpers.DownloadsDir), SnapshotDir: filepath.Join(webDir, "snapshots"), FaviconDir: filepath.Join(webDir, "favicons"), Now: time.Now,
 		FFmpeg: "ffmpeg", Encoder: encoder, RetireAgent: retireAgent, ResolveFile: host.resolveUploadFile})
 	if err != nil {
 		_ = store.Close()
@@ -75,7 +75,7 @@ func startWeb(webDir, browserCgroup string, host *hostRuntime, changes *changeBu
 }
 
 func (w *webSubsystem) kit(host *hostRuntime, chaaviURL string, sp *sites.Store) helpers.Kit {
-	return browser.New(w.manager, w.agents, host.asDadi, chaaviURL, host.boxDir, sp)
+	return browser.New(w.manager, w.agents, host.asDadi, chaaviURL, host.ownerHome, sp)
 }
 
 // shutdown persists the tree first, then freezes tabs and stops Chromium within ctx.

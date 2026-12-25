@@ -60,7 +60,7 @@ type Kit struct {
 	http    *http.Client
 }
 
-// New builds the terminal kit, reading its charter and doctrine. home is the box tree.
+// New builds the terminal kit, reading its charter and doctrine. home is the owner's home.
 func New(nasURL, chaaviURL, home string, tabs Tabs) (*Kit, error) {
 	charter, err := charterFiles.ReadFile("charter.md")
 	if err != nil {
@@ -148,7 +148,7 @@ func (k *Kit) call(method, url string, body, out any, opts ...func(*http.Request
 	return json.Unmarshal(raw, out)
 }
 
-// Wake opens a shell for t in where's directory, else its own (the box tree when it has none),
+// Wake opens a shell for t in where's directory, else its own (the owner's home when it has none),
 // closing the shell it had before sleep or a Nas restart if it still runs.
 func (k *Kit) Wake(t *helpers.Task, where helpers.Where) error {
 	if t.Resource != "" {

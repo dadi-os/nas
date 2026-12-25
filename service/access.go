@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"os/user"
 	"regexp"
 	"sort"
 	"strconv"
@@ -24,8 +23,8 @@ const (
 	nobodyUID      = 65534
 	tpmStatusPath  = "/var/lib/dadi/tpm.json"
 	sshAllowConfig = "/etc/ssh/sshd_config.d/20-dadi-allow.conf"
-	// boxGroup owns the box tree (/var/home/box); SSH admins and dadi are its members.
-	boxGroup = "box"
+	// ensureHomeScript lays out the owner's home and grants dadi its group (dadi-home.service runs it at boot).
+	ensureHomeScript = "/usr/libexec/dadi/ensure-home.sh"
 )
 
 var (
@@ -97,7 +96,7 @@ func registerAccessRoutes(mux *http.ServeMux, s stateConfig) {
 			writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, "invalid json body")
 			return
 		}
-		created, err := provisionSSHUser(req.Username, req.Password)
+		created, err := provisionSSHUser(req.Username, req.Password, s.owner)
 		if err != nil {
 			if isValidateErr(err) {
 				writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, err.Error())
@@ -280,9 +279,11 @@ func lookupPasswd(name string) (passwdRecord, bool, error) {
 	return rec, true, nil
 }
 
-// provisionSSHUser creates an SSH user in wheel and box (the box tree's group) or sets the password
-// on an existing one, and sets the same Samba password so the login also opens the [dadi] share.
-func provisionSSHUser(username, password string) (created bool, err error) {
+// provisionSSHUser creates an SSH user in wheel with a home of its own (/var/home/<name>) or sets the
+// password on an existing one, and sets the same Samba password so the login also opens the [dadi]
+// share. A new owner (owner, DADI_OWNER) gets its home laid out by ensure-home.sh, which also grants
+// dadi its group.
+func provisionSSHUser(username, password, owner string) (created bool, err error) {
 	username = strings.TrimSpace(username)
 	if err := validateSSHUsername(username); err != nil {
 		return false, err
@@ -299,20 +300,16 @@ func provisionSSHUser(username, password string) (created bool, err error) {
 			return false, errSSHReserved
 		}
 	} else {
-		groups := "wheel," + boxGroup
-		// BRIDGE: a box that has not had the live move may not have group box yet; its admins join it
-		// in that move. Removal step: once every box has group box, always pass wheel,box.
-		var unknown user.UnknownGroupError
-		if _, err := user.LookupGroup(boxGroup); errors.As(err, &unknown) {
-			groups = "wheel"
-		} else if err != nil {
-			return false, fmt.Errorf("lookup group %s: %w", boxGroup, err)
-		}
-		cmd := exec.Command("useradd", "--create-home", "--groups", groups, "--shell", "/bin/bash", username)
+		cmd := exec.Command("useradd", "--create-home", "--groups", "wheel", "--shell", "/bin/bash", username)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return false, fmt.Errorf("useradd: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
 		created = true
+		if username == owner {
+			if out, err := exec.Command(ensureHomeScript).CombinedOutput(); err != nil {
+				return created, fmt.Errorf("%s: %w (%s)", ensureHomeScript, err, strings.TrimSpace(string(out)))
+			}
+		}
 	}
 	if err := setSSHPassword(username, password); err != nil {
 		return created, err
@@ -326,7 +323,8 @@ func provisionSSHUser(username, password string) (created bool, err error) {
 	return created, nil
 }
 
-// removeSSHUser deletes an appliance SSH login and its Samba entry and rewrites AllowUsers.
+// removeSSHUser deletes an appliance SSH login and its Samba entry and rewrites AllowUsers. The
+// person's home, their tree, stays on the disk.
 func removeSSHUser(username string) error {
 	username = strings.TrimSpace(username)
 	if err := validateSSHUsername(username); err != nil {
@@ -345,7 +343,7 @@ func removeSSHUser(username string) error {
 	if err := removeSambaUser(username); err != nil {
 		return err
 	}
-	cmd := exec.Command("userdel", "--remove", username)
+	cmd := exec.Command("userdel", username)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("userdel: %w (%s)", err, strings.TrimSpace(string(out)))
 	}

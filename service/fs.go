@@ -475,7 +475,7 @@ type pathMtime struct {
 	isDir bool
 }
 
-// handleGlob is POST /fs/glob: doublestar matches under cwd (the box tree when omitted),
+// handleGlob is POST /fs/glob: doublestar matches under cwd (the owner's home when omitted),
 // newest first, up to limit. Each match is in paths and, with is_dir, in entries.
 func (f *fsHost) handleGlob(w http.ResponseWriter, r *http.Request) {
 	var req globRequest
@@ -561,7 +561,7 @@ type grepResponse struct {
 	Truncated bool        `json:"truncated"`
 }
 
-// handleGrep is POST /fs/grep: ripgrep matches under cwd (the box tree when omitted),
+// handleGrep is POST /fs/grep: ripgrep matches under cwd (the owner's home when omitted),
 // bounded by limit and max_bytes. ripgrep's output is streamed and ripgrep is stopped once a
 // bound is hit, so a broad pattern costs only the matches returned.
 func (f *fsHost) handleGrep(w http.ResponseWriter, r *http.Request) {
@@ -697,9 +697,9 @@ func fsCaller(w http.ResponseWriter, r *http.Request) (string, bool) {
 }
 
 // changed publishes an fs_changed event for path, which a mutation has just written, created,
-// moved or removed. Only paths in the box tree are announced. A path that is gone has mtime 0.
+// moved or removed. Only paths in the owner's home are announced. A path that is gone has mtime 0.
 func (f *fsHost) changed(path, by string) {
-	if f.bus == nil || !pathUnderPrefix(path, f.host.boxDir) {
+	if f.bus == nil || !pathUnderPrefix(path, f.host.ownerHome) {
 		return
 	}
 	var mtime int64
@@ -759,7 +759,7 @@ func (f *fsHost) replaceFile(path, ifMatch string, edit func(old []byte) ([]byte
 // writeFileAtomic replaces path with body through a temporary file in the same folder: written,
 // synced and renamed over the target, so a crash or failure leaves the old content (or no file)
 // and never a half-written one. The mode and owner of the file it replaces (prior, nil for a new
-// file, which gets 0664) carry over. In the shared box tree the writer usually cannot give the file
+// file, which gets 0664) carry over. In the owner's home the writer usually cannot give the file
 // back to another account; then only the group is kept, and a group that cannot be kept is logged.
 func writeFileAtomic(path string, body []byte, prior fs.FileInfo) error {
 	if real, err := filepath.EvalSymlinks(path); err == nil {
@@ -830,7 +830,7 @@ func (h *hostRuntime) callerAccount(ctx context.Context) account {
 }
 
 // asCaller serves h with the filesystem identity of the account the request's X-Dadi-By names
-// (hostRuntime.accountFor): the owner for "user" on the box tree, dadi otherwise, so a write
+// (hostRuntime.accountFor): the owner for "user" on the owner's home, dadi otherwise, so a write
 // belongs to whoever made it, as from their own terminal. A missing owner is 503 owner_missing.
 func (f *fsHost) asCaller(h http.HandlerFunc) http.HandlerFunc {
 	if !f.host.switchUser {

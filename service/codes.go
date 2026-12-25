@@ -26,8 +26,9 @@ const (
 	CodeInterruptEscalated   = "interrupt_escalated"
 	// CodeOwnerMissing is user-attributed work while the DADI_OWNER account does not exist (503).
 	CodeOwnerMissing = "owner_missing"
-	// LogBoxTreeMissing is the BRIDGE start on the legacy dadi home because DADI_BOX does not exist.
-	LogBoxTreeMissing = "box_tree_missing"
+	// LogLegacyTreeServed is the BRIDGE start on the communal legacy tree, which still holds the six
+	// home folders, instead of DADI_OWNER_HOME.
+	LogLegacyTreeServed = "legacy_tree_served"
 )
 
 // Git read API codes (GET /git/*) and log events.

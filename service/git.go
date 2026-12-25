@@ -130,7 +130,7 @@ func (g *gitHost) register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /git/show", g.fs.asCaller(g.handleShow))
 }
 
-// locate resolves raw (an absolute path or file:/// URL) inside the box tree and walks up to the
+// locate resolves raw (an absolute path or file:/// URL) inside the owner's home and walks up to the
 // directory holding .git. root is "" when the path is in no repository, which costs no process.
 func (g *gitHost) locate(raw string) (abs, root string, err error) {
 	raw = strings.TrimSpace(raw)
@@ -149,11 +149,11 @@ func (g *gitHost) locate(raw string) (abs, root string, err error) {
 	if info, serr := os.Stat(abs); serr != nil || !info.IsDir() {
 		dir = filepath.Dir(abs)
 	}
-	for pathUnderPrefix(dir, g.fs.host.boxDir) {
+	for pathUnderPrefix(dir, g.fs.host.ownerHome) {
 		if _, serr := os.Lstat(filepath.Join(dir, ".git")); serr == nil {
 			return abs, dir, nil
 		}
-		if dir == g.fs.host.boxDir {
+		if dir == g.fs.host.ownerHome {
 			break
 		}
 		dir = filepath.Dir(dir)
@@ -232,7 +232,7 @@ func (g *gitHost) runGit(ctx context.Context, root string, max int, args ...stri
 func (g *gitHost) runGitOnce(ctx context.Context, root string, max int, args []string) ([]byte, error) {
 	cmd := g.fs.host.command("git", args...)
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "HOME="+g.fs.host.boxDir, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=0", "LC_ALL=C")
+	cmd.Env = append(os.Environ(), "HOME="+g.fs.host.ownerHome, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=0", "LC_ALL=C")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	kill := func() {
 		if cmd.Process != nil {
