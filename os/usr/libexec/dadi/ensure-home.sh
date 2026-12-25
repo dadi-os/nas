@@ -10,12 +10,12 @@
 # account exists (a fresh install, until `dadi users set <owner>`) the home is root:dadi so Nas and its
 # helpers can start. SSH keys live in /etc/ssh/authorized_keys.d, never in a home.
 #
-# dadi has no home under /var/home: its home is DADI_STATE (/var/lib/dadi/agent, 0700) on the system
+# dadi has no home under /var/home: its home is DADI_STATE (/var/lib/dadi-agent, 0700) on the system
 # disk, for its dotfiles, rootless Docker, toolchains and credentials.
 set -euo pipefail
 
 SKEL=/etc/skel
-DADI_STATE=/var/lib/dadi/agent
+DADI_STATE=/var/lib/dadi-agent
 HOME_FOLDERS=(Inbox School Projects Documents Photos Videos)
 # Nas's own folders in the owner's home: helpers' downloads and output, the explorer's trash.
 NAS_FOLDERS=(Inbox/Downloads .cache .cache/dadi-helpers .trash)
