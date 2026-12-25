@@ -279,10 +279,9 @@ func lookupPasswd(name string) (passwdRecord, bool, error) {
 	return rec, true, nil
 }
 
-// provisionSSHUser creates an SSH user in wheel with a home of its own (/var/home/<name>) or sets the
-// password on an existing one, and sets the same Samba password so the login also opens the [dadi]
-// share. A new owner (owner, DADI_OWNER) gets its home laid out by ensure-home.sh, which also grants
-// dadi its group.
+// provisionSSHUser creates an SSH user in wheel or sets the password on an existing one, and sets the
+// same Samba password so the login also opens the [dadi] share. Creating the owner (DADI_OWNER) runs
+// ensure-home.sh, which lays out his home, his tree, and adds dadi to his group.
 func provisionSSHUser(username, password, owner string) (created bool, err error) {
 	username = strings.TrimSpace(username)
 	if err := validateSSHUsername(username); err != nil {
@@ -323,8 +322,8 @@ func provisionSSHUser(username, password, owner string) (created bool, err error
 	return created, nil
 }
 
-// removeSSHUser deletes an appliance SSH login and its Samba entry and rewrites AllowUsers. The
-// person's home, their tree, stays on the disk.
+// removeSSHUser deletes an appliance SSH login and its Samba entry and rewrites AllowUsers. The home
+// stays on the disk: the owner's is the whole tree.
 func removeSSHUser(username string) error {
 	username = strings.TrimSpace(username)
 	if err := validateSSHUsername(username); err != nil {

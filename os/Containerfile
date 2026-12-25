@@ -85,7 +85,7 @@ RUN grep -E '^(video|render|input):' /usr/lib/group >> /etc/group
 
 RUN mkdir -p /var/lib/headscale /var/lib/loki /var/lib/alloy
 
-# smbd serves each person's home ([dadi], /run/dadi-share.conf), labelled as a home (user_home_t).
+# smbd serves Ankur's home ([dadi], /run/dadi-share.conf), labelled as a home (user_home_t).
 RUN semanage boolean --modify --on samba_export_all_rw
 # dadi's home is /var/lib/dadi-agent; it is labelled as a home (user_home_dir_t, and the home rules under it
 # such as rootless container storage), as it was under /var/home.

@@ -32,12 +32,12 @@ for share in home box; do
   ln -sfn "/etc/samba/dadi-share-$share.conf" /run/dadi-share.conf
   testparm -s --section-name=dadi /etc/samba/smb.conf >"$work/smb.$share" 2>/dev/null || fail "testparm rejects the $share share"
 done
-grep -q 'path = /var/home/%U' "$work/smb.home" || fail "home share path"
-grep -q 'force group = %U' "$work/smb.home" || fail "home share force group"
+grep -q 'path = /var/home/ankur' "$work/smb.home" || fail "home share path"
+grep -q 'force group = ankur' "$work/smb.home" || fail "home share force group"
 ! grep -q 'force user' "$work/smb.home" || fail "home share forces a user"
 grep -q 'path = /var/home/box' "$work/smb.box" || fail "legacy box share path"
 
-[ "$(git config --system --get safe.directory)" = '/var/home/*' ] || fail "system safe.directory"
+[ "$(git config --system --get safe.directory)" = '/var/home/ankur/*' ] || fail "system safe.directory"
 command -v setfacl >/dev/null || fail "setfacl missing (ensure-home.sh)"
 [ ! -e /etc/profile.d/dadi-box.sh ] || fail "the login cd hack is back"
 grep -qx 'DADI_OWNER=ankur' /etc/dadi/owner.env || fail "owner.env owner"
@@ -80,7 +80,7 @@ getfacl -cp /var/home/ankur/School/course/notes.md | grep -qx 'mask::rw-' || fai
 [ "$(stat -c '%a' /var/home/ankur/School/course)" = 2775 ] || fail "a folder dadi makes is not 2775"
 runuser -u ankur -- sh -c 'umask 022; echo more >> /var/home/ankur/School/course/notes.md; touch /var/home/ankur/School/mine.md'
 runuser -u dadi -- sh -c 'echo edit >> /var/home/ankur/School/mine.md' || fail "dadi cannot edit what the owner made"
-# The top of the home is the owner's alone to change: a guest may not create, rename or replace anything there.
+# The top of the home is the owner's alone to change: dadi may not create, rename or replace anything there.
 ! runuser -u dadi -- sh -c 'echo x > /var/home/ankur/.probe-rc' 2>/dev/null || fail "dadi created a dotfile at the top of the owner's home"
 runuser -u ankur -- sh -c 'umask 022; echo x > /var/home/ankur/.probe-rc' || fail "the owner cannot create at the top of his home"
 ! runuser -u dadi -- sh -c 'echo x >> /var/home/ankur/.probe-rc' 2>/dev/null || fail "dadi can write a new dotfile of the owner"

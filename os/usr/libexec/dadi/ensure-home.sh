@@ -2,14 +2,13 @@
 # Lay out the owner's home and the dadi account's state folder on every boot (dadi-home.service) and when
 # Nas creates the owner (dadi users set), adding only what is missing and putting back the modes below.
 #
-# The owner (DADI_OWNER, /etc/dadi/owner.env) is a person whose home, DADI_OWNER_HOME (/var/home/<name>),
-# is their tree: the six home folders that Nas, SMB, terminals and file:// links serve, and their dotfiles.
-# dadi, the agents' account, is a guest: access is membership of the owner's private group, which this
-# grants. The top of the home is <owner>:<group> 2750 with no ACL: the group may enter and read but never
+# The owner (DADI_OWNER=ankur, /etc/dadi/owner.env) has his tree as his home, DADI_OWNER_HOME
+# (/var/home/ankur): the six home folders that Nas, SMB, terminals and file:// links serve, and his dotfiles.
+# dadi, the agents' account, gets in through membership of the owner's group, which this grants. The top of the home is <owner>:<group> 2750 with no ACL: the group may enter and read but never
 # create, rename or replace anything there, since a dotfile there (.bashrc, .gitconfig) runs as the owner,
 # who has sudo. The six folders (and Inbox/Downloads inside) are 2775, setgid, with the default ACL
 # g:<group>:rwX, so what either account makes inside them stays group-owned and writable by both whatever
-# the umask. .trash (the explorer's) is the same plus the sticky bit, so a guest can trash into it but not
+# the umask. .trash (the explorer's) is the same plus the sticky bit, so dadi can trash into it but not
 # rename or replace what the owner trashed. Before the owner account exists (a fresh install, until
 # `dadi users set <owner>`) the home is root:dadi so Nas and its helpers can start. SSH keys live in
 # /etc/ssh/authorized_keys.d, never in a home.
@@ -27,8 +26,8 @@ NAS_FOLDERS=(Inbox/Downloads .trash)
 OWNER="" OWNER_HOME=""
 [ -f /etc/dadi/owner.env ] && . /etc/dadi/owner.env && OWNER="${DADI_OWNER:-}" OWNER_HOME="${DADI_OWNER_HOME:-}"
 [ -n "$OWNER" ] && [ -n "$OWNER_HOME" ] || { echo "DADI_OWNER and DADI_OWNER_HOME must be set in /etc/dadi/owner.env" >&2; exit 1; }
-# BRIDGE: the communal tree of the layout before per-person homes, served while it still holds the six
-# folders (until the live move in workspace-ide-spec-2026-12-24/migration-plan.md, "Per-person homes").
+# BRIDGE: the communal tree of the earlier layout, served while it still holds the six folders (until the
+# live move in workspace-ide-spec-2026-12-24/migration-plan.md, "Ankur's home (live steps)").
 # Removal step: once no box has /var/home/box, delete LEGACY_TREE and its branch below,
 # /etc/samba/dadi-share-box.conf, DADI_LEGACY_TREE in nas.service and Nas's legacyTree.
 LEGACY_TREE=/var/home/box

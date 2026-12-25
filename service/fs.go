@@ -760,7 +760,7 @@ func (f *fsHost) replaceFile(path, ifMatch string, edit func(old []byte) ([]byte
 // synced and renamed over the target, so a crash or failure leaves the old content (or no file)
 // and never a half-written one. The mode and owner of the file it replaces (prior, nil for a new
 // file) carry over. A new file is 0664 in a group-writable folder (the six home folders, shared
-// with the owner's guests) and 0644 elsewhere, so nothing new at the top of a home, where startup
+// with dadi) and 0644 elsewhere, so nothing new at the top of a home, where startup
 // files run as the owner, is writable by the group. In the owner's home the writer usually cannot give the file
 // back to another account; then only the group is kept, and a group that cannot be kept is logged.
 func writeFileAtomic(path string, body []byte, prior fs.FileInfo) error {

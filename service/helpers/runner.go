@@ -343,7 +343,7 @@ type Runner struct {
 // user the helpers' shells run as.
 type Workspace struct {
 	// Cache is the helpers' own folder for the files they make (details, command logs, extracts,
-	// screenshots): dadi's, outside every person's home.
+	// screenshots): dadi's, outside the owner's home.
 	Cache  string
 	AsDadi func(fn func() error) error
 }

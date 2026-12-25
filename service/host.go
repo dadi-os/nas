@@ -40,12 +40,12 @@ type hostRuntime struct {
 	// ownerHome is the tree Nas serves: the owner's home ($DADI_OWNER_HOME), or under the BRIDGE in
 	// newHostRuntime the communal legacy tree.
 	ownerHome string
-	// owner is the person user-attributed work runs as on the appliance (DADI_OWNER).
+	// owner is the account user-attributed work runs as on the appliance (DADI_OWNER, ankur).
 	owner string
 	// agent is the dadi account: helpers, agents, Chromium and unattributed work run as it.
 	agent account
 	// helperCache is the helpers' own folder (helpers.Workspace.Cache): .cache/dadi-helpers in dadi's
-	// home on the appliance, under the state dir elsewhere. It is never in a person's home.
+	// home on the appliance, under the state dir elsewhere. It is never in the owner's home.
 	helperCache string
 	// browsersDir holds the old per-agent Chromium folders; BRIDGE: dropped with browser.MigrateLegacyProfiles.
 	browsersDir string
@@ -139,7 +139,7 @@ func lookupAccount(name string) (account, error) {
 }
 
 // accountFor is the account work attributed to by (the X-Dadi-By value) runs as: the owner for
-// "user", the agent account (a guest in the owner's home) for helpers and anything unattributed.
+// "user", the agent account (in the owner's group) for helpers and anything unattributed.
 // Off the appliance it is the zero account. A missing owner is errOwnerMissing.
 func (h *hostRuntime) accountFor(by string) (account, error) {
 	if !h.switchUser {

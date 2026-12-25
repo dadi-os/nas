@@ -16,8 +16,8 @@ Environment=WEB_RTC_UDP_PORT=40100
 Environment=WEB_RTC_INTERFACES=tailscale0
 Environment=TERMINAL_KILL_GRACE_SECONDS=10
 Environment=DADI_STATE_DIR=/var/lib/dadi
-# BRIDGE: the communal tree served while it still holds the six folders (before the live move to per-person
-# homes); removal step in ensure-home.sh.
+# BRIDGE: the communal tree served while it still holds the six folders (before the live move into Ankur's
+# home); removal step in ensure-home.sh.
 Environment=DADI_LEGACY_TREE=/var/home/box
 EnvironmentFile=/etc/dadi/owner.env
 Environment=DADI_RUNTIME=podman
