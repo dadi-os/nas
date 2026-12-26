@@ -917,3 +917,35 @@ func TestInterruptSeesACommandRunByAShellNamedLikeTheIdleShell(t *testing.T) {
 	}
 	pollUntil(t, func() bool { busy, _ := th.isPaneBusy(id); return !busy })
 }
+
+// TestGroupCommand checks the running command as a tab is named by it: the program without its
+// directory, one line, bounded, and nothing for a process that has ended.
+func TestGroupCommand(t *testing.T) {
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("/bin/sh", append([]string{"-c", "read _", "name"}, args...)...)
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		got, err := groupCommand(cmd.Process.Pid)
+		_ = stdin.Close()
+		_ = cmd.Wait()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after, err := groupCommand(cmd.Process.Pid); err != nil || after != "" {
+			t.Fatalf("an ended process reads %q, %v", after, err)
+		}
+		return got
+	}
+	if got := run("one"); got != "sh -c read _ name one" {
+		t.Fatalf("got %q", got)
+	}
+	if got := []rune(run(strings.Repeat("x", 200))); len(got) != maxCommandRunes || got[len(got)-1] != '…' {
+		t.Fatalf("got %d runes: %q", len(got), string(got))
+	}
+}

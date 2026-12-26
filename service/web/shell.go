@@ -19,7 +19,9 @@ var ErrTerminalBusy = errors.New("terminal is running a command")
 // TerminalState is one tmux session as the host reports it.
 type TerminalState struct {
 	Busy bool
-	Cwd  string
+	// Command is the command line in the foreground, "" at a prompt.
+	Command string
+	Cwd     string
 }
 
 // Terminals is the tmux host terminal tabs run on. Sessions are t<n>; Create and Kill are the
@@ -310,7 +312,7 @@ func (m *Manager) reconcileTerminal(sh *shellState, tab Tab, sessions map[string
 	if !alive {
 		state = TabGone
 	}
-	live := TerminalLive{Alive: alive, Busy: s.Busy, Cwd: s.Cwd}
+	live := TerminalLive{Alive: alive, Busy: s.Busy, Command: s.Command, Cwd: s.Cwd}
 	if !alive && tab.Terminal != nil {
 		live.Cwd = tab.Terminal.Cwd
 	}
@@ -345,7 +347,7 @@ func isMissing(err error) bool {
 // terminal tab's live shell is sent `cd` to its pinned_cwd, only when it is idle at a prompt: one
 // running a command, or an exec of a helper, is left alone and the answer is 409 terminal_busy.
 func (m *Manager) returnHome(d Tab, req TabPatch) (TabPatched, error) {
-	if req.Pinned != nil || req.After != nil || req.WorkspaceID != nil || req.PinnedURL != nil || req.PinnedPath != nil || req.PinnedCwd != nil || req.FolderID != nil || req.Title != nil || req.Path != nil || req.ViewState != nil || !*req.Home {
+	if req.Pinned != nil || req.After != nil || req.WorkspaceID != nil || req.PinnedURL != nil || req.PinnedPath != nil || req.PinnedCwd != nil || req.FolderID != nil || req.Path != nil || req.ViewState != nil || !*req.Home {
 		return TabPatched{}, invalid("home is patched alone, and only as true")
 	}
 	switch {

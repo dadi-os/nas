@@ -161,8 +161,6 @@ What a client needs to consume them. The browser model applies: the box owns the
 **Create** `POST /web/workspaces/{id}/tabs` (`TabCreate`; `tab_create_terminal.json`):
 - terminal: `{id?, kind:"terminal", folder_id?, cwd?, title?, pinned?, after?}`. `cwd` is new: absolute path or `file:///…`, an existing directory (400 `invalid_request` otherwise). Absent: the box home. `terminal_id` is chosen by the box; sending one is 400 `invalid_request`. 201 `Tab` with `terminal_id` (`t<n>`, the same session `GET /terminals` lists), `state: "live"`. The same client `id` again: 200 with the existing tab, no second session; in another workspace 409 `tab_id_conflict`. 503 `web_unavailable` for a moment after Nas starts.
 
-**Rename** `PATCH /web/tabs/{id}` `{title}` (`tab_patch_title.json`) for file and terminal tabs (web tabs: 400 `invalid_request`); response `TabPatched`; bumps `rev`.
-
 **Close** `DELETE /web/tabs/{id}`: terminal tab: kills the tmux session with every process under it, then removes the record (204; the session already gone is fine). `POST /web/tabs/{id}/close` is a web route: 409 `tab_not_web`.
 
 **Refusals.** Web-only routes (stream, input, snapshot, navigate, freeze, wake, prompts, rtc, close) on a file or terminal tab: 409 `tab_not_web`. `GET /web/tabs/{id}/pty` on a tab that is not a terminal: 409 `tab_not_terminal`; on a gone terminal tab: 409 `terminal_gone`. New codes in `errors.json`: `tab_not_terminal`, `terminal_gone`. Log codes: `web_terminal_gone`, `web_terminal_orphan`, `web_terminal_list_failed`, `web_terminal_kill_failed`, `web_pty_started`, `web_pty_ended`, `web_pty_slow`.
@@ -176,7 +174,6 @@ What a client needs to consume them. The browser model applies: the box owns the
 - client to server, binary: typed input bytes (UTF-8 as typed, including control characters and escape sequences; at most 64 KiB per frame).
 - client to server, text: `{"type":"resize","cols":N,"rows":M}` (`pty_resize.json`; 1..1000). Any other text frame, or out-of-range numbers, closes the socket with code 1007.
 - Several clients may attach to one tab at once; all see the same output and may type. The shared window is the smallest attached viewer's size, so send `resize` when the viewport changes and expect the screen to follow the smallest viewer. A client that cannot keep up (about 256 chunks behind) is disconnected: reconnect, which replays. The socket ending is not the session ending; the session persists until the tab is deleted. There is no authentication beyond Nas's mesh access and a browser `Origin` other than Nas's host is refused, so connect from native code (Tauri/Rust or Swift), not from a webview `new WebSocket`, unless it is proxied.
-
 
 Rollback: nothing is migrated. An older Nas rejects a tree holding `state: "gone"` (see the README, Terminal tabs).
 
@@ -236,7 +233,6 @@ Browser and terminal helpers are one thing: one loop, one set of statuses and re
 - **Steers** to a working task of either kind queue and join before its next step; `tab_working` is gone. Only the owner steers a task: any other agent gets 403 `not_your_task`.
 - **Halt** (`POST /tasks/{kind}/{id}/halt`, BRIDGE for Hath) interrupts and closes the task's resource and leaves it `asleep`.
 - `Tab.driving.task` is `task/browser/<task id>`: a browser task keeps its id across steers on its tab.
-
 
 ## Folders are always pinned; tabs in a folder are always pinned (2026-12-24 night; in place, schema 4)
 Schema 4 never reached a box, so this changes it in place: no bump, no bridge.

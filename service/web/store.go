@@ -1235,7 +1235,7 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 	if req.ViewState != nil || req.Path != nil {
 		return s.patchLive(id, req)
 	}
-	if req.Pinned == nil && req.After == nil && req.WorkspaceID == nil && req.PinnedURL == nil && req.PinnedPath == nil && req.PinnedCwd == nil && req.FolderID == nil && req.Title == nil {
+	if req.Pinned == nil && req.After == nil && req.WorkspaceID == nil && req.PinnedURL == nil && req.PinnedPath == nil && req.PinnedCwd == nil && req.FolderID == nil {
 		return TabPatched{}, invalid("nothing to change")
 	}
 	var given *string
@@ -1258,13 +1258,6 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 			return TabPatched{}, invalid("the bookmark must be a file:// URL or an absolute path")
 		}
 	}
-	var title string
-	if req.Title != nil {
-		var err error
-		if title, err = cleanTitle(*req.Title); err != nil {
-			return TabPatched{}, err
-		}
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out TabPatched
@@ -1273,9 +1266,6 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 		tab := t.tab(id)
 		if tab == nil {
 			return missing("tab", id)
-		}
-		if req.Title != nil && isWebTab(*tab) {
-			return invalid("a web tab's title is its page's; only file and terminal tabs are renamed")
 		}
 		now := s.now().UTC()
 		destination := tab.WorkspaceID
@@ -1298,8 +1288,8 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 		if req.Pinned != nil {
 			pinned = *req.Pinned
 		}
-		if tab.Kind == KindNew && (pinned || folder != "" || req.Title != nil) {
-			return invalid("a new tab shows nothing to pin, file or name yet")
+		if tab.Kind == KindNew && (pinned || folder != "") {
+			return invalid("a new tab shows nothing to pin or file yet")
 		}
 		if folder != "" {
 			if req.Pinned != nil && !*req.Pinned {
@@ -1374,14 +1364,11 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 			moved = true
 			return nil
 		}
-		if pinned == tab.Pinned && bookmark == *tab.bookmark() && req.After == nil && !movedLocal && folder == tab.FolderID && (req.Title == nil || title == tab.Title) {
+		if pinned == tab.Pinned && bookmark == *tab.bookmark() && req.After == nil && !movedLocal && folder == tab.FolderID {
 			out = TabPatched{Tab: *tab}
 			return errNoChange
 		}
 		*tab.bookmark() = bookmark
-		if req.Title != nil {
-			tab.Title = title
-		}
 		if pinned != tab.Pinned || req.After != nil || movedLocal || folder != tab.FolderID {
 			oldFolder := tab.FolderID
 			tab.FolderID = folder
@@ -1430,7 +1417,7 @@ var errNoChange = errors.New("no change")
 // sends its writes in order. The path is checked for shape only: Nas stores no file content and a
 // path that no longer exists is the viewer's to show.
 func (s *Store) patchLive(id string, req TabPatch) (TabPatched, error) {
-	if req.Pinned != nil || req.After != nil || req.WorkspaceID != nil || req.PinnedURL != nil || req.PinnedPath != nil || req.PinnedCwd != nil || req.FolderID != nil || req.Title != nil {
+	if req.Pinned != nil || req.After != nil || req.WorkspaceID != nil || req.PinnedURL != nil || req.PinnedPath != nil || req.PinnedCwd != nil || req.FolderID != nil {
 		return TabPatched{}, invalid("path and view_state are patched alone")
 	}
 	if err := validateViewState(req.ViewState); err != nil {

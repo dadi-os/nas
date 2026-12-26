@@ -247,10 +247,7 @@ func TestTerminalTabLifecycleIsIdempotentAndKillsItsSession(t *testing.T) {
 		t.Fatalf("a refused create left a session: %v", s.terms.sessions)
 	}
 
-	var patched TabPatched
-	if rec := s.call("PATCH", "/web/tabs/"+tab.ID, `{"title":"build"}`, &patched); rec.Code != 200 || patched.Tab.Title != "build" {
-		t.Fatalf("%d %s", rec.Code, rec.Body)
-	}
+	s.expectError("PATCH", "/web/tabs/"+tab.ID, `{"title":"build"}`, 400, CodeInvalidRequest)
 	s.expectError("POST", "/web/tabs/"+tab.ID+"/navigate", `{"action":"reload"}`, 409, CodeTabNotWeb)
 	web := s.createTerminal(ws.ID, `{"url":"https://a.example/"}`)
 	s.expectError("PATCH", "/web/tabs/"+web.ID, `{"title":"x"}`, 400, CodeInvalidRequest)
@@ -290,7 +287,7 @@ func TestReconcileMarksVanishedTerminalsGoneAndReportsStrangersOnce(t *testing.T
 	tab := s.createTerminal(ws.ID, `{"kind":"terminal"}`)
 	rev := s.h.store.Tree().Rev
 
-	s.terms.set(tab.TerminalID, TerminalState{Busy: true, Cwd: "/work"})
+	s.terms.set(tab.TerminalID, TerminalState{Busy: true, Command: "npm run dev", Cwd: "/work"})
 	s.h.ReconcileShell()
 	eventually(t, "busy state", func() bool {
 		e, ok := lastState(s, tab.ID)

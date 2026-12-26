@@ -235,10 +235,13 @@ type Tab struct {
 // working, idle or asking. While it is working the tab also carries Driving, whose task is the id
 // POST /tasks/terminal/<id>/interrupt takes. Typing into the terminal changes neither.
 type TerminalLive struct {
-	Alive  bool   `json:"alive"`
-	Busy   bool   `json:"busy"`
-	Cwd    string `json:"cwd,omitempty"`
-	Helper string `json:"helper,omitempty"`
+	Alive bool `json:"alive"`
+	Busy  bool `json:"busy"`
+	// Command is the command line in the foreground ("npm run dev"), absent at a prompt. A client
+	// names the tab by it.
+	Command string `json:"command,omitempty"`
+	Cwd     string `json:"cwd,omitempty"`
+	Helper  string `json:"helper,omitempty"`
 }
 
 // Tree is GET /web/tree. User workspaces come first by Order, then agent workspaces by Order;
@@ -431,8 +434,6 @@ type TabPatch struct {
 	// After then positions it among the destination's tabs. A file or terminal tab never
 	// changes workspace.
 	FolderID *string `json:"folder_id,omitempty"`
-	// Title renames a file or terminal tab; a web tab's title is its page's.
-	Title *string `json:"title,omitempty"`
 	// ViewState replaces a file tab's view state (the whole value, not a merge). It is patched
 	// alone, changes no Rev and is published as a tab_state event, like a local tab's page state.
 	ViewState *FileViewState `json:"view_state,omitempty"`

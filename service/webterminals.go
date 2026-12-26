@@ -84,8 +84,18 @@ func (s shellTerminals) List() (map[string]web.TerminalState, error) {
 				t.mu.Unlock()
 				return nil, err
 			}
-			_, execBusy := t.busy[f[0]]
-			sessions[f[0]] = web.TerminalState{Busy: execBusy || (fg > 0 && fg != own), Cwd: f[2]}
+			state := web.TerminalState{Cwd: f[2]}
+			if fg > 0 && fg != own {
+				state.Busy = true
+				if state.Command, err = groupCommand(fg); err != nil {
+					t.mu.Unlock()
+					return nil, err
+				}
+			}
+			if _, execBusy := t.busy[f[0]]; execBusy {
+				state.Busy = true
+			}
+			sessions[f[0]] = state
 		}
 		t.mu.Unlock()
 	}

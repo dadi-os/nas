@@ -171,6 +171,32 @@ func shellGroups(pid int) (fg, own int, err error) {
 	return fg, own, nil
 }
 
+// maxCommandRunes bounds the running command a terminal tab carries.
+const maxCommandRunes = 80
+
+// groupCommand returns the command line of the leader of process group pgid on one line, its
+// program without the directory ("npm run dev"), or "" when the leader has ended.
+func groupCommand(pgid int) (string, error) {
+	out, err := exec.Command("ps", "-o", "args=", "-p", strconv.Itoa(pgid)).Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && len(strings.TrimSpace(string(out))) == 0 {
+			return "", nil
+		}
+		return "", fmt.Errorf("ps %d: %w", pgid, err)
+	}
+	words := strings.Fields(string(out))
+	if len(words) == 0 {
+		return "", nil
+	}
+	words[0] = filepath.Base(words[0])
+	line := []rune(strings.Join(words, " "))
+	if len(line) > maxCommandRunes {
+		line = append(line[:maxCommandRunes-1], '…')
+	}
+	return string(line), nil
+}
+
 // listSessionNames returns the tmux session names. No running tmux server means no sessions.
 func (t *terminalHost) listSessionNames() (map[string]struct{}, error) {
 	out, err := t.tmuxCmd("ls", "-F", "#{session_name}").CombinedOutput()
