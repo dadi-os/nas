@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -199,4 +201,79 @@ func TestUserTabsAndHelpersRunOnSeparateTmuxServers(t *testing.T) {
 	if st.user.socket == th.socket {
 		t.Fatal("the two servers share a socket")
 	}
+}
+
+func TestChangeDirTypesOnlyCdIntoAnIdlePrompt(t *testing.T) {
+	th, _ := testTerminalEnv(t)
+	runner, err := helpers.NewRunner(t.TempDir(), "http://unused", helpers.Workspace{Cache: t.TempDir(), AsDadi: func(fn func() error) error { return fn() }}, nil, func(helpers.Report) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := shellTerminals{user: newUserTerminalHost(th.host, time.Second), helpers: th, runner: runner}
+	id, _, err := st.Create("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ran := filepath.Join(root, "ran")
+	arrives := func(dir string) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			at, err := st.Cwd(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if at == dir {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("the shell is in %q, not %q", at, dir)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	unran := func(what string) {
+		t.Helper()
+		if names, _ := filepath.Glob(ran + "*"); len(names) != 0 {
+			t.Fatalf("%s ran a command: %v", what, names)
+		}
+	}
+
+	// What a shell would expand or end a quote with is typed as the folder's name.
+	odd := filepath.Join(root, "it's $(touch "+ran+"-sub) `touch "+ran+"-tick`; touch "+ran+"-semi")
+	if err := os.MkdirAll(odd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ChangeDir(id, odd); err != nil {
+		t.Fatal(err)
+	}
+	arrives(odd)
+	unran("a folder's name")
+
+	// A command left half typed at the prompt is not run with `cd` on its end.
+	if err := st.user.tmuxCmd("send-keys", "-t", id, "-l", "--", "touch "+ran+"-half ").Run(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ChangeDir(id, root); err != nil {
+		t.Fatal(err)
+	}
+	arrives(root)
+	unran("a half-typed line")
+
+	// A name that would edit the line is never typed.
+	for _, name := range []string{"a\x15touch " + ran + "-ctl;", "a\rb", "a\x1b[Ab", "a\tb", "a\x7fb"} {
+		var refused web.Error
+		if err := st.ChangeDir(id, filepath.Join(root, name)); !errors.As(err, &refused) || refused.Status != http.StatusBadRequest || refused.Code != CodeInvalidRequest {
+			t.Fatalf("%q: %v", name, err)
+		}
+	}
+	time.Sleep(300 * time.Millisecond)
+	if at, err := st.Cwd(id); err != nil || at != root {
+		t.Fatalf("a refused cd moved the shell to %q: %v", at, err)
+	}
+	unran("a refused name")
 }

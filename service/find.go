@@ -105,14 +105,8 @@ func (ix *findIndex) layout() *findFlat {
 	return flat
 }
 
-// path is the entry's path relative to the index's root. A node keeps its name and parent for good.
-func (e *flatEntry) path() string {
-	path := e.node.name
-	for n := e.node.parent; n.parent != nil; n = n.parent {
-		path = n.name + "/" + path
-	}
-	return path
-}
+// path is the entry's path relative to the index's root.
+func (e *flatEntry) path() string { return e.node.path() }
 
 func (f *findFlat) put(b byte, start bool) {
 	f.text = append(f.text, b)

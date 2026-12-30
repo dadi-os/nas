@@ -36,9 +36,9 @@ type fsHost struct {
 	host *hostRuntime
 	// uploadMax is the largest file POST /fs/upload accepts, in bytes.
 	uploadMax int64
-	// bus receives an fs_changed event per changed path; nil publishes nothing.
+	// bus receives an fs_changed event per changed path and the fs_folders events; nil publishes nothing.
 	bus *changeBus
-	// index holds the names in the owner's home for POST /fs/find.
+	// index holds the names in the owner's home for POST /fs/find and GET /fs/folders.
 	index *findIndex
 	// writeMu makes the if_match check and the rename of one write a single step.
 	writeMu sync.Mutex
@@ -53,7 +53,13 @@ func newFSHost(host *hostRuntime) *fsHost {
 		}
 		return host.asAccount(owner, fn)
 	}
-	return &fsHost{host: host, uploadMax: uploadMaxBytes, index: newFindIndex(host.ownerHome, osDisk{}, asOwner)}
+	f := &fsHost{host: host, uploadMax: uploadMaxBytes, index: newFindIndex(host.ownerHome, osDisk{}, asOwner)}
+	f.index.folders.publish = func(ev FSFoldersEvent) {
+		if f.bus != nil {
+			f.bus.publishFolders(ev)
+		}
+	}
+	return f
 }
 
 // writePathError maps a path resolution or filesystem error to its HTTP status and code.
@@ -829,6 +835,7 @@ func (f *fsHost) register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /fs/edit", f.asCaller(f.handleEdit))
 	mux.HandleFunc("POST /fs/glob", f.asCaller(f.handleGlob))
 	mux.HandleFunc("POST /fs/find", f.asCaller(f.handleFind))
+	mux.HandleFunc("GET /fs/folders", f.asCaller(f.handleFolders))
 	mux.HandleFunc("POST /fs/grep", f.asCaller(f.handleGrep))
 	mux.HandleFunc("GET /fs/list", f.asCaller(f.handleList))
 	mux.HandleFunc("GET /fs/stat", f.asCaller(f.handleStat))

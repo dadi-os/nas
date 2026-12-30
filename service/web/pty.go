@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -130,6 +131,9 @@ func (m *Manager) readPTY(sh *shellState, ws *websocket.Conn, hub *ptyHub, v *pt
 			if err := hub.conn.Write(data); err != nil {
 				slog.Warn("terminal input failed", "code", LogPtyEnded, "tab", hub.tab, "err", err)
 				return
+			}
+			if bytes.ContainsAny(data, "\r\n") {
+				m.enterPressed(sh)
 			}
 		case websocket.TextMessage:
 			var msg ptyMessage

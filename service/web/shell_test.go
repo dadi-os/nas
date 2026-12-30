@@ -81,6 +81,11 @@ type fakeTerminals struct {
 	helpers   map[string]string
 	conns     map[string]*fakeConn
 	attaches  int
+	// lists counts List calls; stuck keeps a shell where it is when ChangeDir sends it elsewhere.
+	lists int
+	stuck bool
+	// refuse is what ChangeDir answers an idle shell with, nil to send it.
+	refuse error
 }
 
 func newFakeTerminals(home string) *fakeTerminals {
@@ -124,6 +129,7 @@ func (f *fakeTerminals) Forget(history string) error {
 func (f *fakeTerminals) List() (map[string]TerminalState, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lists++
 	out := map[string]TerminalState{}
 	for k, v := range f.sessions {
 		out[k] = v
@@ -136,8 +142,35 @@ func (f *fakeTerminals) ChangeDir(id, dir string) error {
 	if f.sessions[id].Busy {
 		return ErrTerminalBusy
 	}
+	if f.refuse != nil {
+		return f.refuse
+	}
 	f.changed = append(f.changed, id+" "+dir)
+	if s, ok := f.sessions[id]; ok && !f.stuck {
+		s.Cwd = dir
+		f.sessions[id] = s
+	}
 	return nil
+}
+func (f *fakeTerminals) Dir(dir string) (string, error) {
+	if !isDir(dir) {
+		return "", Error{400, CodeInvalidRequest, "cwd must be an existing directory"}
+	}
+	return filepath.Clean(dir), nil
+}
+func (f *fakeTerminals) Cwd(id string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.sessions[id]
+	if !ok {
+		return "", ErrTerminalGone
+	}
+	return s.Cwd, nil
+}
+func (f *fakeTerminals) listed() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lists
 }
 func (f *fakeTerminals) Helper(id string) (HelperState, bool) {
 	f.mu.Lock()

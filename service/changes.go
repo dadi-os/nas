@@ -76,6 +76,36 @@ func (b *changeBus) publishFS(path string, mtime int64, by string) {
 	b.fanout(raw, false, "fs_changed", "path", path)
 }
 
+// FSFoldersEvent says the set of folders GET /fs/folders lists went from rev From to Rev of index
+// Epoch. The lists are absent when they would be long, and when the home has just been read for the
+// first time: a client then asks GET /fs/folders?epoch=&since=. Events are not replayed and may be
+// dropped for a slow subscriber: a client whose rev is not From asks the same way.
+type FSFoldersEvent struct {
+	Type  string `json:"type"`
+	Epoch string `json:"epoch"`
+	From  int    `json:"from"`
+	Rev   int    `json:"rev"`
+	*FSFolderLists
+}
+
+// FSFolderLists is the folders that entered and left the set, as paths relative to the owner's
+// home in path order. Neither is ever null.
+type FSFolderLists struct {
+	Added   []string `json:"added"`
+	Removed []string `json:"removed"`
+}
+
+// publishFolders sends an fs_folders event without blocking, to the subscribers that opted in to
+// schema 4: a client that predates it reads an event it does not know as a reason to refetch.
+func (b *changeBus) publishFolders(ev FSFoldersEvent) {
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		slog.Error("encode fs_folders failed", "code", CodeInternal, "err", err)
+		return
+	}
+	b.fanout(raw, true, "fs_folders", "rev", ev.Rev)
+}
+
 // fanout sends a raw event to every subscriber, or only to those that opted in to schema 4 when
 // v4Only, dropping and logging it for one that is too slow.
 func (b *changeBus) fanout(raw []byte, v4Only bool, kind string, attrs ...any) {
@@ -153,7 +183,7 @@ func (b *changeBus) subscribe(v4 bool) (chan struct{}, chan []byte, chan struct{
 // whenever a browser, terminal or task changes (see affectsSessions), and each helper report
 // as {"type":"helper_report", …}, plus the web tree's web_changed, tab_state and prompt events.
 // A web_changed follows the patch events of its commit. ?v=4 opts in to the events that only schema 4 clients can read: tab_state of a terminal or file
-// tab (see web.V4Only). Without it the stream carries exactly what it carried before schema 4.
+// tab (see web.V4Only) and fs_folders. Without it the stream carries exactly what it carried before schema 4.
 func (b *changeBus) handleEvents(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {

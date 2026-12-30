@@ -42,8 +42,14 @@ type Terminals interface {
 	// Attach opens an interactive connection to session id at cols by rows, or ErrTerminalGone.
 	Attach(id string, cols, rows int) (TerminalConn, error)
 	// ChangeDir types `cd` to dir into session id and runs it, only when the shell is idle at a
-	// prompt; otherwise it sends nothing and returns ErrTerminalBusy.
+	// prompt; otherwise it sends nothing and returns ErrTerminalBusy. Whatever the prompt's line held
+	// is discarded first. A dir that cannot be typed safely is an Error and nothing is sent.
 	ChangeDir(id, dir string) error
+	// Dir is dir, cleaned, when a session may be started in it or sent to it; one that is not an
+	// existing absolute directory is the Error Create answers for such a cwd.
+	Dir(dir string) (string, error)
+	// Cwd is the directory session id's shell is in now.
+	Cwd(id string) (string, error)
 	// Helper returns the state of the helper task whose shell is session id; ok is false when
 	// no task works in it. A reconcile leaves such a session alone.
 	Helper(id string) (state HelperState, ok bool)
@@ -84,10 +90,29 @@ type shellState struct {
 	terminals Terminals
 	mu        sync.Mutex
 	ptys      map[string]*ptyHub
-	// orphans counts the reconciles that saw each stray session, which is logged on the second so a
-	// session made a moment before its tab is recorded is not reported.
+	// orphans counts the timed reconciles that saw each stray session, which is logged on the second
+	// so a session made a moment before its tab is recorded is not reported.
 	orphans map[string]int
+	// reconciling makes one reconcile's reading of the box and its writes a single step.
+	reconciling sync.Mutex
+	// soon and later are the reconciles waiting to run after a viewer pressed Enter, nil when none
+	// waits; soonAfter and laterAfter are how long each waits.
+	soon, later           *time.Timer
+	soonAfter, laterAfter time.Duration
+	// cdWait is how long a shell sent to a directory is given to arrive, cdPoll how often it is asked.
+	cdWait, cdPoll time.Duration
 }
+
+// How fresh a terminal tab's live state is kept between the timed reconciles.
+const (
+	// enterReconcileSoon and enterReconcileLater are how long after a viewer's Enter the terminal
+	// tabs are reconciled: once for a command that has started, once for one that was quick.
+	enterReconcileSoon  = 150 * time.Millisecond
+	enterReconcileLater = 700 * time.Millisecond
+	// changeDirWait is how long PATCH cwd waits for the shell to be in the directory it was sent to.
+	changeDirWait = 400 * time.Millisecond
+	changeDirPoll = 40 * time.Millisecond
+)
 
 // StartShell enables terminal tabs, reconciles them with the box once, and keeps doing
 // so every c.Every until stop closes. Before it is called they answer web_unavailable.
@@ -96,7 +121,8 @@ func (m *Manager) StartShell(c ShellConfig, stop <-chan struct{}) error {
 		return errors.New("the shell needs terminals and a reconcile interval")
 	}
 	m.shellMu.Lock()
-	m.shell = &shellState{terminals: c.Terminals, ptys: map[string]*ptyHub{}, orphans: map[string]int{}}
+	m.shell = &shellState{terminals: c.Terminals, ptys: map[string]*ptyHub{}, orphans: map[string]int{},
+		soonAfter: enterReconcileSoon, laterAfter: enterReconcileLater, cdWait: changeDirWait, cdPoll: changeDirPoll}
 	m.shellMu.Unlock()
 	m.ReconcileShell()
 	go func() {
@@ -267,10 +293,16 @@ func (m *Manager) killTerminal(sh *shellState, id string) {
 // gone, the rest carry their live state, and a tmux session that no
 // tab and no helper owns is logged once and left alone.
 func (m *Manager) ReconcileShell() {
-	sh, err := m.shellOf()
-	if err != nil {
-		return
+	if sh, err := m.shellOf(); err == nil {
+		m.reconcileShell(sh, true)
 	}
+}
+
+// reconcileShell is ReconcileShell; strangers says whether to look for sessions that belong to
+// nobody, which only the timed reconcile does.
+func (m *Manager) reconcileShell(sh *shellState, strangers bool) {
+	sh.reconciling.Lock()
+	defer sh.reconciling.Unlock()
 	tabs := m.store.ShellTabs()
 	sessions, listErr := sh.terminals.List()
 	if listErr != nil {
@@ -283,7 +315,7 @@ func (m *Manager) ReconcileShell() {
 			m.reconcileTerminal(sh, tab, sessions)
 		}
 	}
-	if listErr != nil {
+	if listErr != nil || !strangers {
 		return
 	}
 	sh.mu.Lock()
@@ -337,6 +369,32 @@ func (m *Manager) reconcileTerminal(sh *shellState, tab Tab, sessions map[string
 	}
 }
 
+// enterPressed reconciles the terminal tabs shortly after a viewer's input ran a line, so busy,
+// command and cwd do not wait for the timed reconcile: once soonAfter the first Enter and once
+// laterAfter the last, however many are typed.
+func (m *Manager) enterPressed(sh *shellState) {
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if sh.soon == nil {
+		sh.soon = time.AfterFunc(sh.soonAfter, func() {
+			sh.mu.Lock()
+			sh.soon = nil
+			sh.mu.Unlock()
+			m.reconcileShell(sh, false)
+		})
+	}
+	if sh.later != nil {
+		sh.later.Reset(sh.laterAfter)
+		return
+	}
+	sh.later = time.AfterFunc(sh.laterAfter, func() {
+		sh.mu.Lock()
+		sh.later = nil
+		sh.mu.Unlock()
+		m.reconcileShell(sh, false)
+	})
+}
+
 func isMissing(err error) bool {
 	var e Error
 	return errors.As(err, &e) && e.Status == 404
@@ -347,7 +405,7 @@ func isMissing(err error) bool {
 // terminal tab's live shell is sent `cd` to its pinned_cwd, only when it is idle at a prompt: one
 // running a command, or an exec of a helper, is left alone and the answer is 409 terminal_busy.
 func (m *Manager) returnHome(d Tab, req TabPatch) (TabPatched, error) {
-	if req.Pinned != nil || req.After != nil || req.WorkspaceID != nil || req.PinnedURL != nil || req.PinnedPath != nil || req.PinnedCwd != nil || req.FolderID != nil || req.Path != nil || req.ViewState != nil || !*req.Home {
+	if req.Pinned != nil || req.After != nil || req.WorkspaceID != nil || req.PinnedURL != nil || req.PinnedPath != nil || req.PinnedCwd != nil || req.FolderID != nil || req.Path != nil || req.ViewState != nil || req.Cwd != nil || !*req.Home {
 		return TabPatched{}, invalid("home is patched alone, and only as true")
 	}
 	switch {
@@ -371,10 +429,65 @@ func (m *Manager) returnHome(d Tab, req TabPatch) (TabPatched, error) {
 		}
 		if err := sh.terminals.ChangeDir(d.TerminalID, fileDir(d.PinnedCwd)); errors.Is(err, ErrTerminalBusy) {
 			return TabPatched{}, Error{409, CodeTerminalBusy, "terminal " + d.TerminalID + " is running a command; it was not sent anything"}
+		} else if refused := (Error{}); errors.As(err, &refused) {
+			return TabPatched{}, refused
 		} else if err != nil {
 			return TabPatched{}, internal("return terminal %s home: %v", d.TerminalID, err)
 		}
 	}
+	cur, err := m.store.Tab(d.ID)
+	return TabPatched{Tab: cur.Tab}, err
+}
+
+// changeDir sends the live shell of Ankur's terminal tab `cd` to the directory req names, only when
+// it is idle at a prompt: one running a command is left alone and the answer is 409 terminal_busy.
+// The directory is checked as a new terminal's cwd is. The tab is reconciled once the shell has
+// arrived, or after cdWait when it has not, so the answer and a tab_state carry where it is.
+func (m *Manager) changeDir(d Tab, req TabPatch) (TabPatched, error) {
+	if req.Pinned != nil || req.After != nil || req.WorkspaceID != nil || req.PinnedURL != nil || req.PinnedPath != nil || req.PinnedCwd != nil || req.FolderID != nil || req.Path != nil || req.ViewState != nil || req.Home != nil {
+		return TabPatched{}, invalid("cwd is patched alone")
+	}
+	if req.Device != nil && len(*req.Device) > 64 {
+		return TabPatched{}, invalid("device is longer than 64 bytes")
+	}
+	switch {
+	case isAgentTab(d):
+		return TabPatched{}, systemOwned("tab " + d.ID)
+	case d.Kind != KindTerminal:
+		return TabPatched{}, invalid("only a terminal tab has a shell to send to a directory")
+	case *req.Cwd == "":
+		return TabPatched{}, invalid("cwd must be a file:// URL or an absolute path")
+	}
+	sh, err := m.shellOf()
+	if err != nil {
+		return TabPatched{}, err
+	}
+	if d.State == TabGone {
+		return TabPatched{}, Error{409, CodeTerminalGone, "tab " + d.ID + "'s terminal session no longer exists; open the tab to start a fresh shell"}
+	}
+	cwd, err := terminalCwd(*req.Cwd)
+	if err != nil {
+		return TabPatched{}, err
+	}
+	dir, err := sh.terminals.Dir(cwd)
+	if err != nil {
+		return TabPatched{}, err
+	}
+	from, _ := sh.terminals.Cwd(d.TerminalID)
+	if err := sh.terminals.ChangeDir(d.TerminalID, dir); errors.Is(err, ErrTerminalBusy) {
+		return TabPatched{}, Error{409, CodeTerminalBusy, "terminal " + d.TerminalID + " is running a command; it was not sent anything"}
+	} else if refused := (Error{}); errors.As(err, &refused) {
+		return TabPatched{}, refused
+	} else if err != nil {
+		return TabPatched{}, internal("send terminal %s to %s: %v", d.TerminalID, dir, err)
+	}
+	for waited := time.Duration(0); from != dir && waited < sh.cdWait; waited += sh.cdPoll {
+		if at, err := sh.terminals.Cwd(d.TerminalID); err != nil || at != from {
+			break
+		}
+		time.Sleep(sh.cdPoll)
+	}
+	m.reconcileShell(sh, false)
 	cur, err := m.store.Tab(d.ID)
 	return TabPatched{Tab: cur.Tab}, err
 }

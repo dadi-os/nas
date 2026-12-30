@@ -98,10 +98,12 @@ type findIndex struct {
 	flat *findFlat
 	// size is how much room the last layout took, for the next.
 	size struct{ entries, text int }
+	// folders records which folders entered and left the index, for GET /fs/folders.
+	folders folderLog
 }
 
 func newFindIndex(root string, disk findDisk, as func(func() error) error) *findIndex {
-	return &findIndex{root: root, disk: disk, as: as, unwatched: true, top: &findNode{dir: true}, watched: map[int]*findNode{}}
+	return &findIndex{root: root, disk: disk, as: as, unwatched: true, top: &findNode{dir: true}, watched: map[int]*findNode{}, folders: newFolderLog()}
 }
 
 // start builds the index and keeps it true to the disk, in the background, until stop closes. With
@@ -135,10 +137,7 @@ func (ix *findIndex) follow(stop <-chan struct{}) {
 	}
 	start := time.Now()
 	folders, _ := ix.walk(ix.top, ix.root)
-	ix.mu.Lock()
-	ix.built = true
-	entries, watched := len(ix.layout().entries), len(ix.watched)
-	ix.mu.Unlock()
+	entries, watched := ix.ready()
 	slog.Info("file name index built", "code", LogFindIndexBuilt, "root", ix.root, "folders", folders, "watched", watched, "paths", entries, "ms", time.Since(start).Milliseconds())
 	for {
 		ix.mu.Lock()
@@ -177,6 +176,16 @@ func (ix *findIndex) follow(stop <-chan struct{}) {
 	}
 }
 
+// ready marks the first walk complete and tells GET /fs/folders readers to ask again. It returns
+// how many paths the index holds and how many folders it watches.
+func (ix *findIndex) ready() (entries, watched int) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	ix.built = true
+	ix.publishFolders(true)
+	return len(ix.layout().entries), len(ix.watched)
+}
+
 // untilHour is how long after now the clock next shows hour.
 func untilHour(now time.Time, hour int) time.Duration {
 	next := time.Date(now.Year(), now.Month(), now.Day(), hour, 0, 0, 0, now.Location())
@@ -192,6 +201,15 @@ func (ix *findIndex) relist() {
 	ix.top.each(func(n *findNode) { n.listed = 0 })
 	ix.mu.Unlock()
 	ix.walk(ix.top, ix.root)
+}
+
+// path is the node's path relative to the index's root. A node keeps its name and parent for good.
+func (n *findNode) path() string {
+	path := n.name
+	for up := n.parent; up.parent != nil; up = up.parent {
+		path = up.name + "/" + path
+	}
+	return path
 }
 
 func (n *findNode) each(fn func(*findNode)) {
@@ -314,6 +332,9 @@ func (ix *findIndex) follows(node *findNode, path string) {
 func (ix *findIndex) drop(nodes ...*findNode) {
 	for _, node := range nodes {
 		node.each(func(n *findNode) {
+			if !n.gone {
+				ix.folderChanged(n, false)
+			}
 			n.gone = true
 			ix.unfollow(n)
 		})
@@ -351,10 +372,12 @@ func (ix *findIndex) take(n *findNode, entries []findEntry) {
 		beside[e.name] = true
 	}
 	children := make([]*findNode, 0, len(entries))
+	var made []*findNode
 	for _, e := range entries {
 		child := known[e.name]
 		if child == nil || child.dir != e.dir {
 			child = &findNode{parent: n, name: e.name, dir: e.dir}
+			made = append(made, child)
 		} else {
 			delete(known, e.name)
 		}
@@ -368,6 +391,9 @@ func (ix *findIndex) take(n *findNode, entries []findEntry) {
 	}
 	for _, left := range known {
 		ix.drop(left)
+	}
+	for _, child := range made {
+		ix.folderChanged(child, true)
 	}
 	sort.Slice(children, func(i, j int) bool { return children[i].name < children[j].name })
 	n.children = children
@@ -403,15 +429,18 @@ func (ix *findIndex) touch(path string) (*findNode, string) {
 			ix.flat = nil
 			node.edits++
 			children := append([]*findNode{}, node.children[:i]...)
+			if found {
+				ix.drop(node.children[i])
+			}
 			if err == nil {
 				child := &findNode{parent: node, name: name, dir: entry.dir, closed: entry.dir && (entry.link || generatedName(name))}
 				children = append(children, child)
+				ix.folderChanged(child, true)
 				if unread == nil && entry.dir && !child.closed {
 					unread, unreadAt = child, at
 				}
 			}
 			if found {
-				ix.drop(node.children[i])
 				i++
 			}
 			node.children = append(children, node.children[i:]...)

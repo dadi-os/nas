@@ -922,6 +922,9 @@ func (m *Manager) PatchTab(ctx context.Context, id string, req TabPatch) (TabPat
 	if req.Home != nil {
 		return m.returnHome(old.Tab, req)
 	}
+	if req.Cwd != nil {
+		return m.changeDir(old.Tab, req)
+	}
 	out, err := m.store.PatchTab(id, req)
 	if err != nil || !out.Reopened {
 		return out, err

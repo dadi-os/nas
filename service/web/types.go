@@ -446,6 +446,11 @@ type TabPatch struct {
 	// tab's path becomes pinned_path (view state cleared); a terminal's shell is sent `cd` to
 	// pinned_cwd when idle at a prompt, else 409 terminal_busy and nothing is sent.
 	Home *bool `json:"home,omitempty"`
+	// Cwd, alone, sends the live shell of Ankur's terminal tab to an existing directory (a file://
+	// URL or an absolute path, checked as a new terminal's cwd is): `cd` is typed when the shell is
+	// idle at a prompt, else 409 terminal_busy and nothing is sent. The answer carries the shell's
+	// directory as it is by then.
+	Cwd *string `json:"cwd,omitempty"`
 }
 
 // TabPatched is the response of PATCH /web/tabs/{id}. Reopened is true when the tab moved to

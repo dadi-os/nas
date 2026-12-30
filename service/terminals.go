@@ -320,6 +320,19 @@ func (t *terminalHost) ownedDir(dir string) error {
 // create starts a tmux session in cwd (the owner's home when empty) under id, or the lowest free
 // <prefix><n> when id is empty. A non-empty history is the id of the terminal tab whose command
 // history the shell keeps. Bad input and a running id are apiErrors.
+// startDir is cwd as a shell may be started in it or sent to it, cleaned: an existing absolute
+// directory, else an invalid_request apiError.
+func startDir(cwd string) (string, error) {
+	if !filepathIsAbs(cwd) {
+		return "", apiError{http.StatusBadRequest, CodeInvalidRequest, "cwd must be absolute"}
+	}
+	cwd = filepath.Clean(cwd)
+	if fi, err := os.Stat(cwd); err != nil || !fi.IsDir() {
+		return "", apiError{http.StatusBadRequest, CodeInvalidRequest, "cwd must be an existing directory"}
+	}
+	return cwd, nil
+}
+
 func (t *terminalHost) create(id, cwd, history string) (createTerminalResponse, error) {
 	t.createMu.Lock()
 	defer t.createMu.Unlock()
@@ -328,12 +341,9 @@ func (t *terminalHost) create(id, cwd, history string) (createTerminalResponse, 
 	if cwd == "" {
 		cwd = t.host.defaultCwd()
 	}
-	if !filepathIsAbs(cwd) {
-		return createTerminalResponse{}, apiError{http.StatusBadRequest, CodeInvalidRequest, "cwd must be absolute"}
-	}
-	cwd = filepath.Clean(cwd)
-	if fi, err := os.Stat(cwd); err != nil || !fi.IsDir() {
-		return createTerminalResponse{}, apiError{http.StatusBadRequest, CodeInvalidRequest, "cwd must be an existing directory"}
+	cwd, err := startDir(cwd)
+	if err != nil {
+		return createTerminalResponse{}, err
 	}
 	if err := t.ownedDir(filepath.Dir(t.socket)); err != nil {
 		return createTerminalResponse{}, err

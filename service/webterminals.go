@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/dadi-os/nas/service/helpers"
 	"github.com/dadi-os/nas/service/web"
@@ -102,8 +104,30 @@ func (s shellTerminals) List() (map[string]web.TerminalState, error) {
 	return sessions, nil
 }
 
+// Dir is dir as terminalHost.create takes a cwd.
+func (s shellTerminals) Dir(dir string) (string, error) {
+	dir, err := startDir(dir)
+	var api apiError
+	if errors.As(err, &api) {
+		return "", web.Error{Status: api.status, Code: api.code, Message: api.message}
+	}
+	return dir, err
+}
+
+// Cwd reads the directory of session id's pane, one tmux call.
+func (s shellTerminals) Cwd(id string) (string, error) {
+	out, err := s.server(id).tmuxOutput("display-message", "-p", "-t", id, "#{pane_current_path}")
+	return strings.TrimRight(out, "\n"), err
+}
+
 // ChangeDir types `cd` to dir into session id when it is idle at a prompt and no exec runs in it.
+// The line editor reads what is typed before the shell does, so a dir that holds a control character
+// (which would edit the line, or run it) is an invalid_request Error and nothing is sent; and the
+// prompt's line is emptied first, so `cd` is never added to a command left half typed there.
 func (s shellTerminals) ChangeDir(id, dir string) error {
+	if strings.ContainsFunc(dir, unicode.IsControl) {
+		return web.Error{Status: http.StatusBadRequest, Code: CodeInvalidRequest, Message: "cwd holds a control character, so it cannot be typed into a shell"}
+	}
 	t := s.server(id)
 	t.mu.Lock()
 	_, running := t.busy[id]
@@ -114,6 +138,9 @@ func (s shellTerminals) ChangeDir(id, dir string) error {
 	}
 	if running || busy {
 		return web.ErrTerminalBusy
+	}
+	if err := t.tmuxCmd("send-keys", "-t", id, "C-e", "C-u").Run(); err != nil {
+		return fmt.Errorf("send-keys: %w", err)
 	}
 	if err := t.tmuxCmd("send-keys", "-t", id, "-l", "--", "cd -- "+shellSingleQuote(dir)).Run(); err != nil {
 		return fmt.Errorf("send-keys: %w", err)
