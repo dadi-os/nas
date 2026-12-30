@@ -17,9 +17,24 @@ type Passkey struct {
 	Resident     bool   `json:"resident"`
 }
 
+// engineSignCount is the signCount Chromium's virtual authenticator is given for a passkey
+// whose stored count is n. The authenticator adds one to a count before it signs. A passkey
+// that keeps no count (0: every one a Bitwarden client made) must go on signing 0, as its other
+// clients do, and -1 is Chromium's word for that; given 0 it would sign 1, and a site that had
+// then seen 1 would take the 0 every other client signs for a copied key. A passkey that counts
+// is given its stored count and signs the next one, which is the count Chaavi stores as it
+// serves the key.
+func engineSignCount(n int) int {
+	if n == 0 {
+		return -1
+	}
+	return n
+}
+
 // AddPasskey loads the passkey into this tab's virtual authenticator, replacing any passkey
 // loaded before, then reloads the tab so a site that already asked for a WebAuthn answer asks
-// again. The authenticator lives on the tab's own kept session, so it stays active across
+// again. The passkey says it is backed up (the BE and BS flags), which one kept in a vault is
+// and which a site compares with what it saw when the passkey was made. The authenticator lives on the tab's own kept session, so it stays active across
 // later actions on the tab: Chromium turns it off when any other session on the tab detaches,
 // which is why no command here opens a session of its own.
 func (t *Tab) AddPasskey(ctx context.Context, p Passkey) error {
@@ -36,6 +51,7 @@ func (t *Tab) AddPasskey(ctx context.Context, p Passkey) error {
 		err := t.send(ctx, t.sid, "WebAuthn.addVirtualAuthenticator", map[string]any{"options": map[string]any{
 			"protocol": "ctap2", "transport": "internal", "hasResidentKey": true, "hasUserVerification": true,
 			"isUserVerified": true, "automaticPresenceSimulation": true,
+			"defaultBackupEligibility": true, "defaultBackupState": true,
 		}}, &added)
 		if err != nil {
 			return err
@@ -50,7 +66,8 @@ func (t *Tab) AddPasskey(ctx context.Context, p Passkey) error {
 	}
 	err := t.send(ctx, t.sid, "WebAuthn.addCredential", map[string]any{"authenticatorId": auth, "credential": map[string]any{
 		"credentialId": p.CredentialID, "isResidentCredential": p.Resident, "rpId": p.RPID,
-		"privateKey": p.PrivateKey, "userHandle": p.UserHandle, "signCount": p.SignCount,
+		"privateKey": p.PrivateKey, "userHandle": p.UserHandle, "signCount": engineSignCount(p.SignCount),
+		"backupEligibility": true, "backupState": true,
 	}}, nil)
 	if err != nil {
 		return fmt.Errorf("load passkey: %w", scrub(err, p.PrivateKey, p.CredentialID))

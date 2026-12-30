@@ -232,6 +232,47 @@ async function sign() {
 	}
 }
 
+// TestPasskeySignsAsItsOtherClientsDo: a passkey is shared with the Bitwarden clients that
+// made it. One that keeps no count (0) must sign 0 here too, and one that counts must sign the
+// count after its stored one; both say they are backed up (BE and BS), as those clients do.
+// Signing 1 for a stored 0 made sites refuse the passkey's other clients afterwards.
+func TestPasskeySignsAsItsOtherClientsDo(t *testing.T) {
+	b, _ := newBrowser(t)
+	ctx := testCtx(t)
+	for _, c := range []struct{ stored, signed int }{{0, 0}, {7, 8}} {
+		pk := newPasskey(t)
+		pk.SignCount = c.stored
+		page := fmt.Sprintf(`<button onclick="sign()">Sign in with passkey</button><p id="out">waiting</p>
+<script>
+async function sign() {
+  const id = Uint8Array.from(atob(%q), c => c.charCodeAt(0));
+  try {
+    const got = await navigator.credentials.get({publicKey: {challenge: new Uint8Array(32), rpId: "localhost", timeout: 15000,
+      allowCredentials: [{type: "public-key", id}], userVerification: "preferred"}});
+    const data = new DataView(got.response.authenticatorData);
+    document.getElementById('out').textContent = 'assertion flags=' + (data.getUint8(32) & 0x18) + ' count=' + data.getUint32(33);
+  } catch (e) { document.getElementById('out').textContent = 'assertion failed ' + e.name; }
+}
+</script>`, pk.CredentialID)
+		srv := serve(t, map[string]string{"/": page})
+		tab := openPage(t, ctx, b, strings.Replace(srv.URL, "127.0.0.1", "localhost", 1))
+		if err := tab.AddPasskey(ctx, pk); err != nil {
+			t.Fatal(err)
+		}
+		look, err := tab.Look(ctx, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tab.Act(ctx, []Action{{Type: "click", Ref: refOn(t, look, "Sign in with passkey")}, {Type: "wait", Text: "assertion", Ms: 15000}}); err != nil {
+			t.Fatal(err)
+		}
+		want := fmt.Sprintf("assertion flags=24 count=%d", c.signed)
+		if got := jsIn(t, ctx, tab, "", `document.getElementById('out').textContent`); got != want {
+			t.Fatalf("stored count %d: got %q, want %q", c.stored, got, want)
+		}
+	}
+}
+
 // TestUploadIntoFramesShadowRootsAndClickAddedInputs covers hath f19392a and b70d418: files go
 // to a file input in the page, inside a shadow root, inside a frame, to the one input a
 // clicked control adds, and to the file chooser a clicked control opens.
