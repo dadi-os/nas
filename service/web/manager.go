@@ -69,6 +69,8 @@ type ManagerConfig struct {
 type liveTab struct {
 	id, workspace, target string
 	blankOK               bool
+	// content is the tab's content number (Tab.content) when the page opened.
+	content uint64
 }
 
 type promptRec struct {
@@ -252,8 +254,21 @@ func (m *Manager) liveCount(ws string) int {
 	return n
 }
 
+// setState writes u to a page's tab for a caller that holds the tab (its lock) or records only a use.
 func (m *Manager) setState(id string, u TabUpdate) {
-	if err := m.store.UpdatePage(id, u); err != nil {
+	m.wrote(id, u, m.store.UpdatePage(id, u))
+}
+
+// report writes what lt's page says of itself, or what became of it, to its tab. It runs on the
+// browser's time, not under the tab's lock, so it is dropped when the tab has become something else
+// since the page opened: another page too, which has its own liveTab.
+func (m *Manager) report(lt *liveTab, u TabUpdate) {
+	m.wrote(lt.id, u, m.store.ReportPage(lt.id, lt.content, u))
+}
+
+// wrote finishes a write of u to tab id that answered err: an agent's tab whose page is lost goes.
+func (m *Manager) wrote(id string, u TabUpdate, err error) {
+	if err != nil {
 		var e Error
 		if !errors.As(err, &e) || e.Code != CodeNotFound {
 			slog.Error("update web tab failed", "code", CodeInternal, "tab", id, "err", err)
@@ -445,7 +460,7 @@ func (m *Manager) abandonWorkspace(ws string, state TabState, crash string) {
 		if state == TabCrashed {
 			u.CrashReason = &crash
 		}
-		m.setState(lt.id, u)
+		m.report(lt, u)
 	}
 }
 
@@ -649,7 +664,7 @@ func (m *Manager) wake(ctx context.Context, id string) (_ Tab, err error) {
 	if err != nil {
 		return Tab{}, profileUnavailable("open tab %s: %v", id, err)
 	}
-	lt := &liveTab{id: id, workspace: ws, target: target, blankOK: tab.URL == "about:blank"}
+	lt := &liveTab{id: id, workspace: ws, target: target, blankOK: tab.URL == "about:blank", content: tab.content}
 	m.register(lt)
 	if scroll := m.snaps.page(id); !scroll.zero() {
 		m.restoreScroll(h, target, scroll)
@@ -937,7 +952,7 @@ func (m *Manager) takeBack(lt *liveTab, h *Hub) {
 		return
 	}
 	if s, ok := h.State(lt.target); ok {
-		m.setState(lt.id, m.stateUpdate(lt, s))
+		m.report(lt, m.stateUpdate(lt, s))
 		return
 	}
 	m.targetClosed(h, lt.target)
@@ -979,8 +994,8 @@ func (m *Manager) Sweep(ctx context.Context) error {
 	}
 	for _, id := range ids {
 		if tab, ok := terminals[id]; ok {
-			if err := m.closeShellTab(tab); err != nil {
-				slog.Error("kill expired terminal failed", "code", LogTerminalKillFailed, "tab", id, "err", err)
+			if sh, err := m.shellOf(); err == nil {
+				m.dropShellTab(sh, tab)
 			}
 		}
 		ws := ""

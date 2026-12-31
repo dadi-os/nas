@@ -1,6 +1,9 @@
 {
 	admin off
 	auto_https disable_redirects
+	# A stop closes what is still open after this long. Event streams and terminal sockets never end on their
+	# own, so without it every stop (each reboot, each OS update) waited out systemd's stop timeout.
+	grace_period 3s
 }
 
 (mesh_only) {

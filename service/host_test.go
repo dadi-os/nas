@@ -7,12 +7,13 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
 func TestTheOwnersHomeIsServed(t *testing.T) {
-	home, legacy := t.TempDir(), t.TempDir()
-	host, err := newHostRuntime(stateConfig{dir: t.TempDir(), runtime: "compose", legacyTree: legacy}, home)
+	home := t.TempDir()
+	host, err := newHostRuntime(stateConfig{dir: t.TempDir(), runtime: "compose"}, home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,45 +32,9 @@ func TestTheOwnersHomeIsServed(t *testing.T) {
 	}
 }
 
-func TestBridgeServesTheLegacyTreeWhileItHoldsTheFolders(t *testing.T) {
-	home, legacy := t.TempDir(), t.TempDir()
-	if err := os.Mkdir(filepath.Join(legacy, "Inbox"), 0o775); err != nil {
-		t.Fatal(err)
-	}
-	host, err := newHostRuntime(stateConfig{dir: t.TempDir(), runtime: "compose", legacyTree: legacy}, home)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want, _ := filepath.EvalSymlinks(legacy)
-	if host.ownerHome != want || host.defaultCwd() != want {
-		t.Fatalf("served %s, want the legacy tree %s while it holds Inbox", host.ownerHome, want)
-	}
-	if entries, _ := os.ReadDir(home); len(entries) != 0 {
-		t.Fatalf("the bridge made folders in the owner's home, where the live move puts the six: %v", entries)
-	}
-	host.switchUser, host.owner, host.agent = true, "someone", account{name: dadiUsername}
-	if _, err := host.accountFor("user"); !errors.Is(err, errOwnerMissing) {
-		t.Fatalf("user work under the bridge must still run as the owner: %v", err)
-	}
-}
-
-func TestAnEmptiedLegacyTreeIsNoLongerServed(t *testing.T) {
-	home, legacy := t.TempDir(), t.TempDir()
-	if err := os.Symlink(home, filepath.Join(legacy, "Inbox")); err != nil {
-		t.Fatal(err)
-	}
-	host, err := newHostRuntime(stateConfig{dir: t.TempDir(), runtime: "compose", legacyTree: legacy}, home)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want, _ := filepath.EvalSymlinks(home); host.ownerHome != want {
-		t.Fatalf("served %s, want the owner's home %s once the legacy tree holds no real Inbox", host.ownerHome, want)
-	}
-}
-
 func TestAMissingOwnersHomeStopsNas(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "ankur")
-	if _, err := newHostRuntime(stateConfig{dir: t.TempDir(), runtime: "compose", legacyTree: t.TempDir()}, missing); err == nil {
+	if _, err := newHostRuntime(stateConfig{dir: t.TempDir(), runtime: "compose"}, missing); err == nil {
 		t.Fatal("started without the owner's home")
 	}
 }
@@ -134,5 +99,51 @@ func TestANewFileIsGroupWritableOnlyInAGroupWritableFolder(t *testing.T) {
 		if info.Mode().Perm() != want {
 			t.Fatalf("new file %s mode %o, want %o", path, info.Mode().Perm(), want)
 		}
+	}
+}
+
+// What root made in the helpers' cache goes to dadi, with dadi's group outside the owner's home and
+// the group left alone inside it; what another account made is kept. Giving files away needs root,
+// which the tests have in CI's container.
+func TestWhatRootMadeInAFolderOfDadisGoesToDadi(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to give files away")
+	}
+	const dadiUID, dadiGID, other = 23456, 23457, 34567
+	home, cache := t.TempDir(), t.TempDir()
+	host := &hostRuntime{switchUser: true, ownerHome: home, dadiUID: dadiUID, dadiGID: dadiGID}
+	owned := func(p string) (uint32, uint32) {
+		t.Helper()
+		info, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := info.Sys().(*syscall.Stat_t)
+		return st.Uid, st.Gid
+	}
+	for _, dir := range []string{home, cache} {
+		if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"sub/root-made", "theirs"} {
+			if err := os.WriteFile(filepath.Join(dir, name), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Lchown(filepath.Join(dir, "theirs"), other, other); err != nil {
+			t.Fatal(err)
+		}
+		if err := host.handToDadi(dir); err != nil {
+			t.Fatal(err)
+		}
+		if uid, gid := owned(filepath.Join(dir, "theirs")); uid != other || gid != other {
+			t.Errorf("%s: another account's file went to %d:%d", dir, uid, gid)
+		}
+	}
+	if uid, gid := owned(filepath.Join(cache, "sub", "root-made")); uid != dadiUID || gid != dadiGID {
+		t.Errorf("in the cache a root-made file is %d:%d, want dadi %d:%d", uid, gid, dadiUID, dadiGID)
+	}
+	if uid, gid := owned(filepath.Join(home, "sub", "root-made")); uid != dadiUID || gid != 0 {
+		t.Errorf("in the owner's home a root-made file is %d:%d, want dadi %d and its group kept", uid, gid, dadiUID)
 	}
 }

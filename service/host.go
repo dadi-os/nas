@@ -37,8 +37,7 @@ type account struct {
 
 type hostRuntime struct {
 	stateDir string
-	// ownerHome is the tree Nas serves: the owner's home ($DADI_OWNER_HOME), or under the BRIDGE in
-	// newHostRuntime the communal legacy tree.
+	// ownerHome is the tree Nas serves: the owner's home ($DADI_OWNER_HOME).
 	ownerHome string
 	// owner is the account user-attributed work runs as on the appliance (DADI_OWNER, ankur).
 	owner string
@@ -61,19 +60,11 @@ type hostRuntime struct {
 }
 
 // newHostRuntime builds the host agent surface over the state dir and ownerHome, the owner's home
-// ($DADI_OWNER_HOME), which must exist. BRIDGE: while state names a legacy tree (DADI_LEGACY_TREE)
-// that still holds the six home folders, that tree is served instead, logged legacy_tree_served;
-// removal step in ensure-home.sh.
+// ($DADI_OWNER_HOME), which must exist.
 func newHostRuntime(state stateConfig, ownerHome string) (*hostRuntime, error) {
 	stateDir := state.dir
 	if resolved, err := filepath.EvalSymlinks(stateDir); err == nil {
 		stateDir = resolved
-	}
-	if state.legacyTree != "" {
-		if fi, err := os.Lstat(filepath.Join(state.legacyTree, "Inbox")); err == nil && fi.IsDir() {
-			slog.Warn("the six folders are still in the legacy tree; serving it until the live move", "code", LogLegacyTreeServed, "owner_home", ownerHome, "legacy", state.legacyTree)
-			ownerHome = state.legacyTree
-		}
 	}
 	ownerHome, err := filepath.EvalSymlinks(ownerHome)
 	if err != nil {
@@ -181,31 +172,54 @@ func (h *hostRuntime) ensureDirs() error {
 }
 
 // ensureBoxDirs makes, as dadi, the folders Nas and its helpers write to: downloads in the
-// owner's home and the helpers' cache in dadi's. What earlier builds made there as root goes to
-// dadi, since the terminal helper's shell runs as dadi and could not use it; other owners are kept.
+// owner's home and the helpers' cache in dadi's. On the appliance what earlier builds made there as
+// root then goes to dadi (handToDadi), in the background: the folders are on the home disk, a
+// spinning one, where reading every entry cold takes seconds, and Nas did not listen until it was
+// done.
 func (h *hostRuntime) ensureBoxDirs() error {
-	for _, dir := range []string{filepath.Join(h.ownerHome, helpers.DownloadsDir), h.helperCache} {
+	dirs := []string{filepath.Join(h.ownerHome, helpers.DownloadsDir), h.helperCache}
+	for _, dir := range dirs {
 		if err := h.asDadi(func() error { return os.MkdirAll(dir, 0o775) }); err != nil {
 			return fmt.Errorf("mkdir %s: %w", dir, err)
 		}
-		err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
+	}
+	if h.switchUser {
+		go func() {
+			for _, dir := range dirs {
+				if err := h.handToDadi(dir); err != nil {
+					slog.Error("what root made in a folder of dadi's was not all given to dadi", "code", CodeInternal, "dir", dir, "err", err)
+				}
 			}
-			info, err := d.Info()
-			if err != nil {
-				return err
-			}
-			if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Uid != 0 {
-				return nil
-			}
-			return h.chownDadi(p)
-		})
-		if err != nil {
-			return fmt.Errorf("chown %s: %w", dir, err)
-		}
+		}()
 	}
 	return nil
+}
+
+// handToDadi gives everything under dir that root owns to dadi, since the terminal helper's shell
+// runs as dadi and could not use it; other owners are kept. An entry removed meanwhile is skipped.
+func (h *hostRuntime) handToDadi(dir string) error {
+	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Uid != 0 {
+			return nil
+		}
+		if err := h.chownDadi(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	})
 }
 
 // chownDadi gives path to dadi on the appliance and does nothing elsewhere. In the owner's home

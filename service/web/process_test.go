@@ -2,6 +2,7 @@ package web
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -92,5 +93,37 @@ func TestCgroupMemoryUsesTheLowerLimit(t *testing.T) {
 	write("memory.high", "junk")
 	if _, err := CgroupMemory(dir).Read(); err == nil {
 		t.Fatal("garbage must be an error")
+	}
+}
+
+// A browser that is gone when it is asked to close (it crashed, or was stopped with its scope) is a
+// close that is done: only one that still runs and does not answer is reported.
+func TestClosingABrowserThatIsAlreadyGoneReportsNothing(t *testing.T) {
+	logs := captureLogs(t)
+	gone := "--user-data-dir=" + filepath.Join(t.TempDir(), "gone")
+	closeBrowser("w-gone", "http://127.0.0.1:1", gone)
+	if strings.Contains(logs.String(), LogCloseFailed) {
+		t.Fatalf("a browser that had exited was reported: %s", logs)
+	}
+
+	deaf := "--user-data-dir=" + filepath.Join(t.TempDir(), "deaf")
+	cmd := exec.Command("sh", "-c", "sleep 30; : "+deaf)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for len(findPIDs(deaf)) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the stand-in process is not listed")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	closeBrowser("w-deaf", "http://127.0.0.1:1", deaf)
+	if !strings.Contains(logs.String(), LogCloseFailed) || !strings.Contains(logs.String(), "w-deaf") {
+		t.Fatalf("a running browser that did not answer was not reported: %s", logs)
 	}
 }

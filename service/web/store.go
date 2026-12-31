@@ -85,6 +85,8 @@ type Store struct {
 	now      func() time.Time
 	tree     Tree
 	throttle *tabThrottle
+	// contents counts what tabs were turned into (Become), under mu: the source of Tab.content.
+	contents uint64
 	flushIn  time.Duration
 	dirty    *time.Timer
 	stopper  func(workspaceID string, tabs []string) error
@@ -1179,10 +1181,6 @@ func (c tabContent) fill(tab *Tab, w *Workspace, now time.Time) error {
 	return nil
 }
 
-func notNew(d Tab) error {
-	return Error{409, CodeTabNotNew, "tab " + d.ID + " is a " + d.Kind + " tab already"}
-}
-
 // becomeContent is what req makes a tab show, checked as a create of the same thing is. terminal is
 // the session a terminal tab shows.
 func becomeContent(req TabBecome, terminal string) (tabContent, error) {
@@ -1199,8 +1197,8 @@ func becomeContent(req TabBecome, terminal string) (tabContent, error) {
 // one commit. Its id, workspace, folder, position, pin, maker and age stay; everything its old kind
 // held is cleared, so it is the tab a create of req in that place would have made, and a pinned
 // tab's home is the new content (req.Cwd for a terminal). A tab already of the asked kind is
-// returned as it is, an agent's tab is workspace_system_owned and a tab of any other kind
-// tab_not_new. terminal is the session a terminal tab shows. Ending what the tab showed before is
+// returned as it is and an agent's tab is workspace_system_owned. terminal is the session a
+// terminal tab shows. Ending what the tab showed before is
 // the caller's.
 func (s *Store) Become(id string, req TabBecome, terminal string) (Tab, error) {
 	content, err := becomeContent(req, terminal)
@@ -1221,8 +1219,6 @@ func (s *Store) Become(id string, req TabBecome, terminal string) (Tab, error) {
 		case tab.Kind == KindNew:
 		case tab.Kind == req.Kind:
 			return errNoChange
-		case tab.Kind != KindWeb && tab.Kind != KindFile && tab.Kind != KindTerminal:
-			return notNew(*tab)
 		}
 		now := s.now().UTC()
 		next := Tab{ID: tab.ID, WorkspaceID: tab.WorkspaceID, Kind: KindWeb, FolderID: tab.FolderID, Order: tab.Order, Pinned: tab.Pinned,
@@ -1231,6 +1227,8 @@ func (s *Store) Become(id string, req TabBecome, terminal string) (Tab, error) {
 		if err := content.fill(&next, w, now); err != nil {
 			return err
 		}
+		s.contents++
+		next.content = s.contents
 		*tab = next
 		return nil
 	})
@@ -1635,6 +1633,17 @@ func (s *Store) UpdateTab(id string, u TabUpdate) error {
 // tab became a file or a terminal), so a tab that is no longer a page takes none of them, only the
 // use of the tab that came with one.
 func (s *Store) UpdatePage(id string, u TabUpdate) error {
+	return s.updatePage(id, nil, u)
+}
+
+// ReportPage is UpdatePage for a report that arrives on the page's own time, with no hold on the tab:
+// content is the tab's content number when the page opened (Tab.content). A tab that became
+// something else since takes none of it though it is a page again, which the kind alone cannot tell.
+func (s *Store) ReportPage(id string, content uint64, u TabUpdate) error {
+	return s.updatePage(id, &content, u)
+}
+
+func (s *Store) updatePage(id string, content *uint64, u TabUpdate) error {
 	if u.State != nil {
 		switch *u.State {
 		case TabLive, TabFrozen, TabWaking, TabCrashed:
@@ -1648,7 +1657,7 @@ func (s *Store) UpdatePage(id string, u TabUpdate) error {
 	if tab == nil {
 		return missing("tab", id)
 	}
-	if !isWebTab(*tab) {
+	if !isWebTab(*tab) || (content != nil && *content != tab.content) {
 		if !u.Activity {
 			return nil
 		}

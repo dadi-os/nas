@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"path/filepath"
@@ -511,6 +512,99 @@ func TestOpeningAGoneShellWhileItsTabBecomesAnotherKindLeavesNoSession(t *testin
 	}
 	if n := s.sessions(); n != 0 {
 		t.Fatalf("%d sessions left with no tab", n)
+	}
+}
+
+// A page's report can be held up for as long as its browser likes. One that arrives after its tab
+// became a terminal and then a page again finds a page under its tab's id, but not its own.
+func TestWhatAPageReportsAfterItsTabBecameAPageAgainIsDropped(t *testing.T) {
+	s := newShellAPI(t)
+	ws := s.h.workspace(t, "w")
+	var page Tab
+	if rec := s.call("POST", "/web/workspaces/"+ws.ID+"/tabs", `{"url":"https://a.example/first"}`, &page); rec.Code != 201 {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	first, _ := s.h.liveOf(page.ID)
+	if first == nil {
+		t.Fatal("the first page is not live")
+	}
+	s.become(page.ID, `{"kind":"terminal"}`)
+	s.become(page.ID, `{"kind":"web","url":"https://b.example/second"}`)
+	second, _ := s.h.liveOf(page.ID)
+	if second == nil || second == first || second.content == first.content {
+		t.Fatalf("the second page is %+v, the first %+v", second, first)
+	}
+	want := s.tab(page.ID)
+
+	url, title, icon, reason, version := "https://a.example/late", "Late", "/web/tabs/"+page.ID+"/favicon?v=1", "process_exit", 3
+	s.h.report(first, TabUpdate{URL: &url, Title: &title, Loading: to(true), CanBack: to(true)})
+	s.h.report(first, TabUpdate{FaviconURL: &icon})
+	s.h.report(first, TabUpdate{State: to(TabCrashed), Loading: to(false), CrashReason: &reason, SnapshotVersion: &version})
+	if got := s.tab(page.ID); !sameContent(got, want) || got.State != TabLive || got.URL != want.URL || got.Title != want.Title || got.FaviconURL != want.FaviconURL || got.CrashReason != "" || got.SnapshotVersion != want.SnapshotVersion {
+		t.Errorf("the second page's tab took the first page's report:\n%+v\n%+v", got, want)
+	}
+	before := s.tab(page.ID).LastUsedAt
+	s.h.report(first, TabUpdate{Activity: true, URL: &url})
+	if got := s.tab(page.ID); got.URL != want.URL || got.LastUsedAt.Before(before) {
+		t.Errorf("a use with the first page's report wrote %+v", got)
+	}
+
+	// The page that is there still reports.
+	s.h.report(second, TabUpdate{Title: &title})
+	if got := s.tab(page.ID); got.Title != title {
+		t.Errorf("the second page's own report was dropped: %+v", got)
+	}
+	if err := validateTree(s.h.store.Tree()); err != nil {
+		t.Error(err)
+	}
+}
+
+// A kill that fails after the tab was rewritten cannot be refused any more: the session is ended at a
+// later reconcile, and a new session that took its id meanwhile is left alone.
+func TestASessionThatCouldNotBeEndedWhenItsTabBecameAnotherKindIsEndedLater(t *testing.T) {
+	s := newShellAPI(t)
+	ws := s.h.workspace(t, "w")
+	tab := s.createTerminal(ws.ID, `{"kind":"terminal"}`)
+	s.terms.mu.Lock()
+	s.terms.killErr = errors.New("tmux did not answer")
+	s.terms.mu.Unlock()
+	if got := s.become(tab.ID, `{"kind":"file","path":"/a"}`); got.Kind != KindFile || got.TerminalID != "" {
+		t.Fatalf("%+v", got)
+	}
+	s.h.ReconcileShell()
+	if n := s.sessions(); n != 1 {
+		t.Fatalf("%d sessions while the kill fails, want the one that is left", n)
+	}
+	s.terms.mu.Lock()
+	s.terms.killErr = nil
+	s.terms.mu.Unlock()
+	s.h.ReconcileShell()
+	if n, killed := s.sessions(), s.killed(); n != 0 || !slices.Equal(killed, []string{tab.TerminalID}) {
+		t.Fatalf("%d sessions left, killed %v", n, killed)
+	}
+	s.h.ReconcileShell()
+	if killed := s.killed(); len(killed) != 1 {
+		t.Fatalf("a session that is gone was killed again: %v", killed)
+	}
+
+	// The session ends on its own after its kill failed, and a new tab's session gets its id.
+	second := s.createTerminal(ws.ID, `{"kind":"terminal"}`)
+	s.terms.mu.Lock()
+	s.terms.killErr = errors.New("tmux did not answer")
+	s.terms.mu.Unlock()
+	s.become(second.ID, `{"kind":"file","path":"/b"}`)
+	s.terms.mu.Lock()
+	s.terms.killErr = nil
+	delete(s.terms.sessions, second.TerminalID)
+	s.terms.next--
+	s.terms.mu.Unlock()
+	third := s.createTerminal(ws.ID, `{"kind":"terminal"}`)
+	if third.TerminalID != second.TerminalID {
+		t.Fatalf("the new session is %s, want the id %s again", third.TerminalID, second.TerminalID)
+	}
+	s.h.ReconcileShell()
+	if n, got := s.sessions(), s.tab(third.ID); n != 1 || got.State != TabLive {
+		t.Fatalf("the session of a new tab was ended for an older one of its id: %d sessions, %+v", n, got)
 	}
 }
 

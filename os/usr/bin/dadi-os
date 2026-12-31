@@ -161,9 +161,11 @@ failed_checks() {
   for u in headscale tailscaled caddy nas; do
     systemctl is-active --quiet "$u" || echo "unit_inactive:$u"
   done
-  curl -fsS -m 5 -o /dev/null http://127.0.0.1:8080/health || echo "headscale_health"
+  # curl stays silent: a refused connection while a unit is still starting is this check failing, named below, and
+  # not an error of its own in the journal.
+  curl -fs -m 5 -o /dev/null http://127.0.0.1:8080/health || echo "headscale_health"
   local services
-  if services="$(curl -fsS -m 10 http://127.0.0.1:8092/status | jq -r '.services[] | select(.healthy | not) | .name')"; then
+  if services="$(curl -fs -m 10 http://127.0.0.1:8092/status | jq -r '.services[] | select(.healthy | not) | .name')"; then
     for u in $services; do echo "module_unhealthy:$u"; done
   else
     echo "nas_status"
@@ -222,7 +224,9 @@ check() {
     rm -f "$pending"
     return 0
   fi
-  local deadline=$((SECONDS + check_minutes * 60)) failed
+  # Units are started before they answer, so the first passes can fail on a healthy boot: they repeat every few
+  # seconds for the first two minutes and every 30 after, all within the one deadline.
+  local started=$SECONDS deadline=$((SECONDS + check_minutes * 60)) failed
   while :; do
     failed="$(failed_checks)"
     if [ -z "$failed" ]; then
@@ -234,7 +238,7 @@ check() {
       return 0
     fi
     [ "$SECONDS" -lt "$deadline" ] || break
-    sleep 30
+    if [ $((SECONDS - started)) -lt 120 ]; then sleep 5; else sleep 30; fi
   done
   log error os_update_unhealthy "booted OS image failed its check; rolling back" "digest=$to" "failed=$(paste -sd, <<<"$failed")"
   echo "$to" >>"$rejected"

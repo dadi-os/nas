@@ -91,6 +91,8 @@ type fakeTerminals struct {
 	// hook, when set, is called before a session is created ("create", the tab) or killed ("kill",
 	// the session).
 	hook func(op, id string)
+	// killErr is what Kill answers, leaving the session, nil to end it.
+	killErr error
 }
 
 func newFakeTerminals(home string) *fakeTerminals {
@@ -124,6 +126,9 @@ func (f *fakeTerminals) Kill(id string) error {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.killErr != nil {
+		return f.killErr
+	}
 	f.killed = append(f.killed, id)
 	delete(f.sessions, id)
 	if c := f.conns[id]; c != nil {

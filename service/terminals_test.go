@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -511,28 +513,62 @@ func TestTerminalKeysLiteralTypesTextAndKeepsKeyNamesOtherwise(t *testing.T) {
 }
 
 // TestTmuxCmdSlice checks that on the appliance only new-session, which can start the tmux
-// server, runs in dadi-terminals.slice, and that elsewhere tmux runs directly.
+// server, runs in dadi-terminals.slice, that it and an attach's control client go through runuser
+// while every other command is tmux itself started with the account's ids (no login session per
+// call), and that elsewhere tmux runs directly.
 func TestTmuxCmdSlice(t *testing.T) {
-	host := &hostRuntime{tmuxSocket: "/run/dadi/tmux.sock", switchUser: true}
+	me, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mine, err := lookupAccount(me.Username)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := &hostRuntime{tmuxSocket: "/run/dadi/tmux.sock", switchUser: true, agent: account{name: dadiUsername, uid: 971, gid: 972, groups: []int{972, 1000}}}
 	th := newTerminalHost(host, 30*time.Second)
 	create := strings.Join(th.tmuxCmd("new-session", "-d", "-s", "t1").Args, " ")
 	if !strings.HasPrefix(create, "systemd-run --scope") || !strings.Contains(create, "--slice=dadi-terminals.slice") || !strings.Contains(create, "runuser -u dadi -- tmux -u -S /run/dadi/tmux.sock new-session") {
 		t.Fatalf("new-session argv: %s", create)
 	}
-	list := strings.Join(th.tmuxCmd("ls").Args, " ")
-	if strings.Contains(list, "systemd-run") || !strings.HasPrefix(list, "runuser -u dadi -- tmux") {
-		t.Fatalf("ls argv: %s", list)
+	if attach := strings.Join(th.tmuxCmd("-C", "attach-session", "-t", "t1").Args, " "); attach != "runuser -u dadi -- tmux -u -S /run/dadi/tmux.sock -C attach-session -t t1" {
+		t.Fatalf("attach argv: %s", attach)
+	}
+	list := th.tmuxCmd("list-panes", "-a")
+	if got := strings.Join(list.Args, " "); got != "tmux -u -S /run/dadi/tmux.sock list-panes -a" {
+		t.Fatalf("list-panes argv: %s", got)
+	}
+	if list.Err != nil || list.SysProcAttr == nil || list.SysProcAttr.Credential == nil {
+		t.Fatalf("list-panes carries no account: err %v, attr %+v", list.Err, list.SysProcAttr)
+	}
+	if c := list.SysProcAttr.Credential; c.Uid != 971 || c.Gid != 972 || !slices.Equal(c.Groups, []uint32{972, 1000}) || c.NoSetGroups {
+		t.Fatalf("list-panes runs as %+v, want dadi's ids and groups", c)
 	}
 	host.switchUser = false
-	if got := strings.Join(th.tmuxCmd("new-session").Args, " "); got != "tmux -u -S /run/dadi/tmux.sock new-session" {
-		t.Fatalf("dev argv: %s", got)
+	if got := th.tmuxCmd("new-session"); strings.Join(got.Args, " ") != "tmux -u -S /run/dadi/tmux.sock new-session" || got.SysProcAttr != nil {
+		t.Fatalf("dev command: %v, attr %+v", got.Args, got.SysProcAttr)
+	}
+	if got := th.tmuxCmd("ls"); strings.Join(got.Args, " ") != "tmux -u -S /run/dadi/tmux.sock ls" || got.SysProcAttr != nil {
+		t.Fatalf("dev command: %v, attr %+v", got.Args, got.SysProcAttr)
 	}
 
 	host.switchUser = true
-	host.userTmuxSocket, host.owner = "/run/dadi/user/tmux.sock", "ankur"
-	user := strings.Join(newUserTerminalHost(host, time.Second).tmuxCmd("new-session").Args, " ")
-	if !strings.Contains(user, "--slice=dadi-terminals.slice") || !strings.Contains(user, "runuser -u ankur -- tmux -u -S /run/dadi/user/tmux.sock new-session") {
+	host.userTmuxSocket, host.owner = "/run/dadi/user/tmux.sock", me.Username
+	owner := newUserTerminalHost(host, time.Second)
+	user := strings.Join(owner.tmuxCmd("new-session").Args, " ")
+	if !strings.Contains(user, "--slice=dadi-terminals.slice") || !strings.Contains(user, "runuser -u "+me.Username+" -- tmux -u -S /run/dadi/user/tmux.sock new-session") {
 		t.Fatalf("user new-session argv: %s", user)
+	}
+	ls := owner.tmuxCmd("ls")
+	if ls.Err != nil || ls.SysProcAttr == nil || ls.SysProcAttr.Credential == nil || int(ls.SysProcAttr.Credential.Uid) != mine.uid || int(ls.SysProcAttr.Credential.Gid) != mine.gid {
+		t.Fatalf("the owner's ls: err %v, attr %+v, want uid %d gid %d", ls.Err, ls.SysProcAttr, mine.uid, mine.gid)
+	}
+
+	// An owner that does not exist yet fails the command, as runuser did, and starts nothing as root.
+	host.owner = "no-such-account-dadi-test"
+	missing := newUserTerminalHost(host, time.Second).tmuxCmd("ls")
+	if err := missing.Run(); err == nil || missing.Process != nil {
+		t.Fatalf("ls for a missing owner: err %v, process %v", err, missing.Process)
 	}
 }
 

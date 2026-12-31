@@ -140,6 +140,60 @@ func TestTmuxConnStreamsInputOutputResizeAndReplay(t *testing.T) {
 	}
 }
 
+// TestASessionWithSeveralClientsIsSizedToTheSmallest attaches two clients to one session, as a tab's
+// stream and a tmux attached over SSH are: the window is the smaller client's whichever attached or
+// typed last, so neither is shown a screen larger than its own, and it grows back when that one leaves.
+func TestASessionWithSeveralClientsIsSizedToTheSmallest(t *testing.T) {
+	th, _ := testTerminalEnv(t)
+	runner, err := helpers.NewRunner(t.TempDir(), "http://unused", helpers.Workspace{Cache: t.TempDir(), AsDadi: func(fn func() error) error { return fn() }}, nil, func(helpers.Report) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := shellTerminals{user: newUserTerminalHost(th.host, time.Second), helpers: th, runner: runner}
+	id, _, err := st.Create("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			out, err := st.user.tmuxOutput("display-message", "-p", "-t", id, "#{window_width}x#{window_height}")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.TrimSpace(out) == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("window size %q, want %s", strings.TrimSpace(out), want)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	small, err := st.Attach(id, 60, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer small.Close()
+	size("60x20")
+	large, err := st.Attach(id, 120, 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer large.Close()
+	if err := large.Write([]byte("echo large-$((6*7))\r")); err != nil {
+		t.Fatal(err)
+	}
+	readUntil(t, large, "large-42")
+	time.Sleep(200 * time.Millisecond)
+	size("60x20")
+	if err := small.Close(); err != nil {
+		t.Fatal(err)
+	}
+	size("120x40")
+}
+
 type sinkCloser struct{ bytes.Buffer }
 
 func (*sinkCloser) Close() error { return nil }
@@ -340,7 +394,12 @@ func TestAShellWithABackgroundOrStoppedJobOrABusySplitIsNotIdle(t *testing.T) {
 
 	stopped := session()
 	send(stopped, "sleep 60", "Enter")
-	eventually("the job runs", func() (bool, error) { return busy(stopped), nil })
+	// The job itself, not a command the shell's own startup still had in the foreground: a C-z sent
+	// before sleep is there stops nothing.
+	eventually("the job runs", func() (bool, error) {
+		list, err := st.List()
+		return list[stopped].Busy && strings.Contains(list[stopped].Command, "sleep"), err
+	})
 	send(stopped, "C-z")
 	eventually("the job is stopped", func() (bool, error) { return !busy(stopped), nil })
 	if idle, err := st.Idle(stopped); err != nil || idle {

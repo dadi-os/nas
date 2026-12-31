@@ -228,6 +228,10 @@ type Tab struct {
 	// Terminal is the live state of a terminal tab. It is not stored: a restart clears it and the
 	// next reconcile fills it in.
 	Terminal *TerminalLive `json:"terminal,omitempty"`
+	// content numbers what the tab shows among everything a tab was turned into since Nas started
+	// (Store.Become); 0 is a tab as it was made. It is not stored. A box page's reports carry the
+	// number its tab had when the page opened (Store.ReportPage).
+	content uint64
 }
 
 // TerminalLive is what the box knows of a terminal tab's tmux session while it runs: Busy is true

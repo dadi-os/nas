@@ -2,13 +2,18 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -181,4 +186,172 @@ func savePendingNodes(dir string, pending map[string]time.Time, now time.Time) e
 		return fmt.Errorf("write pending nodes: %w", err)
 	}
 	return nil
+}
+
+type provisionRequest struct {
+	NodeName string `json:"node_name"`
+}
+
+type provisionResponse struct {
+	Bundle string `json:"bundle"`
+}
+
+// credentialsBundle is the QR/paste payload a device joins with. Mesh CA is omitted so
+// the base64 fits a branded (ECC-H) QR; the device fetches GET /ca after join. Provision
+// still requires the CA to exist so join is not handed a mesh that cannot trust HTTPS.
+type credentialsBundle struct {
+	ControlURL string `json:"control_url"`
+	AuthKey    string `json:"auth_key"`
+	NodeName   string `json:"node_name"`
+}
+
+// handleProvision is POST /provision: reserves node_name, mints a one-hour Headscale
+// pre-auth key and returns the base64 credentials bundle a device joins with. The reservation
+// is rolled back when a later step fails.
+func handleProvision(w http.ResponseWriter, r *http.Request, controlURL, userName string, state stateConfig) {
+	var req provisionRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, "invalid json body")
+		return
+	}
+	nodeName := strings.TrimSpace(req.NodeName)
+	if nodeName == "" {
+		writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, "node_name is required")
+		return
+	}
+
+	userID, err := resolveUserID(userName)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, CodeProvisionFailed, err.Error())
+		return
+	}
+
+	provisionMu.Lock()
+	defer provisionMu.Unlock()
+
+	now := time.Now()
+	clients, err := listMeshClients()
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, CodeProvisionFailed, err.Error())
+		return
+	}
+	pending, err := loadPendingNodes(state.dir, now)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, CodeInternal, err.Error())
+		return
+	}
+	pruneJoinedPending(pending, clients)
+	if err := savePendingNodes(state.dir, pending, now); err != nil {
+		writeError(w, r, http.StatusInternalServerError, CodeInternal, err.Error())
+		return
+	}
+	if nodeNameTaken(nodeName, takenNodeNames(clients, pending, now)) {
+		writeError(w, r, http.StatusConflict, CodeConflict, "a device named "+nodeName+" already exists")
+		return
+	}
+
+	pendingKey := strings.ToLower(nodeName)
+	pending[pendingKey] = now.Add(pendingNodeTTL)
+	if err := savePendingNodes(state.dir, pending, now); err != nil {
+		writeError(w, r, http.StatusInternalServerError, CodeInternal, err.Error())
+		return
+	}
+
+	authKey, err := mintDeviceKey(userID)
+	if err != nil {
+		rollbackPendingNode(state.dir, pending, pendingKey)
+		writeError(w, r, http.StatusInternalServerError, CodeProvisionFailed, err.Error())
+		return
+	}
+
+	caPem, err := state.readChaaviCAPem()
+	if err != nil {
+		rollbackPendingNode(state.dir, pending, pendingKey)
+		writeError(w, r, http.StatusInternalServerError, CodeInternal, err.Error())
+		return
+	}
+	if caPem == "" {
+		rollbackPendingNode(state.dir, pending, pendingKey)
+		writeError(w, r, http.StatusInternalServerError, CodeInternal, "mesh CA not generated")
+		return
+	}
+
+	payload, err := json.Marshal(credentialsBundle{
+		ControlURL: controlURL,
+		AuthKey:    authKey,
+		NodeName:   nodeName,
+	})
+	if err != nil {
+		rollbackPendingNode(state.dir, pending, pendingKey)
+		writeError(w, r, http.StatusInternalServerError, CodeProvisionFailed, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, provisionResponse{
+		Bundle: base64.StdEncoding.EncodeToString(payload),
+	})
+}
+
+// handleMeshCA serves the mesh CA PEM for device trust install (and re-join without re-provision).
+func handleMeshCA(w http.ResponseWriter, r *http.Request, state stateConfig) {
+	pem, err := state.readChaaviCAPem()
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, CodeInternal, err.Error())
+		return
+	}
+	if pem == "" {
+		writeError(w, r, http.StatusNotFound, CodeNotFound, "mesh CA not generated")
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-pem-file")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, pem)
+}
+
+type headscaleUser struct {
+	ID   uint64 `json:"id"`
+	Name string `json:"name"`
+}
+
+type headscalePreAuthKey struct {
+	Key string `json:"key"`
+}
+
+// resolveUserID returns the Headscale id of user name.
+func resolveUserID(name string) (uint64, error) {
+	out, err := exec.Command("headscale", "users", "list", "-o", "json").Output()
+	if err != nil {
+		return 0, fmt.Errorf("list users: %w", err)
+	}
+	var users []headscaleUser
+	if err := json.Unmarshal(out, &users); err != nil {
+		return 0, fmt.Errorf("parse users: %w", err)
+	}
+	for _, u := range users {
+		if u.Name == name {
+			return u.ID, nil
+		}
+	}
+	return 0, fmt.Errorf("user %q not found", name)
+}
+
+// mintDeviceKey creates a one-hour pre-auth key for Headscale user userID.
+func mintDeviceKey(userID uint64) (string, error) {
+	out, err := exec.Command(
+		"headscale", "preauthkeys", "create",
+		"--user", strconv.FormatUint(userID, 10),
+		"--expiration", "1h",
+		"-o", "json",
+	).Output()
+	if err != nil {
+		return "", fmt.Errorf("create preauthkey: %w", err)
+	}
+	var key headscalePreAuthKey
+	if err := json.Unmarshal(out, &key); err != nil {
+		return "", fmt.Errorf("parse preauthkey: %w", err)
+	}
+	if strings.TrimSpace(key.Key) == "" {
+		return "", fmt.Errorf("preauthkey response missing key")
+	}
+	return key.Key, nil
 }

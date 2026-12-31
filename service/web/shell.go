@@ -97,6 +97,9 @@ type shellState struct {
 	// orphans counts the timed reconciles that saw each stray session, which is logged on the second
 	// so a session made a moment before its tab is recorded is not reported.
 	orphans map[string]int
+	// doomed are sessions no tab shows any more whose kill failed, each tried again at the timed
+	// reconciles until it is gone (killTerminal).
+	doomed map[string]struct{}
 	// reconciling makes one reconcile's reading of the box and its writes a single step.
 	reconciling sync.Mutex
 	// soon and later are the reconciles waiting to run after a viewer pressed Enter, nil when none
@@ -125,7 +128,7 @@ func (m *Manager) StartShell(c ShellConfig, stop <-chan struct{}) error {
 		return errors.New("the shell needs terminals and a reconcile interval")
 	}
 	m.shellMu.Lock()
-	m.shell = &shellState{terminals: c.Terminals, ptys: map[string]*ptyHub{}, orphans: map[string]int{},
+	m.shell = &shellState{terminals: c.Terminals, ptys: map[string]*ptyHub{}, orphans: map[string]int{}, doomed: map[string]struct{}{},
 		soonAfter: enterReconcileSoon, laterAfter: enterReconcileLater, cdWait: changeDirWait, cdPoll: changeDirPoll}
 	m.shellMu.Unlock()
 	m.ReconcileShell()
@@ -181,7 +184,7 @@ func (m *Manager) createTerminal(workspace string, req TabCreate, createdBy stri
 	if req.ID == "" {
 		req.ID = m.store.NewTabID()
 	}
-	id, dir, err := sh.terminals.Create(cwd, req.ID)
+	id, dir, err := sh.create(cwd, req.ID)
 	if err != nil {
 		return Tab{}, false, err
 	}
@@ -223,8 +226,6 @@ func (m *Manager) Become(ctx context.Context, id string, req TabBecome) (Tab, er
 	case old.Kind == KindNew:
 	case old.Kind == req.Kind:
 		return old, nil
-	case old.Kind != KindWeb && old.Kind != KindFile && old.Kind != KindTerminal:
-		return Tab{}, notNew(old)
 	}
 	var sh *shellState
 	if old.Kind == KindTerminal || req.Kind == KindTerminal {
@@ -238,7 +239,7 @@ func (m *Manager) Become(ctx context.Context, id string, req TabBecome) (Tab, er
 		if err != nil {
 			return Tab{}, err
 		}
-		if session, req.Cwd, err = sh.terminals.Create(cwd, id); err != nil {
+		if session, req.Cwd, err = sh.create(cwd, id); err != nil {
 			return Tab{}, err
 		}
 	} else if _, err := becomeContent(req, ""); err != nil {
@@ -256,9 +257,7 @@ func (m *Manager) Become(ctx context.Context, id string, req TabBecome) (Tab, er
 	}
 	if old.Kind == KindTerminal {
 		m.closePTY(sh, id)
-		if err := m.closeShellTab(old); err != nil {
-			slog.Error("end the terminal of a tab that became another kind failed", "code", LogTerminalKillFailed, "tab", id, "terminal", old.TerminalID, "err", err)
-		}
+		m.dropShellTab(sh, old)
 	}
 	if !isWebTab(tab) || tab.Where == WhereLocal {
 		return tab, nil
@@ -359,9 +358,43 @@ func fileDir(p string) string {
 	return strings.TrimPrefix(p, "file://")
 }
 
+// create is Terminals.Create. The session it starts is a new one whatever its id, so an earlier
+// session of that id that could not be killed is no longer waited for.
+func (sh *shellState) create(cwd, history string) (id, dir string, err error) {
+	if id, dir, err = sh.terminals.Create(cwd, history); err == nil {
+		sh.mu.Lock()
+		delete(sh.doomed, id)
+		sh.mu.Unlock()
+	}
+	return id, dir, err
+}
+
+// killTerminal ends session id, which no tab shows: the tab was closed or became another kind, or
+// never took the session. A kill that fails is logged once and tried again at every timed reconcile
+// until the session is gone, so a shell and what runs in it are not left going where nobody sees them.
 func (m *Manager) killTerminal(sh *shellState, id string) {
-	if err := sh.terminals.Kill(id); err != nil {
-		slog.Error("kill terminal failed", "code", LogTerminalKillFailed, "terminal", id, "err", err)
+	err := sh.terminals.Kill(id)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	_, waiting := sh.doomed[id]
+	switch {
+	case err == nil && waiting:
+		delete(sh.doomed, id)
+		slog.Info("terminal ended on a later try", "code", LogTerminalKillFailed, "terminal", id)
+	case err != nil && !waiting:
+		sh.doomed[id] = struct{}{}
+		slog.Error("kill terminal failed; trying again until it is gone", "code", LogTerminalKillFailed, "terminal", id, "err", err)
+	}
+}
+
+// dropShellTab ends what terminal tab d owned once its record is gone or shows something else, when
+// nothing can be refused any more: its session (killTerminal) and its shell's command history.
+func (m *Manager) dropShellTab(sh *shellState, d Tab) {
+	if d.State != TabGone {
+		m.killTerminal(sh, d.TerminalID)
+	}
+	if err := sh.terminals.Forget(d.ID); err != nil {
+		slog.Error("forget the history of a terminal tab failed", "code", CodeInternal, "tab", d.ID, "err", err)
 	}
 }
 
@@ -394,10 +427,25 @@ func (m *Manager) reconcileShell(sh *shellState, strangers bool) {
 	if listErr != nil || !strangers {
 		return
 	}
+	// A session whose kill failed is tried again while it is there and still shown by no tab.
+	var again []string
+	sh.mu.Lock()
+	for id := range sh.doomed {
+		if _, there := sessions[id]; !there || known[id] {
+			delete(sh.doomed, id)
+			continue
+		}
+		again = append(again, id)
+	}
+	sh.mu.Unlock()
+	for _, id := range again {
+		m.killTerminal(sh, id)
+	}
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 	for id := range sessions {
-		if _, helped := sh.terminals.Helper(id); known[id] || helped {
+		_, doomed := sh.doomed[id]
+		if _, helped := sh.terminals.Helper(id); known[id] || helped || doomed {
 			continue
 		}
 		if sh.orphans[id]++; sh.orphans[id] == 2 {
@@ -597,7 +645,7 @@ func (m *Manager) restartTerminal(d Tab) error {
 	if cwd == "" && d.Terminal != nil {
 		cwd = d.Terminal.Cwd
 	}
-	id, _, err := sh.terminals.Create(fileDir(cwd), d.ID)
+	id, _, err := sh.create(fileDir(cwd), d.ID)
 	if err != nil {
 		return err
 	}

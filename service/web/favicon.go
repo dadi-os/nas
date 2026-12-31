@@ -392,7 +392,7 @@ func (m *Manager) noteIcon(lt *liveTab, h *Hub, s TargetState) {
 	}
 	m.iconSources[lt.id] = ask
 	m.mu.Unlock()
-	go m.refreshIcon(lt.id, h, lt.target, source, s.URL, ask)
+	go m.refreshIcon(lt, h, source, s.URL, ask)
 }
 
 // hostOf is the host of a page address, which the private-address rule depends on.
@@ -410,7 +410,8 @@ func (m *Manager) iconCurrent(id, ask string) bool {
 	return m.iconSources[id] == ask
 }
 
-func (m *Manager) refreshIcon(id string, h *Hub, target, source, pageURL, ask string) {
+func (m *Manager) refreshIcon(lt *liveTab, h *Hub, source, pageURL, ask string) {
+	id, target := lt.id, lt.target
 	key := iconKey(source)
 	path := faviconPath(id, key)
 	_, at, cached := m.icons.get(key)
@@ -422,13 +423,13 @@ func (m *Manager) refreshIcon(id string, h *Hub, target, source, pageURL, ask st
 				slog.Warn("web favicon failed", "code", LogFaviconFailed, "tab", id, "source", source, "err", err)
 			}
 			if !cached && m.iconCurrent(id, ask) {
-				m.setState(id, TabUpdate{FaviconURL: to("")})
+				m.report(lt, TabUpdate{FaviconURL: to("")})
 			}
 			return
 		}
 	}
 	if m.iconCurrent(id, ask) {
-		m.setState(id, TabUpdate{FaviconURL: &path})
+		m.report(lt, TabUpdate{FaviconURL: &path})
 	}
 }
 

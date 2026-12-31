@@ -28,14 +28,12 @@ systemd-tmpfiles --create --prefix=/etc/ssh/authorized_keys.d
 dadi_sudo="$(sudo -n -l -U dadi 2>/dev/null || true)"
 ! grep -q 'may run' <<<"$dadi_sudo" || fail "dadi has sudo"
 
-for share in home box; do
-  ln -sfn "/etc/samba/dadi-share-$share.conf" /run/dadi-share.conf
-  testparm -s --section-name=dadi /etc/samba/smb.conf >"$work/smb.$share" 2>/dev/null || fail "testparm rejects the $share share"
-done
+ln -sfn /etc/samba/dadi-share-home.conf /run/dadi-share.conf
+testparm -s --section-name=dadi /etc/samba/smb.conf >"$work/smb.home" 2>/dev/null || fail "testparm rejects the home share"
+[ ! -e /etc/samba/dadi-share-box.conf ] || fail "the communal tree's share is back"
 grep -q 'path = /var/home/ankur' "$work/smb.home" || fail "home share path"
 grep -q 'force group = ankur' "$work/smb.home" || fail "home share force group"
 ! grep -q 'force user' "$work/smb.home" || fail "home share forces a user"
-grep -q 'path = /var/home/box' "$work/smb.box" || fail "legacy box share path"
 
 [ "$(git config --system --get safe.directory)" = '/var/home/ankur/*' ] || fail "system safe.directory"
 command -v setfacl >/dev/null || fail "setfacl missing (ensure-home.sh)"
@@ -43,19 +41,13 @@ command -v setfacl >/dev/null || fail "setfacl missing (ensure-home.sh)"
 grep -qx 'DADI_OWNER=ankur' /etc/dadi/owner.env || fail "owner.env owner"
 grep -qx 'DADI_OWNER_HOME=/var/home/ankur' /etc/dadi/owner.env || fail "owner.env home"
 
-# ensure-home.sh through the box's layouts: the communal tree still holding the folders (BRIDGE), a fresh
-# disk before the owner account exists, and after `dadi users set ankur`.
+# ensure-home.sh through the box's layouts: a fresh disk before the owner account exists, and after
+# `dadi users set ankur`.
 mkdir -p /var/lib/dadi
 rm -rf /var/home/box /var/home/ankur /var/home/dadi
-mkdir -p /var/home/box/Inbox
 /usr/libexec/dadi/ensure-home.sh >/dev/null
-[ ! -e /var/home/ankur ] || fail "ensure-home laid out the owner's home while the legacy tree holds the folders"
-[ "$(readlink /run/dadi-share.conf)" = /etc/samba/dadi-share-box.conf ] || fail "the legacy tree does not get its share"
 [ "$(stat -c '%U %G %a' /var/home/dadi)" = 'dadi dadi 700' ] || fail "dadi's home is not dadi 0700"
 [ -f /var/home/dadi/.bashrc ] || fail "dadi's home is not seeded"
-
-rm -rf /var/home/box
-/usr/libexec/dadi/ensure-home.sh >/dev/null
 [ ! -e /var/home/box ] || fail "ensure-home made /var/home/box"
 [ "$(stat -c '%U %G %a' /var/home/ankur)" = 'root dadi 2750' ] || fail "before the owner exists the home is not root:dadi 2750"
 for folder in Inbox School Projects Documents Photos Videos Inbox/Downloads .trash; do

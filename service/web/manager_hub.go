@@ -10,7 +10,7 @@ import (
 
 func (m *Manager) targetUpdated(h *Hub, target string, s TargetState) {
 	if lt := m.lookup(h, target); lt != nil {
-		m.setState(lt.id, m.stateUpdate(lt, s))
+		m.report(lt, m.stateUpdate(lt, s))
 		m.noteIcon(lt, h, s)
 	}
 }
@@ -34,10 +34,10 @@ func (m *Manager) targetOpened(h *Hub, target, opener string, s TargetState) {
 		go h.CloseTarget(context.Background(), target)
 		return
 	}
-	lt := &liveTab{id: tab.ID, workspace: h.workspace, target: target, blankOK: url == "about:blank"}
+	lt := &liveTab{id: tab.ID, workspace: h.workspace, target: target, blankOK: url == "about:blank", content: tab.content}
 	m.register(lt)
 	if cur, ok := h.State(target); ok {
-		m.setState(tab.ID, m.stateUpdate(lt, cur))
+		m.report(lt, m.stateUpdate(lt, cur))
 		m.noteIcon(lt, h, cur)
 	}
 }
@@ -64,7 +64,7 @@ func (m *Manager) targetCrashed(h *Hub, target, reason string) {
 	version := m.keepLastFrame(lt.id)
 	m.unregister(lt, errStreamCrashed)
 	m.dropPrompts(lt.id, ClosedByFrozen)
-	m.setState(lt.id, TabUpdate{State: to(TabCrashed), Loading: to(false), CrashReason: &reason, SnapshotVersion: version})
+	m.report(lt, TabUpdate{State: to(TabCrashed), Loading: to(false), CrashReason: &reason, SnapshotVersion: version})
 	cctx, cancel := context.WithTimeout(context.Background(), forcedCloseMax)
 	defer cancel()
 	if err := h.CloseTarget(cctx, target); err != nil {
@@ -152,6 +152,6 @@ func (m *Manager) crashWorkspaceTabs(ws, reason string) {
 	}
 	for _, lt := range m.takeLive(ws, errStreamCrashed) {
 		m.dropPrompts(lt.id, ClosedByFrozen)
-		m.setState(lt.id, TabUpdate{State: to(TabCrashed), Loading: to(false), CrashReason: &reason, SnapshotVersion: versions[lt.id]})
+		m.report(lt, TabUpdate{State: to(TabCrashed), Loading: to(false), CrashReason: &reason, SnapshotVersion: versions[lt.id]})
 	}
 }

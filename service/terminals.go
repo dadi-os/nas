@@ -83,21 +83,49 @@ func newUserTerminalHost(host *hostRuntime, killGrace time.Duration) *terminalHo
 	return t
 }
 
-// tmuxCmd returns a tmux command on this server's socket, run as runAs on the appliance. On the
-// appliance new-session, the one command that can start the tmux server, runs in a transient
-// scope under dadi-terminals.slice, so the server and every shell and build under it are capped
-// apart from nas.service and an OOM kills a build, not Nas. -u makes tmux print tabs and
-// non-ASCII paths as they are whatever the locale (without a UTF-8 one it prints them as "_").
+// tmuxCmd returns a tmux command on this server's socket, run as runAs on the appliance. There,
+// the two commands a shell's environment comes from go through runuser, which opens a login
+// session for the account: new-session, the one command that can start the tmux server, in a
+// transient scope under dadi-terminals.slice, so the server and every shell and build under it are
+// capped apart from nas.service and an OOM kills a build, not Nas; and the control client of an
+// attach (-C). Every other command only talks to the server over its socket, so it is started with
+// the account's ids and nothing else: the reconcile asks both servers for their panes every two
+// seconds, and a runuser for each wrote a session to the journal and the audit log each time. -u
+// makes tmux print tabs and non-ASCII paths as they are whatever the locale (without a UTF-8 one it
+// prints them as "_").
 func (t *terminalHost) tmuxCmd(args ...string) *exec.Cmd {
 	full := append([]string{"-u", "-S", t.socket}, args...)
 	if !t.host.switchUser {
 		return exec.Command("tmux", full...)
 	}
+	if len(args) == 0 || (args[0] != "new-session" && args[0] != "-C") {
+		cmd := exec.Command("tmux", full...)
+		a, err := t.account()
+		if err != nil {
+			cmd.Err = err
+			return cmd
+		}
+		groups := make([]uint32, len(a.groups))
+		for i, g := range a.groups {
+			groups[i] = uint32(g)
+		}
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(a.uid), Gid: uint32(a.gid), Groups: groups}}
+		return cmd
+	}
 	argv := append([]string{"runuser", "-u", t.runAs, "--", "tmux"}, full...)
-	if len(args) > 0 && args[0] == "new-session" {
+	if args[0] == "new-session" {
 		argv = append([]string{"systemd-run", "--scope", "--quiet", "--collect", "--slice=dadi-terminals.slice", "--"}, argv...)
 	}
 	return exec.Command(argv[0], argv[1:]...)
+}
+
+// account is runAs as the account database has it now: dadi's is read once at start, the owner's
+// each time, since the owner may be made, or join a group, after Nas starts.
+func (t *terminalHost) account() (account, error) {
+	if t.runAs == t.host.agent.name {
+		return t.host.agent, nil
+	}
+	return lookupAccount(t.runAs)
 }
 
 // tmuxOutput runs tmux with args and returns its combined output, with the output in the
@@ -371,6 +399,11 @@ func (t *terminalHost) create(id, cwd, history string) (createTerminalResponse, 
 		}
 		args = append(args, env...)
 	}
+	// Every window of this server is as large as its smallest client. tmux's own rule sizes it to
+	// the client that attached or typed last, which draws a screen larger than their own for the
+	// others: a tab's stream beside a tmux attached over SSH. It is set in the call that makes the
+	// session, since only a running server takes an option.
+	args = append(args, ";", "set-option", "-g", "window-size", "smallest")
 	if _, err := t.tmuxOutput(args...); err != nil {
 		return createTerminalResponse{}, err
 	}

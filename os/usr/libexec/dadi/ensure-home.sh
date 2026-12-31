@@ -25,11 +25,6 @@ NAS_FOLDERS=(Inbox/Downloads .trash)
 OWNER="" OWNER_HOME=""
 [ -f /etc/dadi/owner.env ] && . /etc/dadi/owner.env && OWNER="${DADI_OWNER:-}" OWNER_HOME="${DADI_OWNER_HOME:-}"
 [ -n "$OWNER" ] && [ -n "$OWNER_HOME" ] || { echo "DADI_OWNER and DADI_OWNER_HOME must be set in /etc/dadi/owner.env" >&2; exit 1; }
-# BRIDGE: the communal tree of the earlier layout, served while it still holds the six folders (until the
-# live move in workspace-ide-spec-2026-12-24/migration-plan.md, "Ankur's home (live steps)").
-# Removal step: once no box has /var/home/box, delete LEGACY_TREE and its branch below,
-# /etc/samba/dadi-share-box.conf, DADI_LEGACY_TREE in nas.service and Nas's legacyTree.
-LEGACY_TREE=/var/home/box
 
 # seed copies skel files missing from home $1 and gives what it copies to $2.
 seed() {
@@ -52,12 +47,6 @@ chmod 0700 "$DADI_HOME"
 # The tty1 console autologins dadi with no password. SSH is DenyUsers dadi.
 if passwd -S dadi | awk '{exit !($2 == "L")}'; then
   passwd -d dadi
-fi
-
-if [ -d "$LEGACY_TREE/Inbox" ] && [ ! -L "$LEGACY_TREE/Inbox" ]; then
-  ln -sfn /etc/samba/dadi-share-box.conf /run/dadi-share.conf
-  echo "the six folders are still in $LEGACY_TREE; $OWNER_HOME is left as it is until the live move (code=legacy_tree_served)"
-  exit 0
 fi
 
 user=root group=dadi

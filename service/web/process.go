@@ -364,7 +364,11 @@ func closeBrowser(ws, cdpURL, pattern string) {
 		err = c.send(ctx, "", "Browser.close", nil, nil)
 	}
 	if err != nil {
-		slog.Warn("web browser did not take the close request; ending it by signal", "code", LogCloseFailed, "workspace", ws, "err", err)
+		// A browser that has already exited (it crashed, or its scope was stopped) answers nothing and
+		// leaves nothing to signal: that is a finished close, not a failed one.
+		if len(findPIDs(pattern)) > 0 {
+			slog.Warn("web browser did not take the close request; ending it by signal", "code", LogCloseFailed, "workspace", ws, "err", err)
+		}
 		return
 	}
 	for ctx.Err() == nil {
