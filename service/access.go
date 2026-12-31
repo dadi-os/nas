@@ -96,6 +96,12 @@ func registerAccessRoutes(mux *http.ServeMux, s stateConfig) {
 			writeError(w, r, http.StatusBadRequest, CodeInvalidRequest, "invalid json body")
 			return
 		}
+		if callerFrom(r.Context()).Kind != callerOwner {
+			if err := firstSetupOnly(strings.TrimSpace(req.Username), s.owner, lookupPasswd); err != nil {
+				writeError(w, r, http.StatusForbidden, CodeForbidden, err.Error())
+				return
+			}
+		}
 		created, err := provisionSSHUser(req.Username, req.Password, s.owner)
 		if err != nil {
 			if isValidateErr(err) {
@@ -135,6 +141,24 @@ func registerAccessRoutes(mux *http.ServeMux, s stateConfig) {
 			"username": strings.TrimSpace(username),
 		})
 	})
+}
+
+// firstSetupOnly is nil when a caller on the box may make account username: only the owner's own,
+// and only while it does not exist yet, which is the box's first setup from its console (no admin
+// exists to do it another way). After that every account change is an owner's or root's; an
+// account database that cannot be read refuses too.
+func firstSetupOnly(username, owner string, lookup func(string) (passwdRecord, bool, error)) error {
+	if owner == "" || username != owner {
+		return errors.New("from the box only the owner's account can be made, at first setup; run dadi as an admin (sudo dadi users ...)")
+	}
+	_, exists, err := lookup(owner)
+	if err != nil {
+		return fmt.Errorf("the owner's account could not be looked up: %w", err)
+	}
+	if exists {
+		return errors.New("the owner's account exists, so its password is changed by an admin (sudo dadi users set " + owner + ")")
+	}
+	return nil
 }
 
 var (

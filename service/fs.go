@@ -577,7 +577,8 @@ type grepResponse struct {
 }
 
 // handleGrep is POST /fs/grep: ripgrep matches under cwd (the owner's home when omitted),
-// bounded by limit and max_bytes. ripgrep's output is streamed and ripgrep is stopped once a
+// bounded by limit and max_bytes. ripgrep is a process of its own and runs as the caller's
+// account (runAs): asCaller's filesystem identity does not reach a child, which would read as Nas. ripgrep's output is streamed and ripgrep is stopped once a
 // bound is hit, so a broad pattern costs only the matches returned.
 func (f *fsHost) handleGrep(w http.ResponseWriter, r *http.Request) {
 	var req grepRequest
@@ -621,6 +622,9 @@ func (f *fsHost) handleGrep(w http.ResponseWriter, r *http.Request) {
 	}
 	args = append(args, cwdResolved)
 	cmd := exec.CommandContext(r.Context(), "rg", args...)
+	f.host.runAs(cmd, f.host.callerAccount(r.Context()))
+	stderr := &limitBuffer{max: 64 << 10, stop: func() {}}
+	cmd.Stderr = stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, CodeInternal, "rg: "+err.Error())
@@ -681,7 +685,7 @@ func (f *fsHost) handleGrep(w http.ResponseWriter, r *http.Request) {
 		_ = cmd.Process.Kill()
 	}
 	if err := cmd.Wait(); err != nil && !truncated {
-		if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 1 {
+		if ee, ok := err.(*exec.ExitError); !ok || (ee.ExitCode() != 1 && !(ee.ExitCode() == 2 && onlyUnreadable(stderr.buf.String()))) {
 			if clientGone(r) {
 				return
 			}
@@ -690,6 +694,19 @@ func (f *fsHost) handleGrep(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, grepResponse{Matches: matches, Truncated: truncated})
+}
+
+// onlyUnreadable reports whether ripgrep's errors are all files and folders the account it ran as
+// may not read. Those are skipped, as a search from that account's own terminal skips them, and
+// the matches found elsewhere stand; any other error fails the search.
+func onlyUnreadable(stderr string) bool {
+	lines := strings.Split(strings.TrimSpace(stderr), "\n")
+	for _, line := range lines {
+		if !strings.Contains(line, "Permission denied") {
+			return false
+		}
+	}
+	return true
 }
 
 // headerBy names who a write is for: "user" or "helper:<task_id>". Absent is recorded as
@@ -859,13 +876,19 @@ func (h *hostRuntime) callerAccount(ctx context.Context) account {
 
 // asCaller serves h with the filesystem identity of the account the request's X-Dadi-By names
 // (hostRuntime.accountFor): the owner for "user" on the owner's home, dadi otherwise, so a write
-// belongs to whoever made it, as from their own terminal. A missing owner is 503 owner_missing.
+// belongs to whoever made it, as from their own terminal. Only an owner caller (callerGate) may
+// name "user": from the box it is 403 forbidden. A missing owner is 503 owner_missing.
 func (f *fsHost) asCaller(h http.HandlerFunc) http.HandlerFunc {
 	if !f.host.switchUser {
 		return h
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		a, err := f.host.accountFor(r.Header.Get(headerBy))
+		by := r.Header.Get(headerBy)
+		if by == "user" && callerFrom(r.Context()).Kind != callerOwner {
+			writeError(w, r, http.StatusForbidden, CodeForbidden, headerBy+": user is for the owner's devices; a caller on the box works as "+f.host.agent.name)
+			return
+		}
+		a, err := f.host.accountFor(by)
 		if errors.Is(err, errOwnerMissing) {
 			writeError(w, r, http.StatusServiceUnavailable, CodeOwnerMissing, err.Error())
 			return

@@ -5,11 +5,56 @@ package main
 import (
 	"errors"
 	"io/fs"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 )
+
+// ripgrep is a child process, and a child of Nas is root unless it is started as the caller's
+// account: a caller on the box must not read through /fs/grep what the agent account cannot.
+func TestGrepReadsAsTheCallerNotAsNas(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("switching accounts needs root")
+	}
+	if _, err := exec.LookPath("rg"); err != nil {
+		t.Skip("rg is not installed")
+	}
+	const nobody = 65534
+	dir, err := os.MkdirTemp("", "grepas-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secret, open := filepath.Join(dir, "secret"), filepath.Join(dir, "open")
+	if err := os.WriteFile(secret, []byte("rootonly-needle\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(open, []byte("public-needle\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	host := &hostRuntime{switchUser: true, ownerHome: dir, owner: "no-such-account-dadi-test", agent: account{name: dadiUsername, uid: nobody, gid: nobody}}
+	mux := http.NewServeMux()
+	newFSHost(host).register(mux)
+	for cwd, want := range map[string]string{secret: `"matches":[]`, dir: "public-needle", open: "public-needle"} {
+		code, body := fsCall(mux, http.MethodPost, "/fs/grep", map[string]any{"pattern": "needle", "cwd": cwd}, "")
+		if strings.Contains(string(body), "rootonly-needle") {
+			t.Fatalf("grep of %s as the agent account read a root-only file: %s", cwd, body)
+		}
+		if code != http.StatusOK || !strings.Contains(string(body), want) {
+			t.Fatalf("grep of %s: got %d %s, want 200 with %s", cwd, code, body, want)
+		}
+	}
+	if code, body := fsCall(mux, http.MethodPost, "/fs/grep", map[string]any{"pattern": "needle(", "cwd": open}, ""); code != http.StatusInternalServerError {
+		t.Fatalf("a pattern ripgrep rejects: got %d %s, want 500", code, body)
+	}
+}
 
 func TestAsFSUserChecksAndOwnsAsTheUser(t *testing.T) {
 	if os.Geteuid() != 0 {

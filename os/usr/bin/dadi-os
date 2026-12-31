@@ -6,6 +6,7 @@
 #                           (dadi-os-health.service)
 #        dadi-os rollback   carry operator /etc state into the previous deployment and make it the next boot
 #        dadi-os ssh-check  print the failing SSH and sudo access checks of the owner (part of check); empty is healthy
+#        dadi-os nas-check  print the failing checks of who Nas takes its callers for (part of check); empty is healthy
 #
 # State in /var/lib/dadi/os-update (survives rollback): pending.json is the image staged and not yet checked,
 # rejected lists image digests that failed their check and are never staged again.
@@ -19,6 +20,10 @@ owner_env="${DADI_OWNER_ENV:-/etc/dadi/owner.env}"
 # The admins' SSH keys, one root:root 0644 file per user (sshd's first AuthorizedKeysFile); tests point both elsewhere.
 keys_dir="${DADI_SSH_KEYS_DIR:-/etc/ssh/authorized_keys.d}"
 keys_uid="${DADI_SSH_KEYS_UID:-0}"
+# Nas's sockets, which root alone can open (Caddy relays to edge.sock), and its loopback port; tests point them elsewhere.
+nas_sockets="${DADI_NAS_SOCKETS:-/run/dadi/nas}"
+nas_port="${DADI_NAS_PORT:-http://127.0.0.1:8092}"
+caddy_port="${DADI_CADDY_PORT:-http://127.0.0.1}"
 
 # Operator state kept in /etc (relative paths, prefix match). ostree gives each deployment its own /etc, so a
 # rollback boots the old deployment's copy unless these are carried over first.
@@ -154,9 +159,41 @@ ssh_failed_checks() {
   sudo -n -l -U "$owner" 2>/dev/null | grep -qE 'NOPASSWD: ALL$' || echo "sudo_rule_missing"
 }
 
+# nas_failed_checks prints one line per failing check of who Nas takes its callers for; empty output means healthy.
+# The owner's apps work only when Caddy relays to Nas's edge socket and Nas takes a mesh device there for the
+# owner, so both are proven: an image that breaks either is rolled back. And the box's own callers must be refused
+# the owner's routes on the loopback port and through Caddy.
+nas_failed_checks() {
+  local who
+  who="$(curl -fs -m 5 --unix-socket "$nas_sockets/admin.sock" http://nas/caller | jq -r '.caller + " " + .via')" || who=""
+  [ "$who" = "owner admin" ] || echo "nas_admin_socket"
+  who="$(curl -fs -m 5 -H 'Host: nas.dadi' "$caddy_port/caller" | jq -r '.caller + " " + .via')" || who=""
+  [ "$who" = "box edge" ] || echo "caddy_nas_edge"
+  # A mesh device's request as Caddy relays it. Any other node's address will do; with no device yet there is
+  # none to stand in and no owner path to break.
+  local ts self peer
+  if ts="$(tailscale status --json)"; then
+    self="$(jq -r '.Self.TailscaleIPs[0] // empty' <<<"$ts")" || self=""
+    peer="$(jq -r --arg self "$self" '[.Peer // {} | .[] | .TailscaleIPs[0] // empty | select(. != $self)][0] // empty' <<<"$ts")" || peer=""
+    if [ -n "$peer" ]; then
+      who="$(curl -fs -m 5 --unix-socket "$nas_sockets/edge.sock" -H "X-Dadi-Peer: $peer" http://nas/caller | jq -r '.caller + " " + .via')" || who=""
+      [ "$who" = "owner edge" ] || echo "nas_owner_path"
+    fi
+    if [ -n "$self" ]; then
+      who="$(curl -fs -m 5 --unix-socket "$nas_sockets/edge.sock" -H "X-Dadi-Peer: $self" http://nas/caller | jq -r '.caller + " " + .via')" || who=""
+      [ "$who" = "box edge" ] || echo "nas_box_mesh_address"
+    fi
+  else
+    echo "tailscale_status"
+  fi
+  [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "$nas_port/access")" = 403 ] || echo "nas_box_not_refused"
+  [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'Host: nas.dadi' "$caddy_port/access")" = 403 ] || echo "caddy_box_not_refused"
+}
+
 # failed_checks prints one line per failing check; empty output means healthy.
 failed_checks() {
   ssh_failed_checks
+  nas_failed_checks
   local u
   for u in headscale tailscaled caddy nas; do
     systemctl is-active --quiet "$u" || echo "unit_inactive:$u"
@@ -258,8 +295,9 @@ upgrade)
 check) check ;;
 rollback) rollback ;;
 ssh-check) ssh_failed_checks ;;
+nas-check) nas_failed_checks ;;
 *)
-  echo "usage: dadi-os stage|upgrade|check|rollback|ssh-check" >&2
+  echo "usage: dadi-os stage|upgrade|check|rollback|ssh-check|nas-check" >&2
   exit 1
   ;;
 esac

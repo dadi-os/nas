@@ -181,6 +181,7 @@ func main() {
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	mux.HandleFunc("GET /caller", handleCaller)
 	registerConfigRoutes(mux, state)
 	registerDwarSettingsRoutes(mux, state)
 	registerChaaviSettingsRoutes(mux, state)
@@ -190,8 +191,21 @@ func main() {
 	newGitHost(files).register(mux)
 	helperRunner.Register(mux, writeError, writeJSON)
 
-	slog.Info("nas listening", "addr", listen, "state_dir", state.dir, "owner_home", host.ownerHome, "runtime", state.runtime)
-	if err := http.ListenAndServe(listen, withRequestLog(withChangePublish(changes, mux))); err != nil {
+	// On the appliance the owner's devices come in through Caddy on the edge socket and root's
+	// tools on the admin socket; the TCP address is for callers on the box (callerGate).
+	enforce := state.runtime == "podman"
+	socketDir := ""
+	if enforce {
+		socketDir = filepath.Join(host.runDir, socketDirName)
+	}
+	listeners, err := listenCallers(listen, socketDir)
+	if err != nil {
+		slog.Error("listen failed", "code", CodeInternal, "err", err)
+		os.Exit(1)
+	}
+	gate := newCallerGate(mux, enforce)
+	slog.Info("nas listening", "addr", listen, "socket_dir", socketDir, "state_dir", state.dir, "owner_home", host.ownerHome, "runtime", state.runtime)
+	if err := serveCallers(listeners, withRequestLog(gate.wrap(withChangePublish(changes, mux)))); err != nil {
 		slog.Error("listen failed", "code", CodeInternal, "err", err)
 		os.Exit(1)
 	}

@@ -12,11 +12,16 @@ import (
 	"time"
 )
 
+// fsCall makes a request attributed to by. One that names the user comes as the gate passes an
+// owner's device on, since only such a caller may name the user.
 func fsCall(mux *http.ServeMux, method, path string, body any, by string) (int, []byte) {
 	raw, _ := json.Marshal(body)
 	req := httptest.NewRequest(method, path, bytes.NewReader(raw))
 	if by != "" {
 		req.Header.Set("X-Dadi-By", by)
+	}
+	if by == "user" {
+		req = req.WithContext(withCaller(req.Context(), caller{Kind: callerOwner, Via: viaEdge}))
 	}
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)

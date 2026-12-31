@@ -105,11 +105,7 @@ func (t *terminalHost) tmuxCmd(args ...string) *exec.Cmd {
 			cmd.Err = err
 			return cmd
 		}
-		groups := make([]uint32, len(a.groups))
-		for i, g := range a.groups {
-			groups[i] = uint32(g)
-		}
-		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(a.uid), Gid: uint32(a.gid), Groups: groups}}
+		t.host.runAs(cmd, a)
 		return cmd
 	}
 	argv := append([]string{"runuser", "-u", t.runAs, "--", "tmux"}, full...)

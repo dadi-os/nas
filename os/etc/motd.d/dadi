@@ -1,4 +1,5 @@
-dadiOS console. Set the box up with `dadi`:
+dadiOS console. Set the box up with `dadi`. First `dadi users set NAME` for the owner; after that
+log in as that admin (`su - NAME`), since only an admin may change the box:
   dadi users            SSH users and TPM state
   dadi keys             API keys and the Chaavi account
   dadi devices add NAME print the setup code to paste into a new device

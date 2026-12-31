@@ -9,9 +9,18 @@
 #   dadi keys unset KEY
 #   dadi devices                list devices
 #   dadi devices add NAME [--qr]  print the setup code to paste into the new device; --qr also draws it
+#
+# Only an admin may do these: dadi re-runs itself with sudo and talks to Nas on its admin socket, which root
+# alone can open. Without sudo it reaches Nas's loopback port, where a caller on the box is allowed one thing:
+# first setup, `dadi users set OWNER` while that account does not exist yet.
 set -euo pipefail
 
 nas="http://127.0.0.1:8092"
+nas_socket="/run/dadi/nas/admin.sock"
+
+if [ "$(id -u)" != 0 ] && [ -d "$(dirname "$nas_socket")" ] && sudo -n true 2>/dev/null; then
+  exec sudo -- "$0" "$@"
+fi
 
 dwar_keys=(ANTHROPIC_API_KEY GEMINI_API_KEY OPENAI_API_KEY DEEPGRAM_API_KEY)
 chaavi_keys=(CHAAVI_EMAIL CHAAVI_PASSWORD)
@@ -28,13 +37,22 @@ done
 # api METHOD PATH [JSON]: prints the response body; fails with the Nas error message on a non-2xx status.
 api() {
   local method="$1" path="$2" body="${3:-}" out status
-  local args=(-sS -X "$method" -o - -w '\n%{http_code}' "$nas$path")
+  local args=(-sS -X "$method" -o - -w '\n%{http_code}') at="$nas"
+  if [ -S "$nas_socket" ] && [ -w "$nas_socket" ]; then
+    at="$nas_socket"
+    args+=(--unix-socket "$nas_socket" "http://nas$path")
+  else
+    args+=("$nas$path")
+  fi
   if [ -n "$body" ]; then
     args+=(-H 'Content-Type: application/json' --data-binary "$body")
   fi
-  out="$(curl "${args[@]}")" || die "cannot reach Nas at $nas"
+  out="$(curl "${args[@]}")" || die "cannot reach Nas at $at"
   status="${out##*$'\n'}"
   out="${out%$'\n'*}"
+  if [ "$status" = 403 ] && [ "$at" = "$nas" ]; then
+    die "$(jq -r '.error.message // empty' <<<"$out" 2>/dev/null || true) (HTTP 403); run dadi as an admin (sudo dadi ...)"
+  fi
   if [ "$status" -lt 200 ] || [ "$status" -ge 300 ]; then
     die "$(jq -r '.error.message // empty' <<<"$out" 2>/dev/null || true) (HTTP $status)"
   fi

@@ -51,4 +51,19 @@ if dadi devices add taken 2>"$work/err"; then fail "conflict accepted"; fi
 expect "$(cat "$work/err")" "node name taken (HTTP 409)"
 
 if "$work/dadi" 2>/dev/null; then fail "no-arg run should fail"; fi
+
+# With Nas's admin socket there and writable (root on the box) every call goes through it, not the port; a caller
+# who cannot use it gets the port, where Nas refuses a caller on the box, and is told to run dadi as an admin.
+kill "$stub"
+sock="$work/run/admin.sock"
+mkdir "$work/run"
+python3 -I "$here/dadi-cli-stub.py" "$port" "$work/requests.box" "$sock" &
+stub=$!
+for _ in $(seq 1 50); do [ -S "$sock" ] && curl -s "http://127.0.0.1:$port/clients" >/dev/null 2>&1 && break; sleep 0.1; done
+sed -i.bak "s#/run/dadi/nas/admin.sock#$sock#" "$work/dadi"
+expect "$(dadi users)" "via-socket	password set"
+expect "$(dadi devices add tablet)" "BUNDLE-tablet"
+sed -i.bak "s#$sock#$work/run/absent.sock#" "$work/dadi"
+if dadi users 2>"$work/err"; then fail "the port answered an admin call"; fi
+expect "$(cat "$work/err")" "(HTTP 403); run dadi as an admin"
 echo "dadi cli ok"

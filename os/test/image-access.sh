@@ -50,9 +50,10 @@ rm -rf /var/home/box /var/home/ankur /var/home/dadi
 [ -f /var/home/dadi/.bashrc ] || fail "dadi's home is not seeded"
 [ ! -e /var/home/box ] || fail "ensure-home made /var/home/box"
 [ "$(stat -c '%U %G %a' /var/home/ankur)" = 'root dadi 2750' ] || fail "before the owner exists the home is not root:dadi 2750"
-for folder in Inbox School Projects Documents Photos Videos Inbox/Downloads .trash; do
+for folder in Inbox School Projects Documents Photos Videos .trash; do
   [ -d "/var/home/ankur/$folder" ] || fail "the owner's home lacks $folder"
 done
+[ "$(stat -c '%U' /var/home/dadi/.bashrc)" = dadi ] || fail "dadi's seeded files are not dadi's"
 [ "$(readlink /run/dadi-share.conf)" = /etc/samba/dadi-share-home.conf ] || fail "the owner's home does not get the home share"
 
 useradd --create-home --groups wheel --shell /bin/bash ankur 2>/dev/null
@@ -82,4 +83,13 @@ runuser -u ankur -- sh -c 'umask 022; echo x > /var/home/ankur/.probe-rc' || fai
 runuser -u ankur -- sh -c 'umask 022; echo mine > /var/home/ankur/.trash/trashed.md'
 ! runuser -u dadi -- sh -c 'mv /var/home/ankur/.trash/trashed.md /var/home/ankur/.trash/other.md' 2>/dev/null || fail "dadi renamed what the owner trashed"
 runuser -u dadi -- sh -c 'touch /var/home/ankur/.trash/by-dadi.md' || fail "dadi cannot trash into .trash"
+# Root never acts through a link dadi can place: not inside the six folders (Nas makes Inbox/Downloads as dadi), nor
+# when seeding dadi's home.
+runuser -u dadi -- sh -c 'mkdir /var/home/ankur/Inbox/Downloads' || fail "dadi cannot make Inbox/Downloads"
+[ "$(stat -c '%G %a' /var/home/ankur/Inbox/Downloads)" = 'ankur 2775' ] || fail "Inbox/Downloads made by dadi is not ankur 2775"
+mkdir -m 0755 /run/ensure-home-probe
+runuser -u dadi -- sh -c 'rmdir /var/home/ankur/Inbox/Downloads && ln -s /run/ensure-home-probe /var/home/ankur/Inbox/Downloads && rm /var/home/dadi/.bashrc && ln -s /run/ensure-home-probe/rc /var/home/dadi/.bashrc'
+/usr/libexec/dadi/ensure-home.sh >/dev/null 2>&1
+[ "$(stat -c '%U %G %a' /run/ensure-home-probe)" = 'root root 755' ] || fail "ensure-home changed a folder through dadi's link"
+[ ! -e /run/ensure-home-probe/rc ] || fail "ensure-home wrote through dadi's link as root"
 echo "image-access: ok"

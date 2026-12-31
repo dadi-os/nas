@@ -60,9 +60,14 @@ https://chaavi.dadi {
 	}
 }
 
+# Nas takes a request as one of the owner's devices only on this socket, which root alone can open,
+# and only when the peer address stated here is a mesh address that is not the box's own. header_up
+# replaces whatever X-Dadi-Peer the client sent. Nas's loopback port is for callers on the box.
 http://nas.dadi {
 	import mesh_only
-	reverse_proxy 127.0.0.1:8092
+	reverse_proxy unix//run/dadi/nas/edge.sock {
+		header_up X-Dadi-Peer {remote_host}
+	}
 }
 
 import /var/lib/dadi/caddy/headscale.caddy

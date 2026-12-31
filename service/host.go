@@ -254,6 +254,23 @@ func (h *hostRuntime) asAccount(a account, fn func() error) error {
 	return fnErr
 }
 
+// runAs makes cmd start as a on the appliance, with a's ids and groups and nothing else of a
+// login, and leaves it the process user's elsewhere. A child started inside asAccount is not a's
+// without it: exec gives a process the filesystem identity of its effective user, which is Nas's.
+func (h *hostRuntime) runAs(cmd *exec.Cmd, a account) {
+	if !h.switchUser {
+		return
+	}
+	groups := make([]uint32, len(a.groups))
+	for i, g := range a.groups {
+		groups[i] = uint32(g)
+	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.Credential = &syscall.Credential{Uid: uint32(a.uid), Gid: uint32(a.gid), Groups: groups}
+}
+
 // defaultCwd is used when terminal / glob / grep omit cwd (the owner's home).
 func (h *hostRuntime) defaultCwd() string {
 	return h.ownerHome

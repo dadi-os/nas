@@ -74,6 +74,19 @@ jobs:
           bash os/test/dadi-os-ssh.sh
           bash -n os/test/mesh-smoke.sh
 
+      - name: Only the owner's devices reach Nas as the owner
+        run: |
+          set -euo pipefail
+          # Caddy relays to the socket root alone can open and states its peer; nothing ships that sends a
+          # device to the loopback port, where every caller is the box.
+          grep -q '^	reverse_proxy unix//run/dadi/nas/edge.sock {$' os/etc/dadi/Caddyfile
+          grep -q '^		header_up X-Dadi-Peer {remote_host}$' os/etc/dadi/Caddyfile
+          ! grep -q '8092' os/etc/dadi/Caddyfile
+          grep -q -- '--unix-socket /run/dadi/nas/admin.sock' os/usr/libexec/dadi/publish-headscale.sh
+          # The health check that rolls a bad image back, against the real gate and listeners.
+          (cd service && go test -count=1 -run 'TestOSHealthCheckProvesTheCallerGate' -v . | tee /tmp/nas-check.log)
+          grep -q '^--- PASS: TestOSHealthCheckProvesTheCallerGate' /tmp/nas-check.log
+
       - name: Core services sit in the protected slice
         run: |
           set -euo pipefail
