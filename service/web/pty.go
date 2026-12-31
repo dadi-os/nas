@@ -245,9 +245,18 @@ func (m *Manager) pumpPTY(sh *shellState, hub *ptyHub) {
 		}
 		sh.mu.Unlock()
 	}
-	notice, _ := json.Marshal(ptyNotice{Type: "closed", Reason: "terminal_ended"})
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
+	endViewersLocked(hub)
+	if sh.ptys[hub.tab] == hub {
+		delete(sh.ptys, hub.tab)
+	}
+	slog.Info("terminal stream ended", "code", LogPtyEnded, "tab", hub.tab)
+}
+
+// endViewersLocked tells every viewer of hub that its terminal ended and lets them go.
+func endViewersLocked(hub *ptyHub) {
+	notice, _ := json.Marshal(ptyNotice{Type: "closed", Reason: "terminal_ended"})
 	for v := range hub.viewers {
 		select {
 		case v.frames <- ptyFrame{text: true, data: notice}:
@@ -256,10 +265,18 @@ func (m *Manager) pumpPTY(sh *shellState, hub *ptyHub) {
 		delete(hub.viewers, v)
 		close(v.frames)
 	}
-	if sh.ptys[hub.tab] == hub {
-		delete(sh.ptys, hub.tab)
+}
+
+// closePTY ends the terminal stream of tab for its viewers, who are told the terminal ended, and
+// closes its connection; a tab nobody watches has none. It is for a tab that stops being a terminal:
+// the stream of one that is deleted ends with its session.
+func (m *Manager) closePTY(sh *shellState, tab string) {
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if hub := sh.ptys[tab]; hub != nil {
+		endViewersLocked(hub)
+		m.dropHubLocked(sh, hub)
 	}
-	slog.Info("terminal stream ended", "code", LogPtyEnded, "tab", hub.tab)
 }
 
 // PTYSize parses the cols and rows query values of a stream request.

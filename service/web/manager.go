@@ -899,18 +899,48 @@ func (m *Manager) removeTab(ctx context.Context, id, ws string) error {
 func (m *Manager) discardPage(ctx context.Context, id string) {
 	if lt, h := m.liveOf(id); lt != nil {
 		m.unregister(lt, errStreamClosed)
-		if h != nil {
-			cctx, cancel := context.WithTimeout(ctx, forcedCloseMax)
-			err := h.CloseTarget(cctx, lt.target)
-			cancel()
-			if err != nil {
-				slog.Warn("forced close failed, restarting the profile", "code", LogProfileRestarted, "workspace", lt.workspace, "tab", id, "err", err)
-				m.abandonWorkspace(lt.workspace, TabFrozen, "")
-			}
-		}
+		m.closePage(ctx, lt, h)
 	}
 	m.dropPrompts(id, "")
 	m.snaps.remove(id)
+}
+
+// closePage closes the page of lt, a live tab already unregistered, by force. A page that does not
+// close is hung: its workspace's other live tabs are frozen and its Chromium restarted.
+func (m *Manager) closePage(ctx context.Context, lt *liveTab, h *Hub) {
+	if h == nil {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, forcedCloseMax)
+	err := h.CloseTarget(cctx, lt.target)
+	cancel()
+	if err != nil {
+		slog.Warn("forced close failed, restarting the profile", "code", LogProfileRestarted, "workspace", lt.workspace, "tab", lt.id, "err", err)
+		m.abandonWorkspace(lt.workspace, TabFrozen, "")
+	}
+}
+
+// setAside stops what lt's page reports from reaching its tab, without closing the page or its
+// stream: takeBack undoes it, unregister and closePage finish it.
+func (m *Manager) setAside(lt *liveTab) {
+	m.mu.Lock()
+	delete(m.live, lt.id)
+	delete(m.target, targetKey(lt.workspace, lt.target))
+	m.mu.Unlock()
+}
+
+// takeBack registers a live tab that was set aside and brings its record up to what the page is
+// now; a page that closed meanwhile takes its tab with it, as it does at any other time.
+func (m *Manager) takeBack(lt *liveTab, h *Hub) {
+	m.register(lt)
+	if h == nil {
+		return
+	}
+	if s, ok := h.State(lt.target); ok {
+		m.setState(lt.id, m.stateUpdate(lt, s))
+		return
+	}
+	m.targetClosed(h, lt.target)
 }
 
 // PatchTab pins, reorders or moves a tab; a moved tab's page in the old workspace is closed.

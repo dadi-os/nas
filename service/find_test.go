@@ -371,6 +371,11 @@ func TestFindRoute(t *testing.T) {
 	if _, resp := find(`{"query":"resume"}`); !resp.Indexing {
 		t.Error("an index that was never built must say so")
 	}
+	files.index.walkRead.Store(2)
+	files.index.walkFound.Store(5)
+	if _, resp := find(`{"query":"resume"}`); resp.IndexingRead != 2 || resp.IndexingFound != 5 {
+		t.Errorf("while the home is first read the answer says how far: read %d of %d", resp.IndexingRead, resp.IndexingFound)
+	}
 	stop := make(chan struct{})
 	defer close(stop)
 	files.index.start(nil, stop)
@@ -379,6 +384,13 @@ func TestFindRoute(t *testing.T) {
 		files.index.mu.Lock()
 		built = files.index.built
 		files.index.mu.Unlock()
+	}
+	// The first walk ends having read every folder it found, the home, Documents and Resume among them.
+	if read, found := files.index.walkRead.Load(), files.index.walkFound.Load(); read < 3 || found != read {
+		t.Errorf("the first walk read %d folders of %d found, want all of at least 3", read, found)
+	}
+	if _, resp := find(`{"query":"resume"}`); resp.IndexingRead != 0 || resp.IndexingFound != 0 {
+		t.Errorf("a built index sends no counts: %d of %d", resp.IndexingRead, resp.IndexingFound)
 	}
 
 	for _, query := range []string{"resume", "/resume", "~/resume", home + "/Documents/Resume"} {

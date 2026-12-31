@@ -50,6 +50,10 @@ type Terminals interface {
 	Dir(dir string) (string, error)
 	// Cwd is the directory session id's shell is in now.
 	Cwd(id string) (string, error)
+	// Idle reports whether ending session id would end nothing but its shells: no pane has a
+	// foreground, background or stopped job and no exec runs in it. A session that is not there is
+	// ErrTerminalGone.
+	Idle(id string) (bool, error)
 	// Helper returns the state of the helper task whose shell is session id; ok is false when
 	// no task works in it. A reconcile leaves such a session alone.
 	Helper(id string) (state HelperState, ok bool)
@@ -190,10 +194,17 @@ func (m *Manager) createTerminal(workspace string, req TabCreate, createdBy stri
 	return tab, true, nil
 }
 
-// Become turns a new tab into what req says (Store.Become). A tab that is of the asked kind already is
-// returned as it is, so a repeat whose first answer was lost is harmless. A terminal's session is
-// started first and ended again when the tab cannot take it. A page on the box is opened after; when
-// it does not open, the tab stays, frozen on its address.
+// Become turns one of the user's new, web, file or terminal tabs into what req says, in place
+// (Store.Become). A tab that is of the asked kind already is returned as it is, so a repeat whose
+// first answer was lost is harmless; an agent's tab is workspace_system_owned. A terminal that is not
+// Terminals.Idle, read from the box now, is terminal_busy unless req.EndRunning, as is one that is not
+// yet known to be gone but cannot be found.
+//
+// The new content is made before the old goes: a terminal's session is started first and ended again
+// when the tab cannot take it, the tab is rewritten in one commit, and only then is what it showed
+// ended, as closing the tab would end it: a terminal's session with its viewers' connections, or a
+// page on the box. A refusal or failure before the commit leaves the tab and what it shows as they
+// were. A page on the box is opened last; when it does not open, the tab stays, frozen on its address.
 func (m *Manager) Become(ctx context.Context, id string, req TabBecome) (Tab, error) {
 	l := m.tabLock(id)
 	l.Lock()
@@ -202,37 +213,102 @@ func (m *Manager) Become(ctx context.Context, id string, req TabBecome) (Tab, er
 	if err != nil {
 		return Tab{}, err
 	}
+	old := d.Tab
+	if err := m.store.userTab(id, nil); err != nil {
+		return Tab{}, err
+	}
 	switch {
-	case d.Kind == KindNew:
-	case d.Kind == req.Kind:
-		return d.Tab, nil
-	default:
-		return Tab{}, notNew(d.Tab)
+	case isAgentTab(old):
+		return Tab{}, systemOwned("tab " + id)
+	case old.Kind == KindNew:
+	case old.Kind == req.Kind:
+		return old, nil
+	case old.Kind != KindWeb && old.Kind != KindFile && old.Kind != KindTerminal:
+		return Tab{}, notNew(old)
 	}
-	if req.Kind != KindTerminal {
-		tab, err := m.store.Become(id, req, "")
-		if err != nil || !isWebTab(tab) || tab.Where == WhereLocal {
-			return tab, err
+	var sh *shellState
+	if old.Kind == KindTerminal || req.Kind == KindTerminal {
+		if sh, err = m.shellOf(); err != nil {
+			return Tab{}, err
 		}
-		return m.wake(ctx, id)
 	}
-	sh, err := m.shellOf()
-	if err != nil {
+	session := ""
+	if req.Kind == KindTerminal {
+		cwd, err := terminalCwd(req.Cwd)
+		if err != nil {
+			return Tab{}, err
+		}
+		if session, req.Cwd, err = sh.terminals.Create(cwd, id); err != nil {
+			return Tab{}, err
+		}
+	} else if _, err := becomeContent(req, ""); err != nil {
 		return Tab{}, err
 	}
-	cwd, err := terminalCwd(req.Cwd)
+	tab, err := m.replaceContent(sh, old, req, session)
 	if err != nil {
+		if session != "" {
+			m.killTerminal(sh, session)
+		}
 		return Tab{}, err
 	}
-	session, _, err := sh.terminals.Create(cwd, id)
-	if err != nil {
-		return Tab{}, err
+	if tab.Kind == old.Kind {
+		return tab, nil
 	}
-	tab, err := m.store.Become(id, req, session)
-	if err != nil {
-		m.killTerminal(sh, session)
+	if old.Kind == KindTerminal {
+		m.closePTY(sh, id)
+		if err := m.closeShellTab(old); err != nil {
+			slog.Error("end the terminal of a tab that became another kind failed", "code", LogTerminalKillFailed, "tab", id, "terminal", old.TerminalID, "err", err)
+		}
 	}
-	return tab, err
+	if !isWebTab(tab) || tab.Where == WhereLocal {
+		return tab, nil
+	}
+	return m.wake(ctx, id)
+}
+
+// replaceContent is the commit of Become and the end of a page on the box that old showed. A
+// terminal that is not idle is refused first unless req.EndRunning, and no reconcile runs
+// across the commit, so none writes a terminal's state to the tab it has become. The page of a live
+// web tab is set aside before the commit, so nothing its browser reports reaches the tab meanwhile:
+// it is closed once the tab is rewritten and taken back when it is not.
+func (m *Manager) replaceContent(sh *shellState, old Tab, req TabBecome, session string) (Tab, error) {
+	if old.Kind == KindTerminal {
+		sh.reconciling.Lock()
+		defer sh.reconciling.Unlock()
+		if !req.EndRunning && old.State != TabGone {
+			idle, err := sh.terminals.Idle(old.TerminalID)
+			if errors.Is(err, ErrTerminalGone) {
+				return Tab{}, Error{409, CodeTerminalBusy, "terminal " + old.TerminalID + " could not be read, so it may be running a command; end_running ends it with the shell"}
+			}
+			if err != nil {
+				return Tab{}, internal("read terminal %s: %v", old.TerminalID, err)
+			}
+			if !idle {
+				return Tab{}, Error{409, CodeTerminalBusy, "terminal " + old.TerminalID + " is running a command or job; end_running ends it with the shell"}
+			}
+		}
+	}
+	lt, h := m.liveOf(old.ID)
+	if lt != nil {
+		m.setAside(lt)
+	}
+	tab, err := m.store.Become(old.ID, req, session)
+	if err != nil || tab.Kind == old.Kind {
+		if lt != nil {
+			m.takeBack(lt, h)
+		}
+		return tab, err
+	}
+	if isWebTab(old) && old.Where != WhereLocal {
+		if lt != nil {
+			m.unregister(lt, errStreamClosed)
+			m.closePage(context.Background(), lt, h)
+		}
+		m.dropPrompts(old.ID, ClosedByPage)
+		m.snaps.remove(old.ID)
+		m.stopIfIdle(old.WorkspaceID)
+	}
+	return tab, nil
 }
 
 // OpenAgentTerminal records tab id, a terminal tab in agent's workspace (made the first time), for
@@ -494,8 +570,12 @@ func (m *Manager) changeDir(d Tab, req TabPatch) (TabPatched, error) {
 
 // MarkOpened records that a client opened a tab. Opening a terminal tab whose shell is gone (its tmux session ended outside Nas, such as a reboot) starts
 // a fresh one, in pinned_cwd when the tab is pinned, else in the last directory the tab showed (the
-// box home after a restart), and the new terminal_id is a structural change.
+// box home after a restart), and the new terminal_id is a structural change. It holds the tab's lock,
+// so a shell is never started for a tab that is becoming another kind.
 func (m *Manager) MarkOpened(id string) (Tab, error) {
+	l := m.tabLock(id)
+	l.Lock()
+	defer l.Unlock()
 	d, err := m.store.Tab(id)
 	if err != nil {
 		return Tab{}, err

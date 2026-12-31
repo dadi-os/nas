@@ -519,6 +519,11 @@ type findResponse struct {
 	Next int `json:"next,omitempty"`
 	// Indexing is true until the home has been read once: a path that is missing may still come.
 	Indexing bool `json:"indexing"`
+	// IndexingRead and IndexingFound are sent while Indexing: how many folders that first read
+	// has read, of how many it has found so far. More are found as it reads, so the share can
+	// fall back before it reaches the whole.
+	IndexingRead  int64 `json:"indexing_read,omitempty"`
+	IndexingFound int64 `json:"indexing_found,omitempty"`
 }
 
 // handleFind is POST /fs/find: the files and folders under cwd (the owner's home when omitted) whose
@@ -581,6 +586,9 @@ func (f *fsHost) handleFind(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := findResponse{Entries: make([]globEntry, 0, len(hits)), Indexing: !built}
+	if !built {
+		resp.IndexingRead, resp.IndexingFound = f.index.walkRead.Load(), f.index.walkFound.Load()
+	}
 	for _, hit := range hits {
 		path := filepath.Join(home, hit.entry.path())
 		if _, err := os.Lstat(path); err == nil {

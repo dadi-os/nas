@@ -277,3 +277,89 @@ func TestChangeDirTypesOnlyCdIntoAnIdlePrompt(t *testing.T) {
 	}
 	unran("a refused name")
 }
+
+func TestAShellWithABackgroundOrStoppedJobOrABusySplitIsNotIdle(t *testing.T) {
+	th, _ := testTerminalEnv(t)
+	runner, err := helpers.NewRunner(t.TempDir(), "http://unused", helpers.Workspace{Cache: t.TempDir(), AsDadi: func(fn func() error) error { return fn() }}, nil, func(helpers.Report) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := shellTerminals{user: newUserTerminalHost(th.host, time.Second), helpers: th, runner: runner}
+	eventually := func(what string, ok func() (bool, error)) {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			done, err := ok()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if done {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out: %s", what)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	session := func() string {
+		t.Helper()
+		id, _, err := st.Create("", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Kill(id) })
+		eventually("a fresh shell is idle", func() (bool, error) { return st.Idle(id) })
+		return id
+	}
+	send := func(target string, keys ...string) {
+		t.Helper()
+		if err := st.user.tmuxCmd(append([]string{"send-keys", "-t", target}, keys...)...).Run(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	busy := func(id string) bool {
+		t.Helper()
+		list, err := st.List()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return list[id].Busy
+	}
+	notIdle := func(id string) func() (bool, error) {
+		return func() (bool, error) {
+			idle, err := st.Idle(id)
+			return !idle, err
+		}
+	}
+
+	background := session()
+	send(background, "sleep 60 &", "Enter")
+	eventually("a background job", notIdle(background))
+	eventually("the shell is back at its prompt", func() (bool, error) { return !busy(background), nil })
+
+	stopped := session()
+	send(stopped, "sleep 60", "Enter")
+	eventually("the job runs", func() (bool, error) { return busy(stopped), nil })
+	send(stopped, "C-z")
+	eventually("the job is stopped", func() (bool, error) { return !busy(stopped), nil })
+	if idle, err := st.Idle(stopped); err != nil || idle {
+		t.Fatalf("a stopped job: idle %v, %v", idle, err)
+	}
+
+	split := session()
+	first, err := st.user.tmuxOutput("display-message", "-p", "-t", split, "#{pane_id}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.user.tmuxCmd("split-window", "-t", split).Run(); err != nil {
+		t.Fatal(err)
+	}
+	send(strings.TrimSpace(first), "sleep 60", "Enter")
+	eventually("a job in the first of two panes", notIdle(split))
+	eventually("the session is busy for its first pane", func() (bool, error) { return busy(split), nil })
+
+	if _, err := st.Idle("u99"); !errors.Is(err, web.ErrTerminalGone) {
+		t.Fatalf("a session that is not there: %v", err)
+	}
+}

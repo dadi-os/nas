@@ -59,7 +59,8 @@ func (s shellTerminals) Helper(id string) (web.HelperState, bool) {
 	return state, ok
 }
 
-// List reads every session's foreground command and directory, one tmux call per server.
+// List reads every session's foreground command and directory, one tmux call per server. A session
+// with several panes is busy when any of them is, and carries that pane's command and directory.
 func (s shellTerminals) List() (map[string]web.TerminalState, error) {
 	sessions := map[string]web.TerminalState{}
 	for _, t := range []*terminalHost{s.user, s.helpers} {
@@ -97,11 +98,55 @@ func (s shellTerminals) List() (map[string]web.TerminalState, error) {
 			if _, execBusy := t.busy[f[0]]; execBusy {
 				state.Busy = true
 			}
+			if sessions[f[0]].Busy && !state.Busy {
+				continue
+			}
 			sessions[f[0]] = state
 		}
 		t.mu.Unlock()
 	}
 	return sessions, nil
+}
+
+// Idle looks at every process on each of session id's pane ttys, the set a kill ends, so a
+// background or stopped job counts though List does not call the session busy for it.
+func (s shellTerminals) Idle(id string) (bool, error) {
+	t := s.server(id)
+	out, err := t.tmuxCmd("list-panes", "-a", "-F", "#{session_name}\t#{pane_pid}\t#{pane_tty}").CombinedOutput()
+	if err != nil {
+		if isTmuxIdleError(err, out) {
+			return false, web.ErrTerminalGone
+		}
+		return false, fmt.Errorf("tmux list-panes: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	t.mu.Lock()
+	_, running := t.busy[id]
+	t.mu.Unlock()
+	found := false
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Split(line, "\t")
+		if len(f) != 3 || f[0] != id {
+			continue
+		}
+		found = true
+		shell, err := strconv.Atoi(f[1])
+		if err != nil {
+			return false, fmt.Errorf("tmux list-panes: pane pid %q: %w", f[1], err)
+		}
+		procs, err := listProcesses(strings.TrimPrefix(f[2], "/dev/"))
+		if err != nil {
+			return false, err
+		}
+		for _, p := range procs {
+			if p.pid != shell {
+				return false, nil
+			}
+		}
+	}
+	if !found {
+		return false, web.ErrTerminalGone
+	}
+	return !running, nil
 }
 
 // Dir is dir as terminalHost.create takes a cwd.

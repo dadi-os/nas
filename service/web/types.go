@@ -24,7 +24,8 @@ const (
 // Values of Tab.Kind. A web tab is a page (the browser model, with Where); the other kinds belong
 // to the workspace shell. file is a pointer to a box file and terminal a pointer to a Nas terminal.
 // They are box-owned by construction and never use WhereLocal. new is a tab that shows nothing yet: it
-// is never pinned or in a folder, and becomes one of the other kinds in place (TabBecome).
+// is never pinned or in a folder. A new, web, file or terminal tab becomes another of web, file and
+// terminal in place (TabBecome).
 const (
 	KindNew      = "new"
 	KindWeb      = "web"
@@ -353,8 +354,9 @@ type TabCreate struct {
 	TerminalID string         `json:"terminal_id,omitempty"`
 }
 
-// TabBecome is what a new tab becomes: the kind and what that kind shows. The tab keeps its id and its
-// place.
+// TabBecome is the body of POST /web/tabs/{id}/become: the kind one of the user's new, web, file or
+// terminal tabs becomes in place, and what that kind shows. The tab keeps its id, workspace, folder,
+// position, pin and age; what it showed before is ended once the new content exists.
 type TabBecome struct {
 	Kind string `json:"kind"`
 	// URL, Where and Title belong to a web tab, Path to a file tab, and Cwd to a terminal tab, all as in
@@ -364,6 +366,9 @@ type TabBecome struct {
 	Title string `json:"title,omitempty"`
 	Path  string `json:"path,omitempty"`
 	Cwd   string `json:"cwd,omitempty"`
+	// EndRunning lets a terminal tab whose shell is running a command become something else, which
+	// ends the command with the shell. Without it such a tab answers 409 terminal_busy and stays.
+	EndRunning bool `json:"end_running,omitempty"`
 }
 
 // FolderCreate is the body of POST /web/workspaces/{id}/folders. ID is an id the caller made ("f-"

@@ -79,21 +79,29 @@ type fakeTerminals struct {
 	histories []string
 	forgotten []string
 	helpers   map[string]string
-	conns     map[string]*fakeConn
-	attaches  int
+	// jobs marks sessions that are not idle though List does not call them busy.
+	jobs     map[string]bool
+	conns    map[string]*fakeConn
+	attaches int
 	// lists counts List calls; stuck keeps a shell where it is when ChangeDir sends it elsewhere.
 	lists int
 	stuck bool
 	// refuse is what ChangeDir answers an idle shell with, nil to send it.
 	refuse error
+	// hook, when set, is called before a session is created ("create", the tab) or killed ("kill",
+	// the session).
+	hook func(op, id string)
 }
 
 func newFakeTerminals(home string) *fakeTerminals {
-	return &fakeTerminals{home: home, sessions: map[string]TerminalState{}, helpers: map[string]string{}, conns: map[string]*fakeConn{}}
+	return &fakeTerminals{home: home, sessions: map[string]TerminalState{}, helpers: map[string]string{}, jobs: map[string]bool{}, conns: map[string]*fakeConn{}}
 }
 
 func (f *fakeTerminals) Home() string { return f.home }
 func (f *fakeTerminals) Create(cwd, history string) (string, string, error) {
+	if f.hook != nil {
+		f.hook("create", history)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.histories = append(f.histories, history)
@@ -111,6 +119,9 @@ func (f *fakeTerminals) Create(cwd, history string) (string, string, error) {
 	return id, dir, nil
 }
 func (f *fakeTerminals) Kill(id string) error {
+	if f.hook != nil {
+		f.hook("kill", id)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.killed = append(f.killed, id)
@@ -135,6 +146,15 @@ func (f *fakeTerminals) List() (map[string]TerminalState, error) {
 		out[k] = v
 	}
 	return out, nil
+}
+func (f *fakeTerminals) Idle(id string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.sessions[id]
+	if !ok {
+		return false, ErrTerminalGone
+	}
+	return !s.Busy && !f.jobs[id], nil
 }
 func (f *fakeTerminals) ChangeDir(id, dir string) error {
 	f.mu.Lock()

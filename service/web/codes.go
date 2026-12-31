@@ -36,9 +36,11 @@ const (
 	// CodeTabNotWeb is 409: the route needs a web tab (page, stream, input, navigate, snapshot,
 	// freeze, wake, prompts, rtc) and the tab is another kind.
 	CodeTabNotWeb = "tab_not_web"
-	// CodeTabNotNew is 409: the tab was asked to become something and already is something else.
+	// CodeTabNotNew is 409: the tab was asked to become something and is of a kind that cannot.
 	CodeTabNotNew = "tab_not_new"
-	// CodeTerminalBusy is 409: the shell is running a command, so nothing was typed into it.
+	// CodeTerminalBusy is 409: the shell is running a command, so nothing was typed into it, or the
+	// tab was not made something else without end_running because its shell has a command or job, or
+	// could not be read.
 	CodeTerminalBusy = "terminal_busy"
 	// CodeFolderIDConflict is 409: a folder id the caller made is already the id of a folder in another workspace.
 	CodeFolderIDConflict = "folder_id_conflict"

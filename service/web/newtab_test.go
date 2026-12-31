@@ -79,7 +79,7 @@ func TestANewTabRefusesWhatItCannotBe(t *testing.T) {
 		t.Errorf("a refusal changed the tab: %+v", d.Tab)
 	}
 	s.expectError("POST", "/web/tabs/"+tab.ID+"/navigate", `{"action":"reload"}`, 409, CodeTabNotWeb)
-	s.expectError("POST", "/web/tabs/"+file.ID+"/become", `{"kind":"terminal"}`, 409, CodeTabNotNew)
+	s.expectError("POST", "/web/tabs/"+file.ID+"/become", `{"kind":"new"}`, 400, CodeInvalidRequest)
 	s.expectError("POST", "/web/tabs/t-99999999/become", `{"kind":"terminal"}`, 404, CodeNotFound)
 	if old := s.h.store.Tree().Schema3(); len(old.Tabs) != 0 {
 		t.Errorf("schema 3 shows %+v", old.Tabs)

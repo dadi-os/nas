@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -94,6 +95,11 @@ type findIndex struct {
 	// built is set once the first walk is complete, unwatched once a folder could not be watched.
 	built     bool
 	unwatched bool
+	// walkRead and walkFound count the first walk while it runs: the folders it has read, and
+	// those it has found so far, read or still to read. walkFound grows as folders are read, so
+	// one over the other is how far the walk is through what it knows of, not a promise of how
+	// much is left.
+	walkRead, walkFound atomic.Int64
 	// flat is the index laid out for searching, nil after a change.
 	flat *findFlat
 	// size is how much room the last layout took, for the next.
@@ -255,7 +261,12 @@ func (ix *findIndex) walk(node *findNode, path string) (folders, listed int) {
 				queue = append(queue, step{child, filepath.Join(path, child.name)})
 			}
 		}
+		first := !ix.built
 		ix.mu.Unlock()
+		if first {
+			ix.walkRead.Store(int64(folders))
+			ix.walkFound.Store(int64(folders + len(queue) - 1))
+		}
 	}
 	return folders, listed
 }

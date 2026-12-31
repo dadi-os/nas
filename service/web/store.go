@@ -1183,17 +1183,27 @@ func notNew(d Tab) error {
 	return Error{409, CodeTabNotNew, "tab " + d.ID + " is a " + d.Kind + " tab already"}
 }
 
-// Become makes a new tab show what req says, in place: its id, position and age stay. Any other
-// tab is tab_not_new. terminal is the session a terminal tab shows.
-func (s *Store) Become(id string, req TabBecome, terminal string) (Tab, error) {
-	create := TabCreate{Kind: req.Kind, URL: req.URL, Where: req.Where, Title: req.Title, Path: req.Path, Cwd: req.Cwd, TerminalID: terminal}
+// becomeContent is what req makes a tab show, checked as a create of the same thing is. terminal is
+// the session a terminal tab shows.
+func becomeContent(req TabBecome, terminal string) (tabContent, error) {
 	if req.Kind != KindWeb && req.Kind != KindFile && req.Kind != KindTerminal {
-		return Tab{}, invalid("kind must be web, file or terminal")
+		return tabContent{}, invalid("kind must be web, file or terminal")
 	}
 	if req.Cwd != "" && req.Kind != KindTerminal {
-		return Tab{}, invalid("cwd is for a terminal tab")
+		return tabContent{}, invalid("cwd is for a terminal tab")
 	}
-	content, err := cleanContent(create)
+	return cleanContent(TabCreate{Kind: req.Kind, URL: req.URL, Where: req.Where, Title: req.Title, Path: req.Path, Cwd: req.Cwd, TerminalID: terminal})
+}
+
+// Become makes one of the user's new, web, file or terminal tabs show what req says, in place and in
+// one commit. Its id, workspace, folder, position, pin, maker and age stay; everything its old kind
+// held is cleared, so it is the tab a create of req in that place would have made, and a pinned
+// tab's home is the new content (req.Cwd for a terminal). A tab already of the asked kind is
+// returned as it is, an agent's tab is workspace_system_owned and a tab of any other kind
+// tab_not_new. terminal is the session a terminal tab shows. Ending what the tab showed before is
+// the caller's.
+func (s *Store) Become(id string, req TabBecome, terminal string) (Tab, error) {
+	content, err := becomeContent(req, terminal)
 	if err != nil {
 		return Tab{}, err
 	}
@@ -1201,18 +1211,34 @@ func (s *Store) Become(id string, req TabBecome, terminal string) (Tab, error) {
 	defer s.mu.Unlock()
 	err = s.commit(func(t *Tree) error {
 		tab := t.tab(id)
-		switch {
-		case tab == nil:
+		if tab == nil {
 			return missing("tab", id)
-		case tab.Kind != KindNew:
+		}
+		w := t.workspace(tab.WorkspaceID)
+		switch {
+		case w.Owner != nil || isAgentTab(*tab):
+			return systemOwned("tab " + id)
+		case tab.Kind == KindNew:
+		case tab.Kind == req.Kind:
+			return errNoChange
+		case tab.Kind != KindWeb && tab.Kind != KindFile && tab.Kind != KindTerminal:
 			return notNew(*tab)
 		}
 		now := s.now().UTC()
-		tab.Kind, tab.URL, tab.LastUsedAt, tab.LastOpenedAt = KindWeb, req.URL, now, nil
-		return content.fill(tab, t.workspace(tab.WorkspaceID), now)
+		next := Tab{ID: tab.ID, WorkspaceID: tab.WorkspaceID, Kind: KindWeb, FolderID: tab.FolderID, Order: tab.Order, Pinned: tab.Pinned,
+			PinnedURL: pinnedURLOf(tab.Pinned, req.URL), Where: WhereBox, State: TabFrozen, URL: req.URL, CreatedBy: tab.CreatedBy,
+			CreatedAt: tab.CreatedAt, LastUsedAt: now}
+		if err := content.fill(&next, w, now); err != nil {
+			return err
+		}
+		*tab = next
+		return nil
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, errNoChange) {
 		return Tab{}, err
+	}
+	if err == nil {
+		s.throttle.forget(id)
 	}
 	return exposeTab(*s.tree.tab(id)), nil
 }
