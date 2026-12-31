@@ -315,7 +315,10 @@ func TestBecomeRefusesAnAgentsTabAndReturnsATabOfTheAskedKindAsItIs(t *testing.T
 			t.Fatalf("%d %s", rec.Code, rec.Body)
 		}
 		rev, sessions := s.h.store.Tree().Rev, len(s.terms.cwds)
-		if got := s.become(made.ID, c.again); !reflect.DeepEqual(got, s.tab(made.ID)) || got.URL != made.URL || got.Path != made.Path || got.TerminalID != made.TerminalID || got.Where != made.Where {
+		// A box page's icon arrives by itself, at any moment between the two reads.
+		got, stored := s.become(made.ID, c.again), s.tab(made.ID)
+		got.FaviconURL, stored.FaviconURL = "", ""
+		if !reflect.DeepEqual(got, stored) || got.URL != made.URL || got.Path != made.Path || got.TerminalID != made.TerminalID || got.Where != made.Where {
 			t.Errorf("%s then %s: %+v", c.create, c.again, got)
 		}
 		if s.h.store.Tree().Rev != rev || len(s.terms.cwds) != sessions || len(s.killed()) != 0 {
@@ -508,5 +511,36 @@ func TestOpeningAGoneShellWhileItsTabBecomesAnotherKindLeavesNoSession(t *testin
 	}
 	if n := s.sessions(); n != 0 {
 		t.Fatalf("%d sessions left with no tab", n)
+	}
+}
+
+func TestWhatAPageReportsAfterItsTabBecameAnotherKindIsDropped(t *testing.T) {
+	s := newShellAPI(t)
+	ws := s.h.workspace(t, "w")
+	tabs := "/web/workspaces/" + ws.ID + "/tabs"
+	for _, kind := range []string{`{"kind":"terminal"}`, `{"kind":"file","path":"/a"}`} {
+		var page Tab
+		if rec := s.call("POST", tabs, `{"url":"https://a.example/box"}`, &page); rec.Code != 201 {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+		s.become(page.ID, kind)
+		want := s.tab(page.ID)
+		// What the page's navigation, icon, crash and close write, arriving after the commit.
+		url, title, icon, reason, version := "https://a.example/late", "Late", "/web/tabs/"+page.ID+"/favicon?v=1", "process_exit", 3
+		s.h.setState(page.ID, TabUpdate{URL: &url, Title: &title, Loading: to(true), CanBack: to(true), CanForward: to(true)})
+		s.h.setState(page.ID, TabUpdate{FaviconURL: &icon})
+		s.h.setState(page.ID, TabUpdate{State: to(TabCrashed), Loading: to(false), CrashReason: &reason, SnapshotVersion: &version})
+		s.h.setState(page.ID, TabUpdate{State: to(TabFrozen), Loading: to(false), SnapshotVersion: &version})
+		if got := s.tab(page.ID); !sameContent(got, want) || got.State != want.State || got.URL != "" || got.Title != want.Title || got.FaviconURL != "" || got.Loading || got.CanBack || got.CrashReason != "" || got.SnapshotVersion != 0 {
+			t.Errorf("%s took a page's report:\n%+v\n%+v", kind, got, want)
+		}
+		before := s.tab(page.ID).LastUsedAt
+		s.h.setState(page.ID, TabUpdate{Activity: true, URL: &url})
+		if got := s.tab(page.ID); got.URL != "" || got.LastUsedAt.Before(before) {
+			t.Errorf("%s: a use with a report wrote %+v", kind, got)
+		}
+	}
+	if err := validateTree(s.h.store.Tree()); err != nil {
+		t.Error(err)
 	}
 }

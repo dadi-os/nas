@@ -1630,6 +1630,34 @@ func (s *Store) UpdateTab(id string, u TabUpdate) error {
 	return nil
 }
 
+// UpdatePage is UpdateTab for what a box page says of itself: its address, title, icon, loading,
+// history and state. A page's reports outlive it (a navigation or a close still in flight when the
+// tab became a file or a terminal), so a tab that is no longer a page takes none of them, only the
+// use of the tab that came with one.
+func (s *Store) UpdatePage(id string, u TabUpdate) error {
+	if u.State != nil {
+		switch *u.State {
+		case TabLive, TabFrozen, TabWaking, TabCrashed:
+		default:
+			return invalid("a page cannot be %q", *u.State)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tab := s.tree.tab(id)
+	if tab == nil {
+		return missing("tab", id)
+	}
+	if !isWebTab(*tab) {
+		if !u.Activity {
+			return nil
+		}
+		u = TabUpdate{Activity: true}
+	}
+	s.applyUpdate(tab, u)
+	return nil
+}
+
 // applyUpdate writes u to tab, publishes tab_state and schedules the file write. The caller holds
 // mu.
 func (s *Store) applyUpdate(tab *Tab, u TabUpdate) {

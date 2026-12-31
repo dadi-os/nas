@@ -253,7 +253,7 @@ func (m *Manager) liveCount(ws string) int {
 }
 
 func (m *Manager) setState(id string, u TabUpdate) {
-	if err := m.store.UpdateTab(id, u); err != nil {
+	if err := m.store.UpdatePage(id, u); err != nil {
 		var e Error
 		if !errors.As(err, &e) || e.Code != CodeNotFound {
 			slog.Error("update web tab failed", "code", CodeInternal, "tab", id, "err", err)
