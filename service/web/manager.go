@@ -1027,8 +1027,12 @@ func (m *Manager) RunSweeper(stop <-chan struct{}, every time.Duration) {
 }
 
 // Freeze snapshots a live tab, closes its page and records it frozen; the workspace's Chromium
-// stops when no live tab is left. A frozen tab is returned as is.
+// stops when no live tab is left. A frozen tab is returned as is. A terminal tab is unloaded
+// instead (unloadTerminal): its shell ends and the tab stays.
 func (m *Manager) Freeze(ctx context.Context, id string) (Tab, error) {
+	if d, err := m.store.Tab(id); err == nil && d.Kind == KindTerminal {
+		return m.unloadTerminal(id)
+	}
 	if err := m.refuseLocal(id); err != nil {
 		return Tab{}, err
 	}

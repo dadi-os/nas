@@ -616,6 +616,54 @@ func (m *Manager) changeDir(d Tab, req TabPatch) (TabPatched, error) {
 	return TabPatched{Tab: cur.Tab}, err
 }
 
+// unloadTerminal ends the shell of terminal tab id with everything running in it and keeps the
+// tab: it becomes gone, at the directory its shell was in, and its command history stays, so
+// opening it again (MarkOpened) starts a shell there with that history. A tab whose shell is
+// already gone is returned as is.
+func (m *Manager) unloadTerminal(id string) (Tab, error) {
+	if err := m.refuseAgentTab(id); err != nil {
+		return Tab{}, err
+	}
+	l := m.tabLock(id)
+	l.Lock()
+	defer l.Unlock()
+	d, err := m.store.Tab(id)
+	if err != nil {
+		return Tab{}, err
+	}
+	if d.Kind != KindTerminal {
+		return Tab{}, notWeb(d.Tab)
+	}
+	if d.State == TabGone {
+		return d.Tab, nil
+	}
+	sh, err := m.shellOf()
+	if err != nil {
+		return Tab{}, err
+	}
+	left := TerminalLive{}
+	if d.Terminal != nil {
+		left.Cwd = d.Terminal.Cwd
+	}
+	if cwd, err := sh.terminals.Cwd(d.TerminalID); err == nil && cwd != "" {
+		left.Cwd = cwd
+	}
+	if err := sh.terminals.Kill(d.TerminalID); err != nil {
+		return Tab{}, internal("kill terminal %s: %v", d.TerminalID, err)
+	}
+	if err := m.store.UpdateTab(id, TabUpdate{State: to(TabGone), Terminal: &left}); err != nil {
+		return Tab{}, err
+	}
+	if d.Driving != nil {
+		if err := m.store.SetDriving(id, nil); err != nil {
+			return Tab{}, err
+		}
+	}
+	slog.Info("terminal tab unloaded", "code", LogTerminalUnloaded, "tab", id, "terminal", d.TerminalID)
+	cur, err := m.store.Tab(id)
+	return cur.Tab, err
+}
+
 // MarkOpened records that a client opened a tab. Opening a terminal tab whose shell is gone (its tmux session ended outside Nas, such as a reboot) starts
 // a fresh one, in pinned_cwd when the tab is pinned, else in the last directory the tab showed (the
 // box home after a restart), and the new terminal_id is a structural change. It holds the tab's lock,

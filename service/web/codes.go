@@ -96,6 +96,7 @@ const (
 	LogSyncOrphaned          = "web_sync_orphaned"
 
 	LogTerminalGone       = "web_terminal_gone"
+	LogTerminalUnloaded   = "web_terminal_unloaded"
 	LogTerminalOrphan     = "web_terminal_orphan"
 	LogTerminalListFailed = "web_terminal_list_failed"
 	LogTerminalKillFailed = "web_terminal_kill_failed"

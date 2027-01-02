@@ -335,6 +335,59 @@ func TestTerminalCwdFromFileURLOrHome(t *testing.T) {
 	}
 }
 
+func TestFreezeUnloadsATerminalTabAndOpeningItStartsAShellWhereItWasWithItsHistory(t *testing.T) {
+	s := newShellAPI(t)
+	ws := s.h.workspace(t, "w")
+	tab := s.createTerminal(ws.ID, `{"kind":"terminal"}`)
+	work := t.TempDir()
+	s.terms.set(tab.TerminalID, TerminalState{Busy: true, Command: "npm run dev", Cwd: work})
+
+	var unloaded Tab
+	if rec := s.call("POST", "/web/tabs/"+tab.ID+"/freeze", "", &unloaded); rec.Code != 200 {
+		t.Fatalf("unload: %d %s", rec.Code, rec.Body)
+	}
+	if unloaded.State != TabGone || unloaded.Terminal == nil || unloaded.Terminal.Alive || unloaded.Terminal.Busy || unloaded.Terminal.Command != "" || unloaded.Terminal.Cwd != work {
+		t.Fatalf("%+v %+v", unloaded, unloaded.Terminal)
+	}
+	if len(s.terms.killed) != 1 || s.terms.killed[0] != tab.TerminalID || len(s.terms.forgotten) != 0 {
+		t.Fatalf("killed %v forgotten %v", s.terms.killed, s.terms.forgotten)
+	}
+	if e, ok := lastState(s, tab.ID); !ok || e.State != TabGone {
+		t.Fatalf("no gone event: %+v", e)
+	}
+	// Again changes nothing, and a reconcile leaves it unloaded where it was.
+	if rec := s.call("POST", "/web/tabs/"+tab.ID+"/freeze", "", &unloaded); rec.Code != 200 || len(s.terms.killed) != 1 {
+		t.Fatalf("again: %d killed %v", rec.Code, s.terms.killed)
+	}
+	s.h.ReconcileShell()
+	if got := s.tab(tab.ID); got.State != TabGone || got.Terminal == nil || got.Terminal.Cwd != work {
+		t.Fatalf("after reconcile: %+v %+v", got, got.Terminal)
+	}
+
+	var opened Tab
+	if rec := s.call("POST", "/web/tabs/"+tab.ID+"/opened", "", &opened); rec.Code != 200 {
+		t.Fatalf("open: %d %s", rec.Code, rec.Body)
+	}
+	if got := s.tab(tab.ID); got.State != TabLive || got.TerminalID == tab.TerminalID {
+		t.Fatalf("not started again: %+v", got)
+	}
+	if n := len(s.terms.cwds); s.terms.cwds[n-1] != work || s.terms.histories[n-1] != tab.ID {
+		t.Fatalf("started in %q with history %q", s.terms.cwds[n-1], s.terms.histories[n-1])
+	}
+}
+
+func TestFreezeStillRefusesAFileTabAndAnAgentsTerminal(t *testing.T) {
+	s := newShellAPI(t)
+	ws := s.h.workspace(t, "w")
+	var file Tab
+	if rec := s.call("POST", "/web/workspaces/"+ws.ID+"/tabs", fmt.Sprintf(`{"kind":"file","path":%q}`, s.home), &file); rec.Code != 201 {
+		t.Fatalf("file tab: %d %s", rec.Code, rec.Body)
+	}
+	if rec := s.call("POST", "/web/tabs/"+file.ID+"/freeze", "", nil); rec.Code != 409 || !strings.Contains(rec.Body.String(), CodeTabNotWeb) {
+		t.Fatalf("file tab: %d %s", rec.Code, rec.Body)
+	}
+}
+
 func TestReconcileMarksVanishedTerminalsGoneAndReportsStrangersOnce(t *testing.T) {
 	var logs bytes.Buffer
 	prev := slog.Default()

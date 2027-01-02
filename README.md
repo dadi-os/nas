@@ -278,7 +278,7 @@ Browsing is organised as workspaces, which contain tabs; there are no groups. A 
 | `POST` | `/web/tabs/{id}/become` | `{ kind: web, url, where?, title? }`, `{ kind: file, path }` or `{ kind: terminal, cwd? }`, each with `end_running?`; for a new, web, file or terminal tab of the user's | the tab, now of that kind (as it is when it already was) | `invalid_request`, `not_found`, `workspace_system_owned` (an agent's tab), `terminal_busy` (a terminal running a command, without `end_running`), `web_unavailable`, and as `wake` for a page on the box |
 | `POST` | `/web/tabs/{id}/navigate` | `{ url }` or `{ action: back\|forward\|reload\|stop }` | `204` | `invalid_request`, `not_found`, `frozen`, `tab_not_web` |
 | `POST` | `/web/tabs/{id}/close` | — | `204`, or `202` tab with a `beforeunload` prompt when the page objects | `not_found` |
-| `POST` | `/web/tabs/{id}/freeze` | — | tab (snapshot taken, page closed) | `not_found` |
+| `POST` | `/web/tabs/{id}/freeze` | — | tab (snapshot taken, page closed). A terminal tab is unloaded: its shell ends with everything running in it and the tab stays, `gone`, at the directory it was in with its command history; `POST /web/tabs/{id}/opened` starts a shell there again | `not_found`, `system_owned` (an agent's tab) |
 | `POST` | `/web/tabs/{id}/wake` | — | tab (live) | `not_found`, `busy`, `profile_unavailable` |
 | `GET` | `/web/tabs/{id}/snapshot` | — | `image/jpeg`, `ETag` is `snapshot_version` | `not_found` |
 | `GET` | `/web/tabs/{id}/favicon` | `?v=` the version in the tab's `favicon_url` | the icon (`image/png`, `image/x-icon`, `image/svg+xml` or `image/jpeg`), `ETag`, long-lived `Cache-Control` when `v` is given | `not_found`, `favicon_not_found` |
