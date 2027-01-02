@@ -59,6 +59,7 @@ var wantBoxRoutes = []string{
 // ownerOnly are routes whose reach is the owner's or root's, named so the scan below cannot
 // silently lose them: a terminal of the owner, files as him, accounts, keys, updates, mesh keys.
 var ownerOnly = []string{
+	"POST /code/hover",
 	"GET /web/tabs/{id}/pty",
 	"POST /web/tabs/{id}/input",
 	"POST /web/tabs/{id}/rtc/offer",

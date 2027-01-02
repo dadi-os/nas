@@ -13,6 +13,28 @@ FROM caddy:2.9.1-alpine AS caddy
 FROM grafana/loki:3.4.2 AS loki
 FROM grafana/alloy:v1.7.1 AS alloy
 
+# The language servers behind POST /code/hover (service/code.go), each pinned here and kept under
+# /usr/libexec/dadi/language, off everyone's PATH: TypeScript's native server (also JavaScript), pyright
+# with the Node it runs on, and gopls with the Go toolchain it asks about packages.
+# os/test/language-servers.sh gates every change to any of them.
+FROM node:24.24.0-bookworm-slim AS language-node
+ARG TYPESCRIPT_VERSION=7.1.2
+ARG PYRIGHT_VERSION=1.1.414
+RUN mkdir /build && cd /build \
+  && npm install --no-audit --no-fund --omit=dev --omit=optional --ignore-scripts \
+       "@typescript/typescript-linux-x64@${TYPESCRIPT_VERSION}" "pyright@${PYRIGHT_VERSION}" \
+  && mkdir -p /language/node/bin \
+  && cp /usr/local/bin/node /language/node/bin/node \
+  && cp -r node_modules/@typescript/typescript-linux-x64/lib /language/typescript \
+  && cp -r node_modules/pyright /language/pyright \
+  && rm -rf /language/pyright/node_modules
+
+FROM golang:1.27.5-bookworm AS language-go
+ARG GOPLS_VERSION=v0.25.0
+RUN CGO_ENABLED=0 GOBIN=/language go install "golang.org/x/tools/gopls@${GOPLS_VERSION}" \
+  && cp -r /usr/local/go /language/go \
+  && rm -rf /language/go/test /language/go/api /language/go/doc /language/go/misc
+
 FROM quay.io/fedora/fedora-bootc:44
 
 RUN dnf -y install \
@@ -79,6 +101,8 @@ COPY --from=headscale /ko-app/headscale /usr/bin/headscale
 COPY --from=caddy /usr/bin/caddy /usr/bin/caddy
 COPY --from=loki /usr/bin/loki /usr/bin/loki
 COPY --from=alloy /bin/alloy /usr/bin/alloy
+COPY --from=language-node /language/ /usr/libexec/dadi/language/
+COPY --from=language-go /language/ /usr/libexec/dadi/language/
 
 # video/render/input live in /usr/lib/group (nss-altfiles); shadow-utils only reads /etc/group.
 RUN grep -E '^(video|render|input):' /usr/lib/group >> /etc/group

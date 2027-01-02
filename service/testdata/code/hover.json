@@ -1,0 +1,5 @@
+{
+  "language": "typescript",
+  "contents": "```typescript\nfunction load(name: string): Session[]\n```\nReads the sessions of a schedule file.",
+  "range": { "start": { "line": 8, "character": 10 }, "end": { "line": 8, "character": 14 } }
+}

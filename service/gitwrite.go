@@ -522,6 +522,9 @@ func (g *gitHost) handleSwitch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if g.onSwitch != nil {
+		g.onSwitch(root)
+	}
 	writeJSON(w, http.StatusOK, gitSwitchResponse{Root: root, Branch: local})
 }
 

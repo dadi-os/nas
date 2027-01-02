@@ -40,6 +40,8 @@ type gitHost struct {
 	mu      sync.Mutex
 	repos   map[string]*gitRepo
 	watches *gitWatches
+	// onSwitch, when set, hears the root of a repository whose branch was just switched.
+	onSwitch func(root string)
 }
 
 // gitRepo is the per-root state that lets a burst of status requests share one git run.

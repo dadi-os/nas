@@ -188,7 +188,12 @@ func main() {
 	registerAccessRoutes(mux, state)
 	terminals.register(mux)
 	files.register(mux)
-	newGitHost(files).register(mux)
+	code := newCodeHost(files)
+	code.register(mux)
+	changes.onFS = code.fileChanged
+	git := newGitHost(files)
+	git.onSwitch = code.treeChanged
+	git.register(mux)
 	helperRunner.Register(mux, writeError, writeJSON)
 
 	// On the appliance the owner's devices come in through Caddy on the edge socket and root's

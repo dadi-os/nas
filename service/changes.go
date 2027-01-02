@@ -31,6 +31,8 @@ type changeBus struct {
 	web     map[chan struct{}]struct{}
 	webRev  int64
 	webAt   time.Time
+	// onFS, when set, hears of every changed path as publishFS does (gone when it was removed).
+	onFS func(path string, gone bool)
 }
 
 func newChangeBus() *changeBus {
@@ -74,6 +76,9 @@ func (b *changeBus) publishFS(path string, mtime int64, by string) {
 		return
 	}
 	b.fanout(raw, false, "fs_changed", "path", path)
+	if b.onFS != nil {
+		b.onFS(path, mtime == 0)
+	}
 }
 
 // FSFoldersEvent says the set of folders GET /fs/folders lists went from rev From to Rev of index

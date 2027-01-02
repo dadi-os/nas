@@ -52,6 +52,11 @@ const (
 	// CodeGitUnsupported is a repository or change the sealed runner does not take.
 	CodeGitUnsupported = "git_unsupported"
 
+	// CodeLanguageUnavailable is a language server that did not start or went away.
+	CodeLanguageUnavailable = "language_unavailable"
+	// CodeLanguageTimeout is a language server that did not answer a hover in time.
+	CodeLanguageTimeout = "language_timeout"
+
 	LogGitWatchStarted = "git_watch_started"
 	LogGitWatchStopped = "git_watch_stopped"
 	LogGitWatchPartial = "git_watch_partial"

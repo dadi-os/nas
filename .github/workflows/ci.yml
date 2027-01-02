@@ -73,6 +73,14 @@ jobs:
           bash -n os/usr/bin/dadi-os
           bash os/test/dadi-os-ssh.sh
           bash -n os/test/mesh-smoke.sh
+          bash -n os/test/language-servers.sh
+          python3 -m py_compile os/test/language-hover.py
+          # The image test starts the servers with the sandbox Nas starts them in (service/code.go).
+          for setting in ProtectSystem=strict ProtectHome=read-only PrivateNetwork=yes NoNewPrivileges=yes; do
+            grep -q -- "\"$setting\"" service/code.go
+            grep -q -- "-p $setting" os/test/language-servers.sh
+          done
+          grep -q 'languageDir *= *"/usr/libexec/dadi/language"' service/code.go
 
       - name: Only the owner's devices reach Nas as the owner
         run: |
@@ -230,6 +238,9 @@ jobs:
 
       - name: Access policy in the image (sshd, sudo, Samba, group box, git)
         run: docker run --rm --entrypoint bash -v "$PWD/os/test:/test:ro" "$IMAGE" /test/image-access.sh
+
+      - name: Language servers in the image (pinned versions, a hover each, size and memory)
+        run: docker run --rm --entrypoint bash -v "$PWD/os/test:/test:ro" "$IMAGE" /test/language-servers.sh
 
       - name: Promote to latest
         run: docker buildx imagetools create -t "ghcr.io/${{ github.repository_owner }}/nas:latest" "$IMAGE"
