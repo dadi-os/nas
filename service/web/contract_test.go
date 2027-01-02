@@ -107,6 +107,7 @@ func TestFixturesRoundTrip(t *testing.T) {
 		{"tab_patch_view_state.json", &TabPatch{}},
 		{"tab_patch_pinned_path.json", &TabPatch{}},
 		{"tab_patch_pinned_cwd.json", &TabPatch{}},
+		{"tab_patch_pinned_view.json", &TabPatch{}},
 		{"tab_patch_live.json", &TabPatch{}},
 		{"tab_patch_home.json", &TabPatch{}},
 		{"tab_patch_cwd.json", &TabPatch{}},

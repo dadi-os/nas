@@ -188,6 +188,11 @@ func Open(o Options) (*Store, error) {
 		if tab := &tree.Tabs[i]; tab.Pinned && tab.PinnedURL == "" {
 			tab.PinnedURL = tab.URL
 		}
+		// A file tab pinned before pinned_view existed goes back to its text, as it did; the next
+		// write stores it. No schema change either.
+		if tab := &tree.Tabs[i]; tab.Pinned && tab.Kind == KindFile && tab.PinnedView == "" {
+			tab.PinnedView = ModeEdit
+		}
 	}
 	normalize(&tree)
 	applyLive(&tree)
@@ -483,6 +488,15 @@ func (t *Tab) bookmark() *string {
 		return &t.PinnedCwd
 	}
 	return &t.PinnedURL
+}
+
+// pinView is the view a pin keeps for a file tab left in view state v: rendered when it says so,
+// else its text.
+func pinView(v *FileViewState) string {
+	if v != nil && v.Mode == ModeView {
+		return ModeView
+	}
+	return ModeEdit
 }
 
 // expires reports whether t has a lifetime: an unpinned tab, other than an agent's file or
@@ -1169,6 +1183,9 @@ func (c tabContent) fill(tab *Tab, w *Workspace, now time.Time) error {
 				return invalid("a pinned terminal tab needs its shell's directory")
 			}
 			*tab.bookmark() = home
+			if c.kind == KindFile {
+				tab.PinnedView = pinView(req.ViewState)
+			}
 		}
 	}
 	if req.Where == WhereLocal {
@@ -1259,8 +1276,11 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 	if req.ViewState != nil || req.Path != nil {
 		return s.patchLive(id, req)
 	}
-	if req.Pinned == nil && req.After == nil && req.WorkspaceID == nil && req.PinnedURL == nil && req.PinnedPath == nil && req.PinnedCwd == nil && req.FolderID == nil {
+	if req.Pinned == nil && req.After == nil && req.WorkspaceID == nil && req.PinnedURL == nil && req.PinnedPath == nil && req.PinnedCwd == nil && req.PinnedView == nil && req.FolderID == nil {
 		return TabPatched{}, invalid("nothing to change")
+	}
+	if req.PinnedView != nil && *req.PinnedView != ModeView && *req.PinnedView != ModeEdit {
+		return TabPatched{}, invalid("pinned_view must be view or edit")
 	}
 	var given *string
 	for _, g := range []*string{req.PinnedURL, req.PinnedPath, req.PinnedCwd} {
@@ -1324,7 +1344,10 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 		if (req.PinnedURL != nil && tab.Kind != KindWeb && tab.Kind != "") || (req.PinnedPath != nil && tab.Kind != KindFile) || (req.PinnedCwd != nil && tab.Kind != KindTerminal) {
 			return invalid("the bookmark field does not belong to a %s tab", tab.Kind)
 		}
-		if given != nil && !pinned {
+		if req.PinnedView != nil && tab.Kind != KindFile {
+			return invalid("pinned_view does not belong to a %s tab", tab.Kind)
+		}
+		if (given != nil || req.PinnedView != nil) && !pinned {
 			return Error{409, CodeTabNotPinned, "tab " + id + " is not pinned; pin it first"}
 		}
 		bookmark := *tab.bookmark()
@@ -1388,11 +1411,23 @@ func (s *Store) PatchTab(id string, req TabPatch) (TabPatched, error) {
 			moved = true
 			return nil
 		}
-		if pinned == tab.Pinned && bookmark == *tab.bookmark() && req.After == nil && !movedLocal && folder == tab.FolderID {
+		// The view a file tab's pin keeps: the one named, else the one the tab is in when it is
+		// pinned or its bookmark is moved, else the one it had.
+		view := tab.PinnedView
+		switch {
+		case !pinned || tab.Kind != KindFile:
+			view = ""
+		case req.PinnedView != nil:
+			view = *req.PinnedView
+		case !tab.Pinned || req.PinnedPath != nil:
+			view = pinView(tab.ViewState)
+		}
+		if pinned == tab.Pinned && bookmark == *tab.bookmark() && view == tab.PinnedView && req.After == nil && !movedLocal && folder == tab.FolderID {
 			out = TabPatched{Tab: *tab}
 			return errNoChange
 		}
 		*tab.bookmark() = bookmark
+		tab.PinnedView = view
 		if pinned != tab.Pinned || req.After != nil || movedLocal || folder != tab.FolderID {
 			oldFolder := tab.FolderID
 			tab.FolderID = folder
@@ -1441,7 +1476,7 @@ var errNoChange = errors.New("no change")
 // sends its writes in order. The path is checked for shape only: Nas stores no file content and a
 // path that no longer exists is the viewer's to show.
 func (s *Store) patchLive(id string, req TabPatch) (TabPatched, error) {
-	if req.Pinned != nil || req.After != nil || req.WorkspaceID != nil || req.PinnedURL != nil || req.PinnedPath != nil || req.PinnedCwd != nil || req.FolderID != nil {
+	if req.Pinned != nil || req.After != nil || req.WorkspaceID != nil || req.PinnedURL != nil || req.PinnedPath != nil || req.PinnedCwd != nil || req.PinnedView != nil || req.FolderID != nil {
 		return TabPatched{}, invalid("path and view_state are patched alone")
 	}
 	if err := validateViewState(req.ViewState); err != nil {
@@ -1472,8 +1507,9 @@ func (s *Store) patchLive(id string, req TabPatch) (TabPatched, error) {
 	return TabPatched{Tab: exposeTab(*tab)}, nil
 }
 
-// ResetToHome sends a pinned file tab back to its pinned_path with its view state cleared and
-// publishes a tab_state event naming device, like any change of where the tab is.
+// ResetToHome sends a pinned file tab back to its pinned_path in its pinned view, with the rest of
+// its view state cleared (all of it when the pinned view is the file's text, which is how a file
+// opens), and publishes a tab_state event naming device, like any change of where the tab is.
 func (s *Store) ResetToHome(id string, device *string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1489,6 +1525,10 @@ func (s *Store) ResetToHome(id string, device *string) error {
 		by = *device
 	}
 	home := tab.PinnedPath
+	if tab.PinnedView == ModeView {
+		s.applyUpdate(tab, TabUpdate{Path: &home, ViewState: &FileViewState{Mode: ModeView}, By: by})
+		return nil
+	}
 	s.applyUpdate(tab, TabUpdate{Path: &home, ClearViewState: true, By: by})
 	return nil
 }
@@ -1745,7 +1785,7 @@ func (s *Store) sendStateBy(tab Tab, by string) {
 		kind = ""
 	}
 	s.throttle.send(TabStateEvent{Type: EventTabState, Tab: t.ID, Kind: kind, Rev: s.tree.Rev, State: t.State, URL: t.URL, Domain: t.Domain,
-		Title: t.Title, PinnedURL: t.PinnedURL, PinnedPath: t.PinnedPath, PinnedCwd: t.PinnedCwd, Loading: t.Loading, CanBack: t.CanBack, CanForward: t.CanForward, FaviconURL: t.FaviconURL,
+		Title: t.Title, PinnedURL: t.PinnedURL, PinnedPath: t.PinnedPath, PinnedCwd: t.PinnedCwd, PinnedView: t.PinnedView, Loading: t.Loading, CanBack: t.CanBack, CanForward: t.CanForward, FaviconURL: t.FaviconURL,
 		SnapshotVersion: t.SnapshotVersion, CrashReason: t.CrashReason, LastUsedAt: t.LastUsedAt, ExpiresAt: t.ExpiresAt, Driving: t.Driving,
 		LastOpenedAt: t.LastOpenedAt, Scroll: t.Scroll, HistoryLen: len(t.History), HistoryIndex: t.HistoryIndex,
 		Terminal: t.Terminal, ViewState: t.ViewState, Path: t.Path, By: by})

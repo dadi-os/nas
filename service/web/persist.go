@@ -480,7 +480,7 @@ func validateTree(t Tree) error {
 // file or terminal tab is box-owned, has no page and carries exactly its own fields. Only
 // a terminal tab an agent's helper made may belong to an agent, in that agent's workspace.
 func validateKind(tab Tab, agentWorkspace bool) error {
-	other := tab.Path != "" || tab.ViewState != nil || tab.TerminalID != "" || tab.PinnedPath != "" || tab.PinnedCwd != ""
+	other := tab.Path != "" || tab.ViewState != nil || tab.TerminalID != "" || tab.PinnedPath != "" || tab.PinnedCwd != "" || tab.PinnedView != ""
 	switch tab.Kind {
 	case "", KindWeb:
 		if other {
@@ -510,6 +510,9 @@ func validateKind(tab Tab, agentWorkspace bool) error {
 	}
 	if tab.Pinned != (*tab.bookmark() != "") || (tab.Kind == KindFile && tab.PinnedCwd != "") || (tab.Kind == KindTerminal && tab.PinnedPath != "") {
 		return fmt.Errorf("%s tab %s must have exactly one bookmark of its own kind, and only while pinned", tab.Kind, tab.ID)
+	}
+	if v := tab.PinnedView; v != "" && (tab.Kind != KindFile || !tab.Pinned || (v != ModeView && v != ModeEdit)) {
+		return fmt.Errorf("%s tab %s has pinned_view %q; only a pinned file tab has one, view or edit", tab.Kind, tab.ID, v)
 	}
 	own := map[string]bool{
 		KindFile:     tab.Path != "" && tab.TerminalID == "",

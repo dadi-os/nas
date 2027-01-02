@@ -525,11 +525,11 @@ func isMissing(err error) bool {
 }
 
 // returnHome sends a pinned file or terminal tab back to its home, the explicit return a
-// double-click makes. A file tab's path becomes its pinned_path and its view state is cleared. A
+// double-click makes. A file tab's path becomes its pinned_path and its view its pinned_view. A
 // terminal tab's live shell is sent `cd` to its pinned_cwd, only when it is idle at a prompt: one
 // running a command, or an exec of a helper, is left alone and the answer is 409 terminal_busy.
 func (m *Manager) returnHome(d Tab, req TabPatch) (TabPatched, error) {
-	if req.Pinned != nil || req.After != nil || req.WorkspaceID != nil || req.PinnedURL != nil || req.PinnedPath != nil || req.PinnedCwd != nil || req.FolderID != nil || req.Path != nil || req.ViewState != nil || req.Cwd != nil || !*req.Home {
+	if req.Pinned != nil || req.After != nil || req.WorkspaceID != nil || req.PinnedURL != nil || req.PinnedPath != nil || req.PinnedCwd != nil || req.PinnedView != nil || req.FolderID != nil || req.Path != nil || req.ViewState != nil || req.Cwd != nil || !*req.Home {
 		return TabPatched{}, invalid("home is patched alone, and only as true")
 	}
 	switch {
@@ -568,7 +568,7 @@ func (m *Manager) returnHome(d Tab, req TabPatch) (TabPatched, error) {
 // The directory is checked as a new terminal's cwd is. The tab is reconciled once the shell has
 // arrived, or after cdWait when it has not, so the answer and a tab_state carry where it is.
 func (m *Manager) changeDir(d Tab, req TabPatch) (TabPatched, error) {
-	if req.Pinned != nil || req.After != nil || req.WorkspaceID != nil || req.PinnedURL != nil || req.PinnedPath != nil || req.PinnedCwd != nil || req.FolderID != nil || req.Path != nil || req.ViewState != nil || req.Home != nil {
+	if req.Pinned != nil || req.After != nil || req.WorkspaceID != nil || req.PinnedURL != nil || req.PinnedPath != nil || req.PinnedCwd != nil || req.PinnedView != nil || req.FolderID != nil || req.Path != nil || req.ViewState != nil || req.Home != nil {
 		return TabPatched{}, invalid("cwd is patched alone")
 	}
 	if req.Device != nil && len(*req.Device) > 64 {

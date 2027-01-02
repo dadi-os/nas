@@ -51,6 +51,7 @@ type TabStateEvent struct {
 	PinnedURL       string     `json:"pinned_url,omitempty"`
 	PinnedPath      string     `json:"pinned_path,omitempty"`
 	PinnedCwd       string     `json:"pinned_cwd,omitempty"`
+	PinnedView      string     `json:"pinned_view,omitempty"`
 	Domain          string     `json:"domain,omitempty"`
 	Title           string     `json:"title"`
 	Loading         bool       `json:"loading"`

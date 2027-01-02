@@ -177,6 +177,13 @@ type Tab struct {
 	// cleared on unpin; omitted when empty. Path and the shell's own directory move freely.
 	PinnedPath string `json:"pinned_path,omitempty"`
 	PinnedCwd  string `json:"pinned_cwd,omitempty"`
+	// PinnedView is the view a pinned file tab goes back to with its PinnedPath, ModeView (the
+	// file rendered) or ModeEdit (its text): the view the tab was in when it was pinned (a view
+	// state with no mode, or ModeDiff, reads as ModeEdit), changed with the bookmark by PATCH
+	// pinned_path or alone by PATCH pinned_view, cleared on unpin. A pinned file tab always has
+	// one, so a client can tell a box that keeps it; a tab pinned before it existed reads as
+	// ModeEdit. Other kinds have none.
+	PinnedView string `json:"pinned_view,omitempty"`
 	// Where is WhereBox or WhereLocal.
 	Where string   `json:"where"`
 	State TabState `json:"state"`
@@ -438,6 +445,10 @@ type TabPatch struct {
 	// Pinning a terminal tab whose shell directory is not known needs PinnedCwd in the same request.
 	PinnedPath *string `json:"pinned_path,omitempty"`
 	PinnedCwd  *string `json:"pinned_cwd,omitempty"`
+	// PinnedView names the view a pinned file tab's bookmark keeps (ModeView or ModeEdit), alone or
+	// with Pinned true or PinnedPath (tab_not_pinned when it is not pinned, invalid_request on
+	// another kind or value). Left out, a pin and a PATCH pinned_path take the view the tab is in.
+	PinnedView *string `json:"pinned_view,omitempty"`
 	// FolderID moves the tab into a folder of its workspace (of the destination workspace when
 	// WorkspaceID is also given); "" moves it to the workspace root.
 	// After then positions it among the destination's tabs. A file or terminal tab never
@@ -452,7 +463,7 @@ type TabPatch struct {
 	Path   *string `json:"path,omitempty"`
 	Device *string `json:"device,omitempty"`
 	// Home true, alone, is the explicit return of a pinned file or terminal tab to its home: a file
-	// tab's path becomes pinned_path (view state cleared); a terminal's shell is sent `cd` to
+	// tab's path becomes pinned_path and its view state only the pinned view; a terminal's shell is sent `cd` to
 	// pinned_cwd when idle at a prompt, else 409 terminal_busy and nothing is sent.
 	Home *bool `json:"home,omitempty"`
 	// Cwd, alone, sends the live shell of Ankur's terminal tab to an existing directory (a file://
