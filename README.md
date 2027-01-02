@@ -151,6 +151,9 @@ HTTP errors use `{ "error": { "type": "<code>", "message": "..." } }` where `typ
 | `not_a_repo` | `/git/*` path is in no git repository (404; `/git/status` answers `{"repo": null}` instead) |
 | `git_busy` | A git `.lock` file is held (409) |
 | `diff_too_large` | Diff over 1 MiB (413) |
+| `git_refused` | `POST /git/switch`: git declined (work would be overwritten); the message is git's (409) |
+| `git_stale` | `POST /git/stage`: the patch was made from diffs that are no longer the file's (409) |
+| `git_unsupported` | A repository layout or a change the sealed git runner does not take (409) |
 | `file_conflict` | FS write or edit with an `if_match` that no longer names the file (409) |
 | `owner_missing` | User-attributed work (`X-Dadi-By: user`) before the `DADI_OWNER` account exists (503) |
 | `internal_error` | Unexpected server failure |
@@ -392,7 +395,7 @@ The explorer endpoints below serve file managers (Thaali, Khisso). Unlike the ca
 
 ### Git (read-only)
 
-`GET /git/status|hunks|diff|show` (contract and fixtures: `service/testdata/git/contract.md`) give the IDE tree marks, gutter markers and diff views over the real `git` CLI. Nothing mutates a repository: staging, commits, branches and remotes stay in the terminal.
+`GET /git/status|hunks|diff|show` (contract and fixtures: `service/testdata/git/contract.md`) give the IDE tree marks, gutter markers and diff views over the real `git` CLI, and only read. `GET /git/branches`, `POST /git/switch`, `GET /git/staging` and `POST /git/stage` (same contract, Changing a repository) list the branches, switch to one as `git switch` does (never forced; git's refusal is `409 git_refused` in its own words) and stage or unstage chosen hunks and lines of a file by an exact patch against its current diff (`409 git_stale` otherwise). They are the owner's, run git as his account, and show git none of the repository's own config, so nothing a repository names (hooks, fsmonitor, filters, drivers, includes) runs as him; the contract says how and `TestGitWritesRunNothingOfTheRepository` proves it. Commits, remotes, merges and discarding stay in the terminal.
 
 - **Paths** are absolute or `file:///` inside the owner's home and go through the same resolution as `/fs` (symlinks resolved, outside the tree `forbidden`). The repository is the nearest ancestor with `.git`, found by walking up in Go; a path in no repository answers `200 {"repo": null}` from `/git/status` (no process started, no error logged) and `404 not_a_repo` elsewhere.
 - **Runs as the caller's account** (as `/fs`: the owner for `X-Dadi-By: user`, else `dadi`; `runuser` on the appliance, which also sets its groups) with `HOME` set to that account's own home, status runs shared only among requests of one account, `GIT_TERMINAL_PROMPT=0`, no controlling terminal. Every invocation passes `--no-optional-locks` (status never rewrites the index, so it cannot trigger its own `git_changed`), `--literal-pathspecs`, `-c core.hooksPath=/dev/null`, `-c core.fsmonitor=false`, `-c safe.directory=<root>` and `--no-ext-diff --no-textconv`; global git config is never edited. `safe.directory` is per invocation (and `/etc/gitconfig` trusts the homes for shells) so a repository owned by the other account is readable; since hooks, fsmonitor and external diff are off, reading it runs none of its code. Argv only, paths after `--`, timeouts of 20 s kill the process group, output is capped (status 8 MiB / 5000 entries, diff 1 MiB `diff_too_large`, show 1 MiB). A held `index.lock` is retried twice, then `git_busy`.

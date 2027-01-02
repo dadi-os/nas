@@ -45,6 +45,12 @@ const (
 	CodeNotARepo     = "not_a_repo"
 	CodeGitBusy      = "git_busy"
 	CodeDiffTooLarge = "diff_too_large"
+	// CodeGitRefused is git declining a switch (work would be overwritten); the message is git's.
+	CodeGitRefused = "git_refused"
+	// CodeGitStale is a staging patch made from a diff that is no longer the file's.
+	CodeGitStale = "git_stale"
+	// CodeGitUnsupported is a repository or change the sealed runner does not take.
+	CodeGitUnsupported = "git_unsupported"
 
 	LogGitWatchStarted = "git_watch_started"
 	LogGitWatchStopped = "git_watch_stopped"

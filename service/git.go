@@ -128,6 +128,7 @@ func (g *gitHost) register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /git/hunks", g.fs.asCaller(g.handleHunks))
 	mux.HandleFunc("GET /git/diff", g.fs.asCaller(g.handleDiff))
 	mux.HandleFunc("GET /git/show", g.fs.asCaller(g.handleShow))
+	g.registerWrites(mux)
 }
 
 // locate resolves raw (an absolute path or file:/// URL) inside the owner's home and walks up to the

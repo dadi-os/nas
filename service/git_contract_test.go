@@ -16,6 +16,11 @@ func TestGitContractFixturesRoundTrip(t *testing.T) {
 		"diff.json":              func() any { return &gitDiffResponse{} },
 		"show.json":              func() any { return &gitShowResponse{} },
 		"event_git_changed.json": func() any { return &GitChangedEvent{} },
+		"branches.json":          func() any { return &gitBranchesResponse{} },
+		"switch_request.json":    func() any { return &gitSwitchRequest{} },
+		"switch.json":            func() any { return &gitSwitchResponse{} },
+		"staging.json":           func() any { return &gitStaging{} },
+		"stage_request.json":     func() any { return &gitStageRequest{} },
 	} {
 		raw, err := os.ReadFile(filepath.Join("testdata", "git", name))
 		if err != nil {
